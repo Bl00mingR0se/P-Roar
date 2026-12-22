@@ -1,0 +1,638 @@
+# Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
+# tools/proar_mkparse.inq - Streaming Android.bp / Android.mk module scanner for LineageOS
+# Flat 64 KiB mmap arena | Zero Go/Python/Soong | Zero heap | Zero GC
+
+fun wb(addr, idx, ch):
+   store8(addr + idx, ch)
+   return idx + 1
+
+fun write_all(fd, buf, len):
+   sent = 0
+   cyc sent < len:
+      n = syscall(64, fd, buf + sent, len - sent)
+      if n <= 0:
+         return sent
+      sent = sent + n
+   return sent
+
+fun cstr_len(p):
+   i = 0
+   cyc load8(p + i) != 0:
+      i = i + 1
+   return i
+
+fun puts_cstr(p):
+   return write_all(1, p, cstr_len(p))
+
+fun put_nl(tmp):
+   store8(tmp, 10)
+   return write_all(1, tmp, 1)
+
+fun str_eq(a, b):
+   i = 0
+   cyc 1 == 1:
+      ca = load8(a + i)
+      cb = load8(b + i)
+      if ca != cb:
+         return 0
+      if ca == 0:
+         return 1
+      i = i + 1
+   return 0
+
+fun str_starts_with(s, prefix):
+   i = 0
+   cyc load8(prefix + i) != 0:
+      if load8(s + i) != load8(prefix + i):
+         return 0
+      i = i + 1
+   return 1
+
+fun write_uint_buf(p, idx, val):
+   if val < 0:
+      idx = wb(p, idx, 45)
+      val = 0 - val
+   if val == 0:
+      return wb(p, idx, 48)
+   div = 1
+   cyc div <= val / 10:
+      div = div * 10
+   cyc div > 0:
+      d = val / div
+      idx = wb(p, idx, 48 + d)
+      val = val - d * div
+      div = div / 10
+   return idx
+
+fun print_uint(tmp, val):
+   n = write_uint_buf(tmp, 0, val)
+   return write_all(1, tmp, n)
+
+fun zero_mem(p, len):
+   i = 0
+   cyc i < len:
+      store8(p + i, 0)
+      i = i + 1
+   return 0
+
+fun parse_argv_table(arena, total):
+   cmdbuf = arena
+   tbl = arena + 4096
+   argc = 0
+   in_arg = 0
+   i = 0
+   cyc i < total:
+      ch = load8(cmdbuf + i)
+      if ch == 0:
+         in_arg = 0
+      else:
+         if in_arg == 0:
+            if argc < 64:
+               store64(tbl + argc * 8, cmdbuf + i)
+               argc = argc + 1
+            in_arg = 1
+      i = i + 1
+   return argc
+
+fun load_argv(arena):
+   path = arena + 4608
+   set_proc_cmdline(path)
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      return 0
+   cmdbuf = arena
+   total = 0
+   done = 0
+   cyc done == 0:
+      if total >= 4095:
+         done = 1
+      else:
+         n = syscall(63, fd, cmdbuf + total, 4095 - total)
+         if n <= 0:
+            done = 1
+         else:
+            total = total + n
+   syscall(57, fd)
+   store8(cmdbuf + total, 0)
+   return parse_argv_table(arena, total)
+
+fun arg_at(arena, idx):
+   return load64(arena + 4096 + idx * 8)
+
+fun is_ident_char(c):
+   if c >= 65:
+      if c <= 90:
+         return 1
+   if c >= 97:
+      if c <= 122:
+         return 1
+   if c >= 48:
+      if c <= 57:
+         return 1
+   if c == 95:
+      return 1
+   return 0
+
+fun is_ws(c):
+   if c == 32:
+      return 1
+   if c == 9:
+      return 1
+   if c == 13:
+      return 1
+   return 0
+
+fun line_contains(line, needle):
+   nlen = cstr_len(needle)
+   llen = cstr_len(line)
+   if nlen == 0:
+      return 1
+   if nlen > llen:
+      return 0
+   i = 0
+   cyc i <= llen - nlen:
+      ok = 1
+      j = 0
+      cyc j < nlen:
+         if load8(line + i + j) != load8(needle + j):
+            ok = 0
+            j = nlen
+         else:
+            j = j + 1
+      if ok == 1:
+         return 1
+      i = i + 1
+   return 0
+
+
+fun set_proc_cmdline(p):
+   i = 0
+   i = wb(p, i, 47)
+   i = wb(p, i, 112)
+   i = wb(p, i, 114)
+   i = wb(p, i, 111)
+   i = wb(p, i, 99)
+   i = wb(p, i, 47)
+   i = wb(p, i, 115)
+   i = wb(p, i, 101)
+   i = wb(p, i, 108)
+   i = wb(p, i, 102)
+   i = wb(p, i, 47)
+   i = wb(p, i, 99)
+   i = wb(p, i, 109)
+   i = wb(p, i, 100)
+   i = wb(p, i, 108)
+   i = wb(p, i, 105)
+   i = wb(p, i, 110)
+   i = wb(p, i, 101)
+   store8(p + i, 0)
+   return i
+
+fun set_usage(p):
+   i = 0
+   i = wb(p, i, 112)
+   i = wb(p, i, 114)
+   i = wb(p, i, 111)
+   i = wb(p, i, 97)
+   i = wb(p, i, 114)
+   i = wb(p, i, 95)
+   i = wb(p, i, 109)
+   i = wb(p, i, 107)
+   i = wb(p, i, 112)
+   i = wb(p, i, 97)
+   i = wb(p, i, 114)
+   i = wb(p, i, 115)
+   i = wb(p, i, 101)
+   i = wb(p, i, 32)
+   i = wb(p, i, 118)
+   i = wb(p, i, 49)
+   i = wb(p, i, 46)
+   i = wb(p, i, 48)
+   i = wb(p, i, 32)
+   i = wb(p, i, 45)
+   i = wb(p, i, 32)
+   i = wb(p, i, 85)
+   i = wb(p, i, 115)
+   i = wb(p, i, 97)
+   i = wb(p, i, 103)
+   i = wb(p, i, 101)
+   i = wb(p, i, 58)
+   i = wb(p, i, 32)
+   i = wb(p, i, 112)
+   i = wb(p, i, 114)
+   i = wb(p, i, 111)
+   i = wb(p, i, 97)
+   i = wb(p, i, 114)
+   i = wb(p, i, 95)
+   i = wb(p, i, 109)
+   i = wb(p, i, 107)
+   i = wb(p, i, 112)
+   i = wb(p, i, 97)
+   i = wb(p, i, 114)
+   i = wb(p, i, 115)
+   i = wb(p, i, 101)
+   i = wb(p, i, 32)
+   i = wb(p, i, 60)
+   i = wb(p, i, 65)
+   i = wb(p, i, 110)
+   i = wb(p, i, 100)
+   i = wb(p, i, 114)
+   i = wb(p, i, 111)
+   i = wb(p, i, 105)
+   i = wb(p, i, 100)
+   i = wb(p, i, 46)
+   i = wb(p, i, 98)
+   i = wb(p, i, 112)
+   i = wb(p, i, 124)
+   i = wb(p, i, 65)
+   i = wb(p, i, 110)
+   i = wb(p, i, 100)
+   i = wb(p, i, 114)
+   i = wb(p, i, 111)
+   i = wb(p, i, 105)
+   i = wb(p, i, 100)
+   i = wb(p, i, 46)
+   i = wb(p, i, 109)
+   i = wb(p, i, 107)
+   i = wb(p, i, 62)
+   i = wb(p, i, 10)
+   store8(p + i, 0)
+   return i
+
+fun set_err_open(p):
+   i = 0
+   i = wb(p, i, 112)
+   i = wb(p, i, 114)
+   i = wb(p, i, 111)
+   i = wb(p, i, 97)
+   i = wb(p, i, 114)
+   i = wb(p, i, 95)
+   i = wb(p, i, 109)
+   i = wb(p, i, 107)
+   i = wb(p, i, 112)
+   i = wb(p, i, 97)
+   i = wb(p, i, 114)
+   i = wb(p, i, 115)
+   i = wb(p, i, 101)
+   i = wb(p, i, 58)
+   i = wb(p, i, 32)
+   i = wb(p, i, 99)
+   i = wb(p, i, 97)
+   i = wb(p, i, 110)
+   i = wb(p, i, 110)
+   i = wb(p, i, 111)
+   i = wb(p, i, 116)
+   i = wb(p, i, 32)
+   i = wb(p, i, 111)
+   i = wb(p, i, 112)
+   i = wb(p, i, 101)
+   i = wb(p, i, 110)
+   i = wb(p, i, 32)
+   i = wb(p, i, 102)
+   i = wb(p, i, 105)
+   i = wb(p, i, 108)
+   i = wb(p, i, 101)
+   i = wb(p, i, 10)
+   store8(p + i, 0)
+   return i
+
+fun set_kw_cc_lib(p):
+   i = 0
+   i = wb(p, i, 99)
+   i = wb(p, i, 99)
+   i = wb(p, i, 95)
+   i = wb(p, i, 108)
+   i = wb(p, i, 105)
+   i = wb(p, i, 98)
+   i = wb(p, i, 114)
+   i = wb(p, i, 97)
+   i = wb(p, i, 114)
+   i = wb(p, i, 121)
+   store8(p + i, 0)
+   return i
+
+fun set_kw_cc_bin(p):
+   i = 0
+   i = wb(p, i, 99)
+   i = wb(p, i, 99)
+   i = wb(p, i, 95)
+   i = wb(p, i, 98)
+   i = wb(p, i, 105)
+   i = wb(p, i, 110)
+   i = wb(p, i, 97)
+   i = wb(p, i, 114)
+   i = wb(p, i, 121)
+   store8(p + i, 0)
+   return i
+
+fun set_kw_srcs(p):
+   i = 0
+   i = wb(p, i, 115)
+   i = wb(p, i, 114)
+   i = wb(p, i, 99)
+   i = wb(p, i, 115)
+   i = wb(p, i, 58)
+   store8(p + i, 0)
+   return i
+
+fun set_kw_local_mod(p):
+   i = 0
+   i = wb(p, i, 76)
+   i = wb(p, i, 79)
+   i = wb(p, i, 67)
+   i = wb(p, i, 65)
+   i = wb(p, i, 76)
+   i = wb(p, i, 95)
+   i = wb(p, i, 77)
+   i = wb(p, i, 79)
+   i = wb(p, i, 68)
+   i = wb(p, i, 85)
+   i = wb(p, i, 76)
+   i = wb(p, i, 69)
+   store8(p + i, 0)
+   return i
+
+fun set_kw_local_src(p):
+   i = 0
+   i = wb(p, i, 76)
+   i = wb(p, i, 79)
+   i = wb(p, i, 67)
+   i = wb(p, i, 65)
+   i = wb(p, i, 76)
+   i = wb(p, i, 95)
+   i = wb(p, i, 83)
+   i = wb(p, i, 82)
+   i = wb(p, i, 67)
+   i = wb(p, i, 95)
+   i = wb(p, i, 70)
+   i = wb(p, i, 73)
+   i = wb(p, i, 76)
+   i = wb(p, i, 69)
+   i = wb(p, i, 83)
+   store8(p + i, 0)
+   return i
+
+fun set_kw_shared(p):
+   i = 0
+   i = wb(p, i, 115)
+   i = wb(p, i, 104)
+   i = wb(p, i, 97)
+   i = wb(p, i, 114)
+   i = wb(p, i, 101)
+   i = wb(p, i, 100)
+   i = wb(p, i, 95)
+   i = wb(p, i, 108)
+   i = wb(p, i, 105)
+   i = wb(p, i, 98)
+   i = wb(p, i, 115)
+   i = wb(p, i, 58)
+   store8(p + i, 0)
+   return i
+
+fun set_out_hdr(p):
+   i = 0
+   i = wb(p, i, 112)
+   i = wb(p, i, 114)
+   i = wb(p, i, 111)
+   i = wb(p, i, 97)
+   i = wb(p, i, 114)
+   i = wb(p, i, 95)
+   i = wb(p, i, 109)
+   i = wb(p, i, 107)
+   i = wb(p, i, 112)
+   i = wb(p, i, 97)
+   i = wb(p, i, 114)
+   i = wb(p, i, 115)
+   i = wb(p, i, 101)
+   i = wb(p, i, 32)
+   i = wb(p, i, 114)
+   i = wb(p, i, 101)
+   i = wb(p, i, 112)
+   i = wb(p, i, 111)
+   i = wb(p, i, 114)
+   i = wb(p, i, 116)
+   i = wb(p, i, 10)
+   store8(p + i, 0)
+   return i
+
+fun set_lbl_cclib(p):
+   i = 0
+   i = wb(p, i, 99)
+   i = wb(p, i, 99)
+   i = wb(p, i, 95)
+   i = wb(p, i, 108)
+   i = wb(p, i, 105)
+   i = wb(p, i, 98)
+   i = wb(p, i, 114)
+   i = wb(p, i, 97)
+   i = wb(p, i, 114)
+   i = wb(p, i, 121)
+   i = wb(p, i, 95)
+   i = wb(p, i, 98)
+   i = wb(p, i, 108)
+   i = wb(p, i, 111)
+   i = wb(p, i, 99)
+   i = wb(p, i, 107)
+   i = wb(p, i, 115)
+   i = wb(p, i, 58)
+   i = wb(p, i, 32)
+   store8(p + i, 0)
+   return i
+
+fun set_lbl_ccbin(p):
+   i = 0
+   i = wb(p, i, 99)
+   i = wb(p, i, 99)
+   i = wb(p, i, 95)
+   i = wb(p, i, 98)
+   i = wb(p, i, 105)
+   i = wb(p, i, 110)
+   i = wb(p, i, 97)
+   i = wb(p, i, 114)
+   i = wb(p, i, 121)
+   i = wb(p, i, 95)
+   i = wb(p, i, 98)
+   i = wb(p, i, 108)
+   i = wb(p, i, 111)
+   i = wb(p, i, 99)
+   i = wb(p, i, 107)
+   i = wb(p, i, 115)
+   i = wb(p, i, 58)
+   i = wb(p, i, 32)
+   store8(p + i, 0)
+   return i
+
+fun set_lbl_srcs(p):
+   i = 0
+   i = wb(p, i, 115)
+   i = wb(p, i, 114)
+   i = wb(p, i, 99)
+   i = wb(p, i, 115)
+   i = wb(p, i, 95)
+   i = wb(p, i, 114)
+   i = wb(p, i, 101)
+   i = wb(p, i, 102)
+   i = wb(p, i, 115)
+   i = wb(p, i, 58)
+   i = wb(p, i, 32)
+   store8(p + i, 0)
+   return i
+
+fun set_lbl_libs(p):
+   i = 0
+   i = wb(p, i, 115)
+   i = wb(p, i, 104)
+   i = wb(p, i, 97)
+   i = wb(p, i, 114)
+   i = wb(p, i, 101)
+   i = wb(p, i, 100)
+   i = wb(p, i, 95)
+   i = wb(p, i, 108)
+   i = wb(p, i, 105)
+   i = wb(p, i, 98)
+   i = wb(p, i, 115)
+   i = wb(p, i, 95)
+   i = wb(p, i, 114)
+   i = wb(p, i, 101)
+   i = wb(p, i, 102)
+   i = wb(p, i, 115)
+   i = wb(p, i, 58)
+   i = wb(p, i, 32)
+   store8(p + i, 0)
+   return i
+
+fun set_lbl_mkmod(p):
+   i = 0
+   i = wb(p, i, 76)
+   i = wb(p, i, 79)
+   i = wb(p, i, 67)
+   i = wb(p, i, 65)
+   i = wb(p, i, 76)
+   i = wb(p, i, 95)
+   i = wb(p, i, 77)
+   i = wb(p, i, 79)
+   i = wb(p, i, 68)
+   i = wb(p, i, 85)
+   i = wb(p, i, 76)
+   i = wb(p, i, 69)
+   i = wb(p, i, 95)
+   i = wb(p, i, 114)
+   i = wb(p, i, 101)
+   i = wb(p, i, 102)
+   i = wb(p, i, 115)
+   i = wb(p, i, 58)
+   i = wb(p, i, 32)
+   store8(p + i, 0)
+   return i
+
+fun set_lbl_mksrc(p):
+   i = 0
+   i = wb(p, i, 76)
+   i = wb(p, i, 79)
+   i = wb(p, i, 67)
+   i = wb(p, i, 65)
+   i = wb(p, i, 76)
+   i = wb(p, i, 95)
+   i = wb(p, i, 83)
+   i = wb(p, i, 82)
+   i = wb(p, i, 67)
+   i = wb(p, i, 95)
+   i = wb(p, i, 70)
+   i = wb(p, i, 73)
+   i = wb(p, i, 76)
+   i = wb(p, i, 69)
+   i = wb(p, i, 83)
+   i = wb(p, i, 95)
+   i = wb(p, i, 114)
+   i = wb(p, i, 101)
+   i = wb(p, i, 102)
+   i = wb(p, i, 115)
+   i = wb(p, i, 58)
+   i = wb(p, i, 32)
+   store8(p + i, 0)
+   return i
+
+
+fun scan_buildfile(arena, path):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      p = arena + 4608
+      return write_all(2, p, set_err_open(p))
+   ibuf = arena + 8192
+   line = arena + 5120
+   c_lib = 0
+   c_bin = 0
+   c_srcs = 0
+   c_libs = 0
+   c_mkmod = 0
+   c_mksrc = 0
+   kw = arena + 4608
+   done = 0
+   lp = 0
+   cyc done == 0:
+      n = syscall(63, fd, ibuf, 8192)
+      if n <= 0:
+         done = 1
+      else:
+         i = 0
+         cyc i < n:
+            ch = load8(ibuf + i)
+            if ch == 10:
+               store8(line + lp, 0)
+               set_kw_cc_lib(kw)
+               if line_contains(line, kw) == 1:
+                  c_lib = c_lib + 1
+               set_kw_cc_bin(kw)
+               if line_contains(line, kw) == 1:
+                  c_bin = c_bin + 1
+               set_kw_srcs(kw)
+               if line_contains(line, kw) == 1:
+                  c_srcs = c_srcs + 1
+               set_kw_shared(kw)
+               if line_contains(line, kw) == 1:
+                  c_libs = c_libs + 1
+               set_kw_local_mod(kw)
+               if line_contains(line, kw) == 1:
+                  c_mkmod = c_mkmod + 1
+               set_kw_local_src(kw)
+               if line_contains(line, kw) == 1:
+                  c_mksrc = c_mksrc + 1
+               lp = 0
+            else:
+               if lp < 510:
+                  store8(line + lp, ch)
+                  lp = lp + 1
+            i = i + 1
+   syscall(57, fd)
+   p = arena + 4608
+   write_all(1, p, set_out_hdr(p))
+   write_all(1, p, set_lbl_cclib(p))
+   print_uint(p, c_lib)
+   put_nl(p)
+   write_all(1, p, set_lbl_ccbin(p))
+   print_uint(p, c_bin)
+   put_nl(p)
+   write_all(1, p, set_lbl_srcs(p))
+   print_uint(p, c_srcs)
+   put_nl(p)
+   write_all(1, p, set_lbl_libs(p))
+   print_uint(p, c_libs)
+   put_nl(p)
+   write_all(1, p, set_lbl_mkmod(p))
+   print_uint(p, c_mkmod)
+   put_nl(p)
+   write_all(1, p, set_lbl_mksrc(p))
+   print_uint(p, c_mksrc)
+   return put_nl(p)
+
+arena = syscall(222, 0, 65536, 3, 34, 0 - 1, 0)
+if arena > 0:
+   argc = load_argv(arena)
+   if argc >= 2:
+      scan_buildfile(arena, arg_at(arena, 1))
+   else:
+      p = arena + 4608
+      write_all(1, p, set_usage(p))
+   syscall(215, arena, 65536)
+syscall(94, 0)
+
