@@ -521,6 +521,18 @@ fun read_ident(src, pos, dst):
 
 fun emit_expanded_line(arena, line, lp, out_fd):
    ident = arena + 6208
+   eff = lp
+   sc = 0
+   cyc sc < lp - 1:
+      if load8(line + sc) == 47:
+         if load8(line + sc + 1) == 47:
+            eff = sc
+            sc = lp
+         else:
+            sc = sc + 1
+      else:
+         sc = sc + 1
+   lp = eff
    i = 0
    in_comment = 0
    cyc i < lp:
