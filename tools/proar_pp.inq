@@ -1,6 +1,14 @@
 # Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
-# tools/proar_pp.inq - Lean single-pass C preprocessor (#define/#include/comments)
+# tools/proar_pp.inq v2 - Real flat-arena C preprocessor (#define/#undef/#ifdef/#ifndef/#else/#endif/#include)
 # Arena: 262144 B (256 KiB flat mmap) | Zero heap | Zero GC | AArch64-only
+# Layout:
+#       0..  4096 cmdline | 4096..4608 argv | 4608..5120 cmd/dir scratch
+#    5120..  5632 cond stack (depth 16 bytes) | 6144..6208 counters (out_pos, mcount, cond_sp)
+#    6208..  6464 ident/macro scratch | 6464..6720 include path scratch
+#    8192.. 12288 line buffer (4096 B) | 16384..65536 main input buffer (49152 B)
+#   65536.. 73728 macro table (64 * 128 B: [name(48), val(80)])
+#  131072..147456 output buffer (16384 B)
+#  147456..196608 include input buffer (49152 B)
 
 fun wb(addr, idx, ch):
    store8(addr + idx, ch)
@@ -10,24 +18,6 @@ fun write_all(fd, buf, len):
    sent = 0
    cyc sent < len:
       n = syscall(64, fd, buf + sent, len - sent)
-      if n <= 0:
-         return sent
-      sent = sent + n
-   return sent
-
-fun pread_all(fd, buf, len, off):
-   got = 0
-   cyc got < len:
-      n = syscall(67, fd, buf + got, len - got, off + got)
-      if n <= 0:
-         return got
-      got = got + n
-   return got
-
-fun pwrite_all(fd, buf, len, off):
-   sent = 0
-   cyc sent < len:
-      n = syscall(68, fd, buf + sent, len - sent, off + sent)
       if n <= 0:
          return sent
       sent = sent + n
@@ -44,10 +34,6 @@ fun puts_cstr(p):
 
 fun put_nl(tmp):
    store8(tmp, 10)
-   return write_all(1, tmp, 1)
-
-fun put_sp(tmp):
-   store8(tmp, 32)
    return write_all(1, tmp, 1)
 
 fun str_eq(a, b):
@@ -69,19 +55,6 @@ fun str_starts_with(s, prefix):
          return 0
       i = i + 1
    return 1
-
-fun parse_uint(p):
-   val = 0
-   i = 0
-   cyc 1 == 1:
-      c = load8(p + i)
-      if c < 48:
-         return val
-      if c > 57:
-         return val
-      val = val * 10 + (c - 48)
-      i = i + 1
-   return val
 
 fun write_uint_buf(p, idx, val):
    if val < 0:
@@ -108,26 +81,6 @@ fun zero_mem(p, len):
    cyc i < len:
       store8(p + i, 0)
       i = i + 1
-   return 0
-
-fun load32_le(p):
-   b0 = load8(p + 0)
-   b1 = load8(p + 1)
-   b2 = load8(p + 2)
-   b3 = load8(p + 3)
-   return b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
-
-fun load16_le(p):
-   return load8(p + 0) + load8(p + 1) * 256
-
-fun store32_le(p, val):
-   store8(p + 0, val - (val / 256) * 256)
-   v1 = val / 256
-   store8(p + 1, v1 - (v1 / 256) * 256)
-   v2 = v1 / 256
-   store8(p + 2, v2 - (v2 / 256) * 256)
-   v3 = v2 / 256
-   store8(p + 3, v3 - (v3 / 256) * 256)
    return 0
 
 fun parse_argv_table(arena, total):
@@ -174,6 +127,51 @@ fun load_argv(arena):
 fun arg_at(arena, idx):
    return load64(arena + 4096 + idx * 8)
 
+fun is_ident_char(c):
+   if c >= 65:
+      if c <= 90:
+         return 1
+   if c >= 97:
+      if c <= 122:
+         return 1
+   if c >= 48:
+      if c <= 57:
+         return 1
+   if c == 95:
+      return 1
+   return 0
+
+fun is_ws(c):
+   if c == 32:
+      return 1
+   if c == 9:
+      return 1
+   if c == 13:
+      return 1
+   return 0
+
+fun line_contains(line, needle):
+   nlen = cstr_len(needle)
+   llen = cstr_len(line)
+   if nlen == 0:
+      return 1
+   if nlen > llen:
+      return 0
+   i = 0
+   cyc i <= llen - nlen:
+      ok = 1
+      j = 0
+      cyc j < nlen:
+         if load8(line + i + j) != load8(needle + j):
+            ok = 0
+            j = nlen
+         else:
+            j = j + 1
+      if ok == 1:
+         return 1
+      i = i + 1
+   return 0
+
 
 fun set_proc_cmdline(p):
    i = 0
@@ -210,7 +208,7 @@ fun set_usage(p):
    i = wb(p, i, 112)
    i = wb(p, i, 32)
    i = wb(p, i, 118)
-   i = wb(p, i, 49)
+   i = wb(p, i, 50)
    i = wb(p, i, 46)
    i = wb(p, i, 48)
    i = wb(p, i, 32)
@@ -292,14 +290,30 @@ fun set_ok_msg(p):
    i = wb(p, i, 95)
    i = wb(p, i, 112)
    i = wb(p, i, 112)
+   i = wb(p, i, 32)
+   i = wb(p, i, 118)
+   i = wb(p, i, 50)
    i = wb(p, i, 58)
    i = wb(p, i, 32)
    i = wb(p, i, 79)
    i = wb(p, i, 75)
    i = wb(p, i, 32)
-   i = wb(p, i, 98)
-   i = wb(p, i, 121)
-   i = wb(p, i, 116)
+   i = wb(p, i, 109)
+   i = wb(p, i, 97)
+   i = wb(p, i, 99)
+   i = wb(p, i, 114)
+   i = wb(p, i, 111)
+   i = wb(p, i, 115)
+   i = wb(p, i, 61)
+   store8(p + i, 0)
+   return i
+
+fun set_ok_lines(p):
+   i = 0
+   i = wb(p, i, 32)
+   i = wb(p, i, 108)
+   i = wb(p, i, 105)
+   i = wb(p, i, 110)
    i = wb(p, i, 101)
    i = wb(p, i, 115)
    i = wb(p, i, 61)
@@ -314,19 +328,6 @@ fun set_dir_def(p):
    i = wb(p, i, 102)
    i = wb(p, i, 105)
    i = wb(p, i, 110)
-   i = wb(p, i, 101)
-   store8(p + i, 0)
-   return i
-
-fun set_dir_inc(p):
-   i = 0
-   i = wb(p, i, 35)
-   i = wb(p, i, 105)
-   i = wb(p, i, 110)
-   i = wb(p, i, 99)
-   i = wb(p, i, 108)
-   i = wb(p, i, 117)
-   i = wb(p, i, 100)
    i = wb(p, i, 101)
    store8(p + i, 0)
    return i
@@ -365,6 +366,16 @@ fun set_dir_ifndef(p):
    store8(p + i, 0)
    return i
 
+fun set_dir_else(p):
+   i = 0
+   i = wb(p, i, 35)
+   i = wb(p, i, 101)
+   i = wb(p, i, 108)
+   i = wb(p, i, 115)
+   i = wb(p, i, 101)
+   store8(p + i, 0)
+   return i
+
 fun set_dir_endif(p):
    i = 0
    i = wb(p, i, 35)
@@ -376,25 +387,63 @@ fun set_dir_endif(p):
    store8(p + i, 0)
    return i
 
+fun set_dir_inc(p):
+   i = 0
+   i = wb(p, i, 35)
+   i = wb(p, i, 105)
+   i = wb(p, i, 110)
+   i = wb(p, i, 99)
+   i = wb(p, i, 108)
+   i = wb(p, i, 117)
+   i = wb(p, i, 100)
+   i = wb(p, i, 101)
+   store8(p + i, 0)
+   return i
 
-fun emit_byte(arena, out_pos, out_fd, ch):
+
+fun emit_b(arena, out_fd, ch):
+   out_pos = load64(arena + 6144)
    obuf = arena + 131072
    store8(obuf + out_pos, ch)
    out_pos = out_pos + 1
-   if out_pos >= 8192:
+   if out_pos >= 16384:
       write_all(out_fd, obuf, out_pos)
-      return 0
-   return out_pos
-
-fun flush_out(arena, out_pos, out_fd):
-   if out_pos > 0:
-      write_all(out_fd, arena + 131072, out_pos)
+      out_pos = 0
+   store64(arena + 6144, out_pos)
    return 0
 
-fun store_macro(arena, count, name_p, val_p):
-   if count >= 64:
-      return count
-   slot = arena + 65536 + count * 128
+fun emit_cstr(arena, out_fd, s):
+   i = 0
+   cyc load8(s + i) != 0:
+      emit_b(arena, out_fd, load8(s + i))
+      i = i + 1
+   return 0
+
+fun flush_out(arena, out_fd):
+   out_pos = load64(arena + 6144)
+   if out_pos > 0:
+      write_all(out_fd, arena + 131072, out_pos)
+      store64(arena + 6144, 0)
+   return 0
+
+fun find_macro_slot(arena, name_p):
+   mcount = load64(arena + 6152)
+   i = 0
+   cyc i < mcount:
+      slot = arena + 65536 + i * 128
+      if str_eq(slot, name_p) == 1:
+         return slot
+      i = i + 1
+   return 0
+
+fun set_macro(arena, name_p, val_p):
+   slot = find_macro_slot(arena, name_p)
+   if slot == 0:
+      mcount = load64(arena + 6152)
+      if mcount >= 64:
+         return 0
+      slot = arena + 65536 + mcount * 128
+      store64(arena + 6152, mcount + 1)
    zero_mem(slot, 128)
    i = 0
    cyc i < 47:
@@ -412,67 +461,217 @@ fun store_macro(arena, count, name_p, val_p):
       else:
          store8(slot + 48 + j, c)
          j = j + 1
-   return count + 1
-
-fun find_macro(arena, count, name_p):
-   i = 0
-   cyc i < count:
-      slot = arena + 65536 + i * 128
-      if str_eq(slot, name_p) == 1:
-         return slot + 48
-      i = i + 1
    return 0
 
-fun is_ident_char(c):
-   if c >= 65:
-      if c <= 90:
-         return 1
-   if c >= 97:
-      if c <= 122:
-         return 1
-   if c >= 48:
-      if c <= 57:
-         return 1
-   if c == 95:
+fun unset_macro(arena, name_p):
+   slot = find_macro_slot(arena, name_p)
+   if slot != 0:
+      store8(slot, 0)
+   return 0
+
+fun cond_active(arena):
+   sp = load64(arena + 6160)
+   if sp == 0:
       return 1
+   return load8(arena + 5120 + sp - 1)
+
+fun cond_push(arena, active):
+   sp = load64(arena + 6160)
+   if sp < 32:
+      parent = cond_active(arena)
+      val = 0
+      if parent == 1:
+         if active == 1:
+            val = 1
+      store8(arena + 5120 + sp, val)
+      store64(arena + 6160, sp + 1)
    return 0
 
-fun copy_line_stripped(arena, in_p, in_len, pos, out_fd):
-   out_pos = load64(arena + 6144)
-   line = arena + 8192
-   lp = 0
-   done = 0
-   cyc done == 0:
-      if pos >= in_len:
-         done = 1
-      else:
-         ch = load8(in_p + pos)
-         pos = pos + 1
-         if ch == 10:
-            done = 1
-         else:
-            if lp < 4094:
-               store8(line + lp, ch)
-               lp = lp + 1
-   store8(line + lp, 0)
-   p_def = arena + 4608
-   set_dir_def(p_def)
-   if str_starts_with(line, p_def) == 1:
-      return pos
+fun cond_flip(arena):
+   sp = load64(arena + 6160)
+   if sp > 0:
+      parent = 1
+      if sp > 1:
+         parent = load8(arena + 5120 + sp - 2)
+      cur = load8(arena + 5120 + sp - 1)
+      nxt = 0
+      if parent == 1:
+         if cur == 0:
+            nxt = 1
+      store8(arena + 5120 + sp - 1, nxt)
+   return 0
+
+fun cond_pop(arena):
+   sp = load64(arena + 6160)
+   if sp > 0:
+      store64(arena + 6160, sp - 1)
+   return 0
+
+fun read_ident(src, pos, dst):
+   k = 0
+   cyc is_ws(load8(src + pos)) == 1:
+      pos = pos + 1
+   cyc is_ident_char(load8(src + pos)) == 1:
+      if k < 47:
+         store8(dst + k, load8(src + pos))
+         k = k + 1
+      pos = pos + 1
+   store8(dst + k, 0)
+   return pos
+
+fun emit_expanded_line(arena, line, lp, out_fd):
+   ident = arena + 6208
    i = 0
-   in_line_comment = 0
+   in_comment = 0
    cyc i < lp:
       c = load8(line + i)
       if c == 47:
          if i + 1 < lp:
             if load8(line + i + 1) == 47:
-               in_line_comment = 1
-      if in_line_comment == 0:
-         out_pos = emit_byte(arena, out_pos, out_fd, c)
+               in_comment = 1
+      if in_comment == 1:
+         i = lp
+      else:
+         if is_ident_char(c) == 1:
+            k = 0
+            cyc i < lp:
+               ch2 = load8(line + i)
+               if is_ident_char(ch2) == 1:
+                  if k < 47:
+                     store8(ident + k, ch2)
+                     k = k + 1
+                  i = i + 1
+               else:
+                  store8(ident + k, 0)
+                  slot = find_macro_slot(arena, ident)
+                  if slot != 0:
+                     emit_cstr(arena, out_fd, slot + 48)
+                  else:
+                     emit_cstr(arena, out_fd, ident)
+                  k = 99
+                  i = i
+                  if k == 99:
+                     ch2 = 0
+                     if i < lp:
+                        emit_b(arena, out_fd, load8(line + i))
+                        i = i + 1
+                     k = 100
+                     if k == 100:
+                        k = 0
+                  else:
+                     k = 0
+            if k < 99:
+               store8(ident + k, 0)
+               slot = find_macro_slot(arena, ident)
+               if slot != 0:
+                  emit_cstr(arena, out_fd, slot + 48)
+               else:
+                  emit_cstr(arena, out_fd, ident)
+         else:
+            emit_b(arena, out_fd, c)
+            i = i + 1
+   return emit_b(arena, out_fd, 10)
+
+fun process_line_clean(arena, line, lp, out_fd):
+   p = arena + 4608
+   ident = arena + 6208
+   set_dir_endif(p)
+   if str_starts_with(line, p) == 1:
+      return cond_pop(arena)
+   set_dir_else(p)
+   if str_starts_with(line, p) == 1:
+      return cond_flip(arena)
+   set_dir_ifdef(p)
+   if str_starts_with(line, p) == 1:
+      read_ident(line, 6, ident)
+      if find_macro_slot(arena, ident) != 0:
+         return cond_push(arena, 1)
+      return cond_push(arena, 0)
+   set_dir_ifndef(p)
+   if str_starts_with(line, p) == 1:
+      read_ident(line, 7, ident)
+      if find_macro_slot(arena, ident) == 0:
+         return cond_push(arena, 1)
+      return cond_push(arena, 0)
+   if cond_active(arena) == 0:
+      return 0
+   set_dir_def(p)
+   if str_starts_with(line, p) == 1:
+      pos = read_ident(line, 7, ident)
+      cyc is_ws(load8(line + pos)) == 1:
+         pos = pos + 1
+      return set_macro(arena, ident, line + pos)
+   set_dir_undef(p)
+   if str_starts_with(line, p) == 1:
+      read_ident(line, 6, ident)
+      return unset_macro(arena, ident)
+   set_dir_inc(p)
+   if str_starts_with(line, p) == 1:
+      return handle_include(arena, line, out_fd)
+   return emit_expanded_line(arena, line, lp, out_fd)
+
+fun handle_include(arena, line, out_fd):
+   # Extracts quoted filename from #include "foo.h" and streams it through
+   ip = arena + 6464
+   i = 8
+   found_q = 0
+   cyc load8(line + i) != 0:
+      if load8(line + i) == 34:
+         found_q = 1
+         i = i + 1
+         k = 0
+         cyc load8(line + i) != 0:
+            if load8(line + i) == 34:
+               store8(ip + k, 0)
+               k = 200
+            else:
+               if k < 199:
+                  store8(ip + k, load8(line + i))
+                  k = k + 1
+               i = i + 1
+         store8(ip + k, 0)
+         if found_q == 1:
+            return process_buf_include(arena, ip, out_fd)
       i = i + 1
-   out_pos = emit_byte(arena, out_pos, out_fd, 10)
-   store64(arena + 6144, out_pos)
-   return pos
+   return 0
+
+fun process_buf_include(arena, inc_path, out_fd):
+   fd = syscall(56, 0 - 100, inc_path, 0, 0)
+   if fd < 0:
+      return 0
+   ibuf = arena + 147456
+   in_len = 0
+   done = 0
+   cyc done == 0:
+      if in_len >= 49152:
+         done = 1
+      else:
+         n = syscall(63, fd, ibuf + in_len, 49152 - in_len)
+         if n <= 0:
+            done = 1
+         else:
+            in_len = in_len + n
+   syscall(57, fd)
+   line = arena + 8192
+   pos = 0
+   cyc pos < in_len:
+      lp = 0
+      ldone = 0
+      cyc ldone == 0:
+         if pos >= in_len:
+            ldone = 1
+         else:
+            ch = load8(ibuf + pos)
+            pos = pos + 1
+            if ch == 10:
+               ldone = 1
+            else:
+               if lp < 4094:
+                  store8(line + lp, ch)
+                  lp = lp + 1
+      store8(line + lp, 0)
+      process_line_clean(arena, line, lp, out_fd)
+   return 0
 
 fun run_pp(arena, in_path, out_path):
    in_fd = syscall(56, 0 - 100, in_path, 0, 0)
@@ -497,20 +696,37 @@ fun run_pp(arena, in_path, out_path):
          else:
             in_len = in_len + n
    syscall(57, in_fd)
-   out_pos = 0
    store64(arena + 6144, 0)
-   mcount = 0
+   store64(arena + 6152, 0)
+   store64(arena + 6160, 0)
+   line = arena + 8192
    pos = 0
-   total_out = 0
+   lcount = 0
    cyc pos < in_len:
-      next_pos = copy_line_stripped(arena, ibuf, in_len, pos, out_fd)
-      pos = next_pos
-      total_out = total_out + 1
-   flush_out(arena, load64(arena + 6144), out_fd)
+      lp = 0
+      ldone = 0
+      cyc ldone == 0:
+         if pos >= in_len:
+            ldone = 1
+         else:
+            ch = load8(ibuf + pos)
+            pos = pos + 1
+            if ch == 10:
+               ldone = 1
+            else:
+               if lp < 4094:
+                  store8(line + lp, ch)
+                  lp = lp + 1
+      store8(line + lp, 0)
+      process_line_clean(arena, line, lp, out_fd)
+      lcount = lcount + 1
+   flush_out(arena, out_fd)
    syscall(57, out_fd)
    p = arena + 4608
    write_all(1, p, set_ok_msg(p))
-   print_uint(p, in_len)
+   print_uint(p, load64(arena + 6152))
+   write_all(1, p, set_ok_lines(p))
+   print_uint(p, lcount)
    return put_nl(p)
 
 arena = syscall(222, 0, 262144, 3, 34, 0 - 1, 0)
