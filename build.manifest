@@ -1,0 +1,8 @@
+manifest = p-roar-1
+journal = proar.inq_state
+budget_secs = 120
+
+[stage.check_tools]
+cmd = cp tools/inq_imgbuild.inq inq_imgbuild_stage.inq
+out_src = inq_imgbuild_stage.inq
+out_dst = proar_stage.inq
