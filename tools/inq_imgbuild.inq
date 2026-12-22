@@ -1,26 +1,26 @@
 # Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
-# tools/inq_imgbuild.inq - Single self-growing append-only image builder (INQIMG01)
+# tools/inq_imgbuild.inq v2 - Single self-growing image builder + 2-pass reloc linker (INQIMG01)
 # Flat 64 KiB mmap arena | Zero libc | Zero heap | Zero GC | lmkd-safe streaming I/O
 #
-# Format (INQIMG01):
-#   Offset  0..64 : Header [magic(8), version(8), flags(8), entry_count(8),
-#                           data_end(8), index_off(8), checksum(8), reserved(8)]
-#   Offset 64..   : Sequential entries:
-#                     [payload_len(8), name_len(8), name(64), payload(payload_len)]
-#   Tail (on seal): Flat index table: entry_count * [entry_offset(8), payload_len(8)]
+# Header (64 bytes at offset 0):
+#    0..8  magic "INQIMG01"
+#    8..16 version (2)
+#   16..24 flags (0=BUILDING, 1=SEALED)
+#   24..32 entry_count
+#   32..40 data_end
+#   40..48 index_off (tail index written on seal)
+#   48..56 checksum (FNV-1a 64-bit)
+#   56..64 reloc_count
+#
+# Entry header (80 bytes):
+#    0..8  payload_len
+#    8..15 name_len (low bytes, <= 63)
+#   15..16 entry_type (0=data payload, 1=reloc fixup [target_idx, patch_rel_off, sym_idx])
+#   16..80 name (zero-padded ASCII)
 #
 # Linux AArch64 syscalls:
-#   openat=56, close=57, lseek=62, read=63, write=64,
-#   pread64=67, pwrite64=68, exit_group=94, munmap=215, mmap=222
-#
-# Arena layout (65536 bytes):
-#       0 ..  4096 : /proc/self/cmdline buffer
-#    4096 ..  4608 : argv pointer table (64 * 8 bytes)
-#    4608 ..  5120 : scratch path / small strings
-#    5120 ..  5632 : 64-byte image header scratch
-#    5632 ..  6144 : 80-byte entry header scratch + temp formatting
-#    6144 ..  6656 : error/cmd comparison buffer
-#    8192 .. 16384 : 8192-byte streaming copy buffer (constant RAM even for GB images!)
+#   openat=56, close=57, read=63, write=64, pread64=67, pwrite64=68,
+#   exit_group=94, munmap=215, mmap=222
 
 fun wb(addr, idx, ch):
    store8(addr + idx, ch)
@@ -81,6 +81,19 @@ fun str_eq(a, b):
          return 1
       i = i + 1
    return 0
+
+fun parse_uint(p):
+   val = 0
+   i = 0
+   cyc 1 == 1:
+      c = load8(p + i)
+      if c < 48:
+         return val
+      if c > 57:
+         return val
+      val = val * 10 + (c - 48)
+      i = i + 1
+   return val
 
 fun write_uint_buf(p, idx, val):
    if val == 0:
@@ -180,7 +193,7 @@ fun load_argv(arena):
 fun arg_at(arena, idx):
    return load64(arena + 4096 + idx * 8)
 
-fun fnv1a_byte(h, b):
+fun fnv1a_step(h, b):
    h = h * 1099511628211
    h = h + b
    return h
@@ -235,6 +248,28 @@ fun set_cmd_add(p):
    store8(p + i, 0)
    return i
 
+fun set_cmd_reloc(p):
+   i = 0
+   i = wb(p, i, 114)
+   i = wb(p, i, 101)
+   i = wb(p, i, 108)
+   i = wb(p, i, 111)
+   i = wb(p, i, 99)
+   store8(p + i, 0)
+   return i
+
+fun set_cmd_extract(p):
+   i = 0
+   i = wb(p, i, 101)
+   i = wb(p, i, 120)
+   i = wb(p, i, 116)
+   i = wb(p, i, 114)
+   i = wb(p, i, 97)
+   i = wb(p, i, 99)
+   i = wb(p, i, 116)
+   store8(p + i, 0)
+   return i
+
 fun set_cmd_list(p):
    i = 0
    i = wb(p, i, 108)
@@ -264,6 +299,17 @@ fun set_cmd_status(p):
    store8(p + i, 0)
    return i
 
+fun set_tag_reloc(p):
+   i = 0
+   i = wb(p, i, 64)
+   i = wb(p, i, 114)
+   i = wb(p, i, 101)
+   i = wb(p, i, 108)
+   i = wb(p, i, 111)
+   i = wb(p, i, 99)
+   store8(p + i, 0)
+   return i
+
 fun set_help(p):
    i = 0
    i = wb(p, i, 105)
@@ -280,7 +326,7 @@ fun set_help(p):
    i = wb(p, i, 100)
    i = wb(p, i, 32)
    i = wb(p, i, 118)
-   i = wb(p, i, 49)
+   i = wb(p, i, 50)
    i = wb(p, i, 46)
    i = wb(p, i, 48)
    i = wb(p, i, 32)
@@ -328,6 +374,22 @@ fun set_help(p):
    i = wb(p, i, 105)
    i = wb(p, i, 108)
    i = wb(p, i, 100)
+   i = wb(p, i, 101)
+   i = wb(p, i, 114)
+   i = wb(p, i, 32)
+   i = wb(p, i, 43)
+   i = wb(p, i, 32)
+   i = wb(p, i, 50)
+   i = wb(p, i, 45)
+   i = wb(p, i, 112)
+   i = wb(p, i, 97)
+   i = wb(p, i, 115)
+   i = wb(p, i, 115)
+   i = wb(p, i, 32)
+   i = wb(p, i, 108)
+   i = wb(p, i, 105)
+   i = wb(p, i, 110)
+   i = wb(p, i, 107)
    i = wb(p, i, 101)
    i = wb(p, i, 114)
    i = wb(p, i, 10)
@@ -411,18 +473,18 @@ fun set_help(p):
    i = wb(p, i, 10)
    i = wb(p, i, 32)
    i = wb(p, i, 32)
-   i = wb(p, i, 108)
-   i = wb(p, i, 105)
-   i = wb(p, i, 98)
    i = wb(p, i, 105)
    i = wb(p, i, 110)
    i = wb(p, i, 113)
+   i = wb(p, i, 95)
    i = wb(p, i, 105)
    i = wb(p, i, 109)
    i = wb(p, i, 103)
-   i = wb(p, i, 46)
-   i = wb(p, i, 115)
-   i = wb(p, i, 111)
+   i = wb(p, i, 98)
+   i = wb(p, i, 117)
+   i = wb(p, i, 105)
+   i = wb(p, i, 108)
+   i = wb(p, i, 100)
    i = wb(p, i, 32)
    i = wb(p, i, 105)
    i = wb(p, i, 110)
@@ -441,18 +503,18 @@ fun set_help(p):
    i = wb(p, i, 10)
    i = wb(p, i, 32)
    i = wb(p, i, 32)
-   i = wb(p, i, 108)
-   i = wb(p, i, 105)
-   i = wb(p, i, 98)
    i = wb(p, i, 105)
    i = wb(p, i, 110)
    i = wb(p, i, 113)
+   i = wb(p, i, 95)
    i = wb(p, i, 105)
    i = wb(p, i, 109)
    i = wb(p, i, 103)
-   i = wb(p, i, 46)
-   i = wb(p, i, 115)
-   i = wb(p, i, 111)
+   i = wb(p, i, 98)
+   i = wb(p, i, 117)
+   i = wb(p, i, 105)
+   i = wb(p, i, 108)
+   i = wb(p, i, 100)
    i = wb(p, i, 32)
    i = wb(p, i, 97)
    i = wb(p, i, 100)
@@ -492,18 +554,139 @@ fun set_help(p):
    i = wb(p, i, 10)
    i = wb(p, i, 32)
    i = wb(p, i, 32)
-   i = wb(p, i, 108)
-   i = wb(p, i, 105)
-   i = wb(p, i, 98)
    i = wb(p, i, 105)
    i = wb(p, i, 110)
    i = wb(p, i, 113)
+   i = wb(p, i, 95)
    i = wb(p, i, 105)
    i = wb(p, i, 109)
    i = wb(p, i, 103)
-   i = wb(p, i, 46)
-   i = wb(p, i, 115)
+   i = wb(p, i, 98)
+   i = wb(p, i, 117)
+   i = wb(p, i, 105)
+   i = wb(p, i, 108)
+   i = wb(p, i, 100)
+   i = wb(p, i, 32)
+   i = wb(p, i, 114)
+   i = wb(p, i, 101)
+   i = wb(p, i, 108)
    i = wb(p, i, 111)
+   i = wb(p, i, 99)
+   i = wb(p, i, 32)
+   i = wb(p, i, 60)
+   i = wb(p, i, 105)
+   i = wb(p, i, 109)
+   i = wb(p, i, 103)
+   i = wb(p, i, 102)
+   i = wb(p, i, 105)
+   i = wb(p, i, 108)
+   i = wb(p, i, 101)
+   i = wb(p, i, 62)
+   i = wb(p, i, 32)
+   i = wb(p, i, 60)
+   i = wb(p, i, 116)
+   i = wb(p, i, 97)
+   i = wb(p, i, 114)
+   i = wb(p, i, 103)
+   i = wb(p, i, 101)
+   i = wb(p, i, 116)
+   i = wb(p, i, 95)
+   i = wb(p, i, 105)
+   i = wb(p, i, 100)
+   i = wb(p, i, 120)
+   i = wb(p, i, 62)
+   i = wb(p, i, 32)
+   i = wb(p, i, 60)
+   i = wb(p, i, 112)
+   i = wb(p, i, 97)
+   i = wb(p, i, 116)
+   i = wb(p, i, 99)
+   i = wb(p, i, 104)
+   i = wb(p, i, 95)
+   i = wb(p, i, 114)
+   i = wb(p, i, 101)
+   i = wb(p, i, 108)
+   i = wb(p, i, 95)
+   i = wb(p, i, 111)
+   i = wb(p, i, 102)
+   i = wb(p, i, 102)
+   i = wb(p, i, 62)
+   i = wb(p, i, 32)
+   i = wb(p, i, 60)
+   i = wb(p, i, 115)
+   i = wb(p, i, 121)
+   i = wb(p, i, 109)
+   i = wb(p, i, 95)
+   i = wb(p, i, 105)
+   i = wb(p, i, 100)
+   i = wb(p, i, 120)
+   i = wb(p, i, 62)
+   i = wb(p, i, 10)
+   i = wb(p, i, 32)
+   i = wb(p, i, 32)
+   i = wb(p, i, 105)
+   i = wb(p, i, 110)
+   i = wb(p, i, 113)
+   i = wb(p, i, 95)
+   i = wb(p, i, 105)
+   i = wb(p, i, 109)
+   i = wb(p, i, 103)
+   i = wb(p, i, 98)
+   i = wb(p, i, 117)
+   i = wb(p, i, 105)
+   i = wb(p, i, 108)
+   i = wb(p, i, 100)
+   i = wb(p, i, 32)
+   i = wb(p, i, 101)
+   i = wb(p, i, 120)
+   i = wb(p, i, 116)
+   i = wb(p, i, 114)
+   i = wb(p, i, 97)
+   i = wb(p, i, 99)
+   i = wb(p, i, 116)
+   i = wb(p, i, 32)
+   i = wb(p, i, 60)
+   i = wb(p, i, 105)
+   i = wb(p, i, 109)
+   i = wb(p, i, 103)
+   i = wb(p, i, 102)
+   i = wb(p, i, 105)
+   i = wb(p, i, 108)
+   i = wb(p, i, 101)
+   i = wb(p, i, 62)
+   i = wb(p, i, 32)
+   i = wb(p, i, 60)
+   i = wb(p, i, 110)
+   i = wb(p, i, 97)
+   i = wb(p, i, 109)
+   i = wb(p, i, 101)
+   i = wb(p, i, 62)
+   i = wb(p, i, 32)
+   i = wb(p, i, 60)
+   i = wb(p, i, 111)
+   i = wb(p, i, 117)
+   i = wb(p, i, 116)
+   i = wb(p, i, 95)
+   i = wb(p, i, 102)
+   i = wb(p, i, 105)
+   i = wb(p, i, 108)
+   i = wb(p, i, 101)
+   i = wb(p, i, 62)
+   i = wb(p, i, 10)
+   i = wb(p, i, 32)
+   i = wb(p, i, 32)
+   i = wb(p, i, 105)
+   i = wb(p, i, 110)
+   i = wb(p, i, 113)
+   i = wb(p, i, 95)
+   i = wb(p, i, 105)
+   i = wb(p, i, 109)
+   i = wb(p, i, 103)
+   i = wb(p, i, 98)
+   i = wb(p, i, 117)
+   i = wb(p, i, 105)
+   i = wb(p, i, 108)
+   i = wb(p, i, 100)
    i = wb(p, i, 32)
    i = wb(p, i, 108)
    i = wb(p, i, 105)
@@ -522,18 +705,18 @@ fun set_help(p):
    i = wb(p, i, 10)
    i = wb(p, i, 32)
    i = wb(p, i, 32)
-   i = wb(p, i, 108)
-   i = wb(p, i, 105)
-   i = wb(p, i, 98)
    i = wb(p, i, 105)
    i = wb(p, i, 110)
    i = wb(p, i, 113)
+   i = wb(p, i, 95)
    i = wb(p, i, 105)
    i = wb(p, i, 109)
    i = wb(p, i, 103)
-   i = wb(p, i, 46)
-   i = wb(p, i, 115)
-   i = wb(p, i, 111)
+   i = wb(p, i, 98)
+   i = wb(p, i, 117)
+   i = wb(p, i, 105)
+   i = wb(p, i, 108)
+   i = wb(p, i, 100)
    i = wb(p, i, 32)
    i = wb(p, i, 115)
    i = wb(p, i, 101)
@@ -552,18 +735,18 @@ fun set_help(p):
    i = wb(p, i, 10)
    i = wb(p, i, 32)
    i = wb(p, i, 32)
-   i = wb(p, i, 108)
-   i = wb(p, i, 105)
-   i = wb(p, i, 98)
    i = wb(p, i, 105)
    i = wb(p, i, 110)
    i = wb(p, i, 113)
+   i = wb(p, i, 95)
    i = wb(p, i, 105)
    i = wb(p, i, 109)
    i = wb(p, i, 103)
-   i = wb(p, i, 46)
-   i = wb(p, i, 115)
-   i = wb(p, i, 111)
+   i = wb(p, i, 98)
+   i = wb(p, i, 117)
+   i = wb(p, i, 105)
+   i = wb(p, i, 108)
+   i = wb(p, i, 100)
    i = wb(p, i, 32)
    i = wb(p, i, 115)
    i = wb(p, i, 116)
@@ -595,6 +778,9 @@ fun set_msg_init(p):
    i = wb(p, i, 71)
    i = wb(p, i, 48)
    i = wb(p, i, 49)
+   i = wb(p, i, 32)
+   i = wb(p, i, 118)
+   i = wb(p, i, 50)
    i = wb(p, i, 32)
    i = wb(p, i, 105)
    i = wb(p, i, 110)
@@ -667,6 +853,62 @@ fun set_msg_added(p):
    store8(p + i, 0)
    return i
 
+fun set_msg_reloc(p):
+   i = 0
+   i = wb(p, i, 65)
+   i = wb(p, i, 112)
+   i = wb(p, i, 112)
+   i = wb(p, i, 101)
+   i = wb(p, i, 110)
+   i = wb(p, i, 100)
+   i = wb(p, i, 101)
+   i = wb(p, i, 100)
+   i = wb(p, i, 32)
+   i = wb(p, i, 114)
+   i = wb(p, i, 101)
+   i = wb(p, i, 108)
+   i = wb(p, i, 111)
+   i = wb(p, i, 99)
+   i = wb(p, i, 32)
+   i = wb(p, i, 114)
+   i = wb(p, i, 101)
+   i = wb(p, i, 99)
+   i = wb(p, i, 111)
+   i = wb(p, i, 114)
+   i = wb(p, i, 100)
+   i = wb(p, i, 44)
+   i = wb(p, i, 32)
+   i = wb(p, i, 114)
+   i = wb(p, i, 101)
+   i = wb(p, i, 108)
+   i = wb(p, i, 111)
+   i = wb(p, i, 99)
+   i = wb(p, i, 115)
+   i = wb(p, i, 61)
+   store8(p + i, 0)
+   return i
+
+fun set_msg_extracted(p):
+   i = 0
+   i = wb(p, i, 69)
+   i = wb(p, i, 120)
+   i = wb(p, i, 116)
+   i = wb(p, i, 114)
+   i = wb(p, i, 97)
+   i = wb(p, i, 99)
+   i = wb(p, i, 116)
+   i = wb(p, i, 101)
+   i = wb(p, i, 100)
+   i = wb(p, i, 32)
+   i = wb(p, i, 98)
+   i = wb(p, i, 121)
+   i = wb(p, i, 116)
+   i = wb(p, i, 101)
+   i = wb(p, i, 115)
+   i = wb(p, i, 61)
+   store8(p + i, 0)
+   return i
+
 fun set_msg_sealed(p):
    i = 0
    i = wb(p, i, 83)
@@ -695,6 +937,20 @@ fun set_msg_sealed(p):
    i = wb(p, i, 111)
    i = wb(p, i, 102)
    i = wb(p, i, 102)
+   i = wb(p, i, 61)
+   store8(p + i, 0)
+   return i
+
+fun set_msg_patched(p):
+   i = 0
+   i = wb(p, i, 32)
+   i = wb(p, i, 112)
+   i = wb(p, i, 97)
+   i = wb(p, i, 116)
+   i = wb(p, i, 99)
+   i = wb(p, i, 104)
+   i = wb(p, i, 101)
+   i = wb(p, i, 100)
    i = wb(p, i, 61)
    store8(p + i, 0)
    return i
@@ -768,6 +1024,19 @@ fun set_lbl_entries(p):
    store8(p + i, 0)
    return i
 
+fun set_lbl_relocs(p):
+   i = 0
+   i = wb(p, i, 114)
+   i = wb(p, i, 101)
+   i = wb(p, i, 108)
+   i = wb(p, i, 111)
+   i = wb(p, i, 99)
+   i = wb(p, i, 115)
+   i = wb(p, i, 58)
+   i = wb(p, i, 32)
+   store8(p + i, 0)
+   return i
+
 fun set_lbl_dataend(p):
    i = 0
    i = wb(p, i, 100)
@@ -811,6 +1080,19 @@ fun set_lbl_cksum(p):
    i = wb(p, i, 109)
    i = wb(p, i, 58)
    i = wb(p, i, 32)
+   store8(p + i, 0)
+   return i
+
+fun set_lbl_reloc_tag(p):
+   i = 0
+   i = wb(p, i, 32)
+   i = wb(p, i, 91)
+   i = wb(p, i, 82)
+   i = wb(p, i, 69)
+   i = wb(p, i, 76)
+   i = wb(p, i, 79)
+   i = wb(p, i, 67)
+   i = wb(p, i, 93)
    store8(p + i, 0)
    return i
 
@@ -997,6 +1279,41 @@ fun set_err_open(p):
    store8(p + i, 0)
    return i
 
+fun set_err_notfound(p):
+   i = 0
+   i = wb(p, i, 105)
+   i = wb(p, i, 110)
+   i = wb(p, i, 113)
+   i = wb(p, i, 95)
+   i = wb(p, i, 105)
+   i = wb(p, i, 109)
+   i = wb(p, i, 103)
+   i = wb(p, i, 98)
+   i = wb(p, i, 117)
+   i = wb(p, i, 105)
+   i = wb(p, i, 108)
+   i = wb(p, i, 100)
+   i = wb(p, i, 58)
+   i = wb(p, i, 32)
+   i = wb(p, i, 101)
+   i = wb(p, i, 110)
+   i = wb(p, i, 116)
+   i = wb(p, i, 114)
+   i = wb(p, i, 121)
+   i = wb(p, i, 32)
+   i = wb(p, i, 110)
+   i = wb(p, i, 111)
+   i = wb(p, i, 116)
+   i = wb(p, i, 32)
+   i = wb(p, i, 102)
+   i = wb(p, i, 111)
+   i = wb(p, i, 117)
+   i = wb(p, i, 110)
+   i = wb(p, i, 100)
+   i = wb(p, i, 10)
+   store8(p + i, 0)
+   return i
+
 
 fun do_help(arena):
    p = arena + 8192
@@ -1013,13 +1330,8 @@ fun do_init(arena, argc):
    hdr = arena + 5120
    zero_mem(hdr, 64)
    write_magic(hdr)
-   store64(hdr + 8, 1)
-   store64(hdr + 16, 0)
-   store64(hdr + 24, 0)
+   store64(hdr + 8, 2)
    store64(hdr + 32, 64)
-   store64(hdr + 40, 0)
-   store64(hdr + 48, 0)
-   store64(hdr + 56, 0)
    pwrite_all(fd, hdr, 64, 0)
    syscall(57, fd)
    p = arena + 6144
@@ -1034,8 +1346,7 @@ fun do_add(arena, argc):
       p = arena + 6144
       return write_all(2, p, set_err_open(p))
    hdr = arena + 5120
-   got = pread_all(img_fd, hdr, 64, 0)
-   if got != 64:
+   if pread_all(img_fd, hdr, 64, 0) != 64:
       syscall(57, img_fd)
       p = arena + 6144
       return write_all(2, p, set_err_bad(p))
@@ -1052,15 +1363,15 @@ fun do_add(arena, argc):
       syscall(57, img_fd)
       p = arena + 6144
       return write_all(2, p, set_err_open(p))
-   data_end = load64(hdr + 32)
-   entry_off = data_end
+   entry_off = load64(hdr + 32)
    ehdr = arena + 5632
    zero_mem(ehdr, 80)
    name_ptr = arg_at(arena, 3)
    nlen = cstr_len(name_ptr)
    if nlen > 63:
       nlen = 63
-   store64(ehdr + 8, nlen)
+   store8(ehdr + 8, nlen)
+   store8(ehdr + 15, 0)
    k = 0
    cyc k < nlen:
       store8(ehdr + 16 + k, load8(name_ptr + k))
@@ -1090,6 +1401,120 @@ fun do_add(arena, argc):
    print_uint(p, write_pos)
    return put_nl(p)
 
+fun do_reloc(arena, argc):
+   if argc < 6:
+      p = arena + 6144
+      return write_all(2, p, set_err_arg(p))
+   img_fd = syscall(56, 0 - 100, arg_at(arena, 2), 2, 0)
+   if img_fd < 0:
+      p = arena + 6144
+      return write_all(2, p, set_err_open(p))
+   hdr = arena + 5120
+   if pread_all(img_fd, hdr, 64, 0) != 64:
+      syscall(57, img_fd)
+      p = arena + 6144
+      return write_all(2, p, set_err_bad(p))
+   if check_magic(hdr) == 0:
+      syscall(57, img_fd)
+      p = arena + 6144
+      return write_all(2, p, set_err_bad(p))
+   if load64(hdr + 16) != 0:
+      syscall(57, img_fd)
+      p = arena + 6144
+      return write_all(2, p, set_err_sealed(p))
+   entry_off = load64(hdr + 32)
+   ehdr = arena + 5632
+   zero_mem(ehdr, 80)
+   store64(ehdr, 24)
+   tlen = set_tag_reloc(ehdr + 16)
+   store8(ehdr + 8, tlen)
+   store8(ehdr + 15, 1)
+   pwrite_all(img_fd, ehdr, 80, entry_off)
+   rec = arena + 6144
+   store64(rec + 0, parse_uint(arg_at(arena, 3)))
+   store64(rec + 8, parse_uint(arg_at(arena, 4)))
+   store64(rec + 16, parse_uint(arg_at(arena, 5)))
+   pwrite_all(img_fd, rec, 24, entry_off + 80)
+   new_relocs = load64(hdr + 56) + 1
+   store64(hdr + 24, load64(hdr + 24) + 1)
+   store64(hdr + 32, entry_off + 104)
+   store64(hdr + 56, new_relocs)
+   pwrite_all(img_fd, hdr, 64, 0)
+   syscall(57, img_fd)
+   p = arena + 6144
+   write_all(1, p, set_msg_reloc(p))
+   print_uint(p, new_relocs)
+   return put_nl(p)
+
+fun do_extract(arena, argc):
+   if argc < 5:
+      p = arena + 6144
+      return write_all(2, p, set_err_arg(p))
+   img_fd = syscall(56, 0 - 100, arg_at(arena, 2), 0, 0)
+   if img_fd < 0:
+      p = arena + 6144
+      return write_all(2, p, set_err_open(p))
+   hdr = arena + 5120
+   if pread_all(img_fd, hdr, 64, 0) != 64:
+      syscall(57, img_fd)
+      p = arena + 6144
+      return write_all(2, p, set_err_bad(p))
+   if check_magic(hdr) == 0:
+      syscall(57, img_fd)
+      p = arena + 6144
+      return write_all(2, p, set_err_bad(p))
+   target_name = arg_at(arena, 3)
+   count = load64(hdr + 24)
+   ehdr = arena + 5632
+   off = 64
+   found_off = 0
+   found_len = 0
+   found = 0
+   idx = 0
+   cyc idx < count:
+      if pread_all(img_fd, ehdr, 80, off) != 80:
+         idx = count
+      else:
+         plen = load64(ehdr)
+         store8(ehdr + 79, 0)
+         if load8(ehdr + 15) == 0:
+            if str_eq(ehdr + 16, target_name) == 1:
+               found_off = off + 80
+               found_len = plen
+               found = 1
+               idx = count
+         off = off + 80 + plen
+         idx = idx + 1
+   if found == 0:
+      syscall(57, img_fd)
+      p = arena + 6144
+      return write_all(2, p, set_err_notfound(p))
+   out_fd = syscall(56, 0 - 100, arg_at(arena, 4), 577, 420)
+   if out_fd < 0:
+      syscall(57, img_fd)
+      p = arena + 6144
+      return write_all(2, p, set_err_open(p))
+   buf = arena + 8192
+   rem = found_len
+   pos = found_off
+   cyc rem > 0:
+      chunk = rem
+      if chunk > 8192:
+         chunk = 8192
+      n = pread_all(img_fd, buf, chunk, pos)
+      if n <= 0:
+         rem = 0
+      else:
+         write_all(out_fd, buf, n)
+         pos = pos + n
+         rem = rem - n
+   syscall(57, out_fd)
+   syscall(57, img_fd)
+   p = arena + 6144
+   write_all(1, p, set_msg_extracted(p))
+   print_uint(p, found_len)
+   return put_nl(p)
+
 fun do_list(arena, argc):
    if argc < 3:
       p = arena + 6144
@@ -1108,29 +1533,65 @@ fun do_list(arena, argc):
       p = arena + 6144
       return write_all(2, p, set_err_bad(p))
    count = load64(hdr + 24)
-   data_end = load64(hdr + 32)
    ehdr = arena + 5632
    tmp = arena + 6144
    off = 64
    idx = 0
    cyc idx < count:
-      if off >= data_end:
+      if pread_all(img_fd, ehdr, 80, off) != 80:
          idx = count
       else:
-         if pread_all(img_fd, ehdr, 80, off) != 80:
-            idx = count
-         else:
-            plen = load64(ehdr)
-            store8(ehdr + 79, 0)
-            puts_cstr(ehdr + 16)
-            put_sp(tmp)
-            print_uint(tmp, plen)
-            put_sp(tmp)
-            print_uint(tmp, off)
-            put_nl(tmp)
-            off = off + 80 + plen
-            idx = idx + 1
+         plen = load64(ehdr)
+         etype = load8(ehdr + 15)
+         store8(ehdr + 79, 0)
+         print_uint(tmp, idx)
+         put_sp(tmp)
+         puts_cstr(ehdr + 16)
+         put_sp(tmp)
+         print_uint(tmp, plen)
+         put_sp(tmp)
+         print_uint(tmp, off)
+         if etype == 1:
+            write_all(1, tmp, set_lbl_reloc_tag(tmp))
+         put_nl(tmp)
+         off = off + 80 + plen
+         idx = idx + 1
    return syscall(57, img_fd)
+
+fun apply_relocs(img_fd, arena, count, idx_off):
+   ehdr = arena + 5632
+   rec = arena + 6144
+   t_idx_rec = arena + 6176
+   s_idx_rec = arena + 6208
+   val_buf = arena + 6240
+   patched = 0
+   off = 64
+   i = 0
+   cyc i < count:
+      if pread_all(img_fd, ehdr, 80, off) != 80:
+         i = count
+      else:
+         plen = load64(ehdr)
+         if load8(ehdr + 15) == 1:
+            if plen == 24:
+               if pread_all(img_fd, rec, 24, off + 80) == 24:
+                  t_idx = load64(rec + 0)
+                  p_rel = load64(rec + 8)
+                  s_idx = load64(rec + 16)
+                  if t_idx < count:
+                     if s_idx < count:
+                        pread_all(img_fd, t_idx_rec, 16, idx_off + t_idx * 16)
+                        pread_all(img_fd, s_idx_rec, 16, idx_off + s_idx * 16)
+                        t_base = load64(t_idx_rec)
+                        t_len = load64(t_idx_rec + 8)
+                        s_base = load64(s_idx_rec)
+                        if p_rel + 8 <= t_len:
+                           store64(val_buf, s_base + 80)
+                           pwrite_all(img_fd, val_buf, 8, t_base + 80 + p_rel)
+                           patched = patched + 1
+         off = off + 80 + plen
+         i = i + 1
+   return patched
 
 fun do_seal(arena, argc):
    if argc < 3:
@@ -1150,8 +1611,7 @@ fun do_seal(arena, argc):
       p = arena + 6144
       return write_all(2, p, set_err_bad(p))
    count = load64(hdr + 24)
-   data_end = load64(hdr + 32)
-   idx_off = data_end
+   idx_off = load64(hdr + 32)
    write_pos = idx_off
    ehdr = arena + 5632
    rec = arena + 6144
@@ -1167,9 +1627,11 @@ fun do_seal(arena, argc):
          store64(rec + 8, plen)
          pwrite_all(img_fd, rec, 16, write_pos)
          write_pos = write_pos + 16
-         cksum = fnv1a_byte(cksum, plen)
+         cksum = fnv1a_step(cksum, plen)
          off = off + 80 + plen
          i = i + 1
+   patched = apply_relocs(img_fd, arena, count, idx_off)
+   cksum = fnv1a_step(cksum, patched)
    store64(hdr + 16, 1)
    store64(hdr + 40, idx_off)
    store64(hdr + 48, cksum)
@@ -1178,6 +1640,8 @@ fun do_seal(arena, argc):
    p = arena + 6144
    write_all(1, p, set_msg_sealed(p))
    print_uint(p, idx_off)
+   write_all(1, p, set_msg_patched(p))
+   print_uint(p, patched)
    write_all(1, p, set_msg_cksum(p))
    print_uint(p, cksum)
    return put_nl(p)
@@ -1207,6 +1671,9 @@ fun do_status(arena, argc):
    write_all(1, p, set_lbl_entries(p))
    print_uint(p, load64(hdr + 24))
    put_nl(p)
+   write_all(1, p, set_lbl_relocs(p))
+   print_uint(p, load64(hdr + 56))
+   put_nl(p)
    write_all(1, p, set_lbl_dataend(p))
    print_uint(p, load64(hdr + 32))
    put_nl(p)
@@ -1217,33 +1684,36 @@ fun do_status(arena, argc):
    print_uint(p, load64(hdr + 48))
    return put_nl(p)
 
+fun dispatch(arena, argc, cmd):
+   p = arena + 6144
+   set_cmd_init(p)
+   if str_eq(cmd, p) == 1:
+      return do_init(arena, argc)
+   set_cmd_add(p)
+   if str_eq(cmd, p) == 1:
+      return do_add(arena, argc)
+   set_cmd_reloc(p)
+   if str_eq(cmd, p) == 1:
+      return do_reloc(arena, argc)
+   set_cmd_extract(p)
+   if str_eq(cmd, p) == 1:
+      return do_extract(arena, argc)
+   set_cmd_list(p)
+   if str_eq(cmd, p) == 1:
+      return do_list(arena, argc)
+   set_cmd_seal(p)
+   if str_eq(cmd, p) == 1:
+      return do_seal(arena, argc)
+   set_cmd_status(p)
+   if str_eq(cmd, p) == 1:
+      return do_status(arena, argc)
+   return do_help(arena)
+
 arena = syscall(222, 0, 65536, 3, 34, 0 - 1, 0)
 if arena > 0:
    argc = load_argv(arena)
    if argc >= 2:
-      cmd = arg_at(arena, 1)
-      p = arena + 6144
-      set_cmd_init(p)
-      if str_eq(cmd, p) == 1:
-         do_init(arena, argc)
-      else:
-         set_cmd_add(p)
-         if str_eq(cmd, p) == 1:
-            do_add(arena, argc)
-         else:
-            set_cmd_list(p)
-            if str_eq(cmd, p) == 1:
-               do_list(arena, argc)
-            else:
-               set_cmd_seal(p)
-               if str_eq(cmd, p) == 1:
-                  do_seal(arena, argc)
-               else:
-                  set_cmd_status(p)
-                  if str_eq(cmd, p) == 1:
-                     do_status(arena, argc)
-                  else:
-                     do_help(arena)
+      dispatch(arena, argc, arg_at(arena, 1))
    else:
       do_help(arena)
    syscall(215, arena, 65536)
