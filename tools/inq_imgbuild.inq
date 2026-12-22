@@ -96,6 +96,9 @@ fun parse_uint(p):
    return val
 
 fun write_uint_buf(p, idx, val):
+   if val < 0:
+      idx = wb(p, idx, 45)
+      val = 0 - val
    if val == 0:
       return wb(p, idx, 48)
    div = 1
@@ -194,8 +197,13 @@ fun arg_at(arena, idx):
    return load64(arena + 4096 + idx * 8)
 
 fun fnv1a_step(h, b):
-   h = h * 1099511628211
-   h = h + b
+   h = h * 16777619 + b
+   if h < 0:
+      h = 0 - h
+   q = h / 4294967291
+   h = h - q * 4294967291
+   if h < 0:
+      h = 0 - h
    return h
 
 
