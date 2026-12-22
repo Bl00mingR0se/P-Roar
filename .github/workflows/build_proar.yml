@@ -17,19 +17,20 @@ jobs:
       - name: Checkout P-Roar
         uses: actions/checkout@v4
 
-      - name: Download Inquisition compiler (latest release)
-        shell: bash
-        run: |
-          set -euo pipefail
-          curl -fsSL "https://github.com/Bl00mingR0se/Inquisition-language/releases/latest/download/inquisition-linux-x86_64" -o /tmp/inquisition
-          chmod +x /tmp/inquisition
+      - name: Run Inquisition Manifest Runner (latest release)
+        uses: Bl00mingR0se/Inquisition-language@main
+        with:
+          manifest: build.manifest
+          version: latest
 
       - name: Emit ARM64 ELF64 binaries
         shell: bash
         run: |
           set -euo pipefail
+          INQ="${RUNNER_TEMP}/inquisition"
+          chmod +x "$INQ"
           mkdir -p out
-          /tmp/inquisition --emit-arm64 "tools/inq_imgbuild.inq" "out/inq_imgbuild-arm64"
+          "$INQ" --emit-arm64 "tools/inq_imgbuild.inq" "out/inq_imgbuild-arm64"
           test -s "out/inq_imgbuild-arm64"
           ls -lh out/inq_imgbuild-arm64
 
