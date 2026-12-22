@@ -1,0 +1,4 @@
+# kind|name|source (local path, https URL, or target_idx:patch_rel_off:sym_idx for reloc)
+file|readme|README.md
+file|manifest|build.manifest
+reloc|fixup_0|0:0:1
