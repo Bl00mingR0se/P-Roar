@@ -23,16 +23,19 @@ jobs:
           manifest: build.manifest
           version: latest
 
-      - name: Emit ARM64 ELF64 binaries
+      - name: Emit all 7 P-Roar ARM64 ELF64 binaries
         shell: bash
         run: |
           set -euo pipefail
           INQ="${RUNNER_TEMP}/inquisition"
           chmod +x "$INQ"
           mkdir -p out
-          "$INQ" --emit-arm64 "tools/inq_imgbuild.inq" "out/inq_imgbuild-arm64"
-          test -s "out/inq_imgbuild-arm64"
-          ls -lh out/inq_imgbuild-arm64
+          for tool in inq_imgbuild proar_pp proar_abi_a64 proar_cc proar_ld proar_sec proar_graph; do
+            echo "=== Emitting out/${tool}-arm64 ==="
+            "$INQ" --emit-arm64 "tools/${tool}.inq" "out/${tool}-arm64"
+            test -s "out/${tool}-arm64"
+          done
+          ls -lh out/
 
       - name: Upload P-Roar ARM64 artifacts
         uses: actions/upload-artifact@v4
