@@ -1,0 +1,40 @@
+name: Build P-Roar (ARM64)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-arm64:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout P-Roar
+        uses: actions/checkout@v4
+
+      - name: Download Inquisition compiler (latest release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/Bl00mingR0se/Inquisition-language/releases/latest/download/inquisition-linux-x86_64" -o /tmp/inquisition
+          chmod +x /tmp/inquisition
+
+      - name: Emit ARM64 ELF64 binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          /tmp/inquisition --emit-arm64 "tools/inq_imgbuild.inq" "out/inq_imgbuild-arm64"
+          test -s "out/inq_imgbuild-arm64"
+          ls -lh out/inq_imgbuild-arm64
+
+      - name: Upload P-Roar ARM64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: P-Roar-arm64
+          path: out/*
