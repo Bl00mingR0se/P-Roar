@@ -1,0 +1,516 @@
+# Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
+# tools/proar_graph.inq - Streaming build queue & 5 GB RAM ceiling checker
+# Flat 64 KiB mmap arena | Zero heap | Zero GC | Tracks budget vs 5242880 KiB cap
+
+fun wb(addr, idx, ch):
+   store8(addr + idx, ch)
+   return idx + 1
+
+fun write_all(fd, buf, len):
+   sent = 0
+   cyc sent < len:
+      n = syscall(64, fd, buf + sent, len - sent)
+      if n <= 0:
+         return sent
+      sent = sent + n
+   return sent
+
+fun pread_all(fd, buf, len, off):
+   got = 0
+   cyc got < len:
+      n = syscall(67, fd, buf + got, len - got, off + got)
+      if n <= 0:
+         return got
+      got = got + n
+   return got
+
+fun pwrite_all(fd, buf, len, off):
+   sent = 0
+   cyc sent < len:
+      n = syscall(68, fd, buf + sent, len - sent, off + sent)
+      if n <= 0:
+         return sent
+      sent = sent + n
+   return sent
+
+fun cstr_len(p):
+   i = 0
+   cyc load8(p + i) != 0:
+      i = i + 1
+   return i
+
+fun puts_cstr(p):
+   return write_all(1, p, cstr_len(p))
+
+fun put_nl(tmp):
+   store8(tmp, 10)
+   return write_all(1, tmp, 1)
+
+fun put_sp(tmp):
+   store8(tmp, 32)
+   return write_all(1, tmp, 1)
+
+fun str_eq(a, b):
+   i = 0
+   cyc 1 == 1:
+      ca = load8(a + i)
+      cb = load8(b + i)
+      if ca != cb:
+         return 0
+      if ca == 0:
+         return 1
+      i = i + 1
+   return 0
+
+fun str_starts_with(s, prefix):
+   i = 0
+   cyc load8(prefix + i) != 0:
+      if load8(s + i) != load8(prefix + i):
+         return 0
+      i = i + 1
+   return 1
+
+fun parse_uint(p):
+   val = 0
+   i = 0
+   cyc 1 == 1:
+      c = load8(p + i)
+      if c < 48:
+         return val
+      if c > 57:
+         return val
+      val = val * 10 + (c - 48)
+      i = i + 1
+   return val
+
+fun write_uint_buf(p, idx, val):
+   if val < 0:
+      idx = wb(p, idx, 45)
+      val = 0 - val
+   if val == 0:
+      return wb(p, idx, 48)
+   div = 1
+   cyc div <= val / 10:
+      div = div * 10
+   cyc div > 0:
+      d = val / div
+      idx = wb(p, idx, 48 + d)
+      val = val - d * div
+      div = div / 10
+   return idx
+
+fun print_uint(tmp, val):
+   n = write_uint_buf(tmp, 0, val)
+   return write_all(1, tmp, n)
+
+fun zero_mem(p, len):
+   i = 0
+   cyc i < len:
+      store8(p + i, 0)
+      i = i + 1
+   return 0
+
+fun load32_le(p):
+   b0 = load8(p + 0)
+   b1 = load8(p + 1)
+   b2 = load8(p + 2)
+   b3 = load8(p + 3)
+   return b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+
+fun load16_le(p):
+   return load8(p + 0) + load8(p + 1) * 256
+
+fun store32_le(p, val):
+   store8(p + 0, val - (val / 256) * 256)
+   v1 = val / 256
+   store8(p + 1, v1 - (v1 / 256) * 256)
+   v2 = v1 / 256
+   store8(p + 2, v2 - (v2 / 256) * 256)
+   v3 = v2 / 256
+   store8(p + 3, v3 - (v3 / 256) * 256)
+   return 0
+
+fun parse_argv_table(arena, total):
+   cmdbuf = arena
+   tbl = arena + 4096
+   argc = 0
+   in_arg = 0
+   i = 0
+   cyc i < total:
+      ch = load8(cmdbuf + i)
+      if ch == 0:
+         in_arg = 0
+      else:
+         if in_arg == 0:
+            if argc < 64:
+               store64(tbl + argc * 8, cmdbuf + i)
+               argc = argc + 1
+            in_arg = 1
+      i = i + 1
+   return argc
+
+fun load_argv(arena):
+   path = arena + 4608
+   set_proc_cmdline(path)
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      return 0
+   cmdbuf = arena
+   total = 0
+   done = 0
+   cyc done == 0:
+      if total >= 4095:
+         done = 1
+      else:
+         n = syscall(63, fd, cmdbuf + total, 4095 - total)
+         if n <= 0:
+            done = 1
+         else:
+            total = total + n
+   syscall(57, fd)
+   store8(cmdbuf + total, 0)
+   return parse_argv_table(arena, total)
+
+fun arg_at(arena, idx):
+   return load64(arena + 4096 + idx * 8)
+
+
+fun set_proc_cmdline(p):
+   i = 0
+   i = wb(p, i, 47)
+   i = wb(p, i, 112)
+   i = wb(p, i, 114)
+   i = wb(p, i, 111)
+   i = wb(p, i, 99)
+   i = wb(p, i, 47)
+   i = wb(p, i, 115)
+   i = wb(p, i, 101)
+   i = wb(p, i, 108)
+   i = wb(p, i, 102)
+   i = wb(p, i, 47)
+   i = wb(p, i, 99)
+   i = wb(p, i, 109)
+   i = wb(p, i, 100)
+   i = wb(p, i, 108)
+   i = wb(p, i, 105)
+   i = wb(p, i, 110)
+   i = wb(p, i, 101)
+   store8(p + i, 0)
+   return i
+
+fun set_usage(p):
+   i = 0
+   i = wb(p, i, 112)
+   i = wb(p, i, 114)
+   i = wb(p, i, 111)
+   i = wb(p, i, 97)
+   i = wb(p, i, 114)
+   i = wb(p, i, 95)
+   i = wb(p, i, 103)
+   i = wb(p, i, 114)
+   i = wb(p, i, 97)
+   i = wb(p, i, 112)
+   i = wb(p, i, 104)
+   i = wb(p, i, 32)
+   i = wb(p, i, 118)
+   i = wb(p, i, 49)
+   i = wb(p, i, 46)
+   i = wb(p, i, 48)
+   i = wb(p, i, 32)
+   i = wb(p, i, 45)
+   i = wb(p, i, 32)
+   i = wb(p, i, 85)
+   i = wb(p, i, 115)
+   i = wb(p, i, 97)
+   i = wb(p, i, 103)
+   i = wb(p, i, 101)
+   i = wb(p, i, 58)
+   i = wb(p, i, 32)
+   i = wb(p, i, 112)
+   i = wb(p, i, 114)
+   i = wb(p, i, 111)
+   i = wb(p, i, 97)
+   i = wb(p, i, 114)
+   i = wb(p, i, 95)
+   i = wb(p, i, 103)
+   i = wb(p, i, 114)
+   i = wb(p, i, 97)
+   i = wb(p, i, 112)
+   i = wb(p, i, 104)
+   i = wb(p, i, 32)
+   i = wb(p, i, 60)
+   i = wb(p, i, 109)
+   i = wb(p, i, 97)
+   i = wb(p, i, 110)
+   i = wb(p, i, 105)
+   i = wb(p, i, 102)
+   i = wb(p, i, 101)
+   i = wb(p, i, 115)
+   i = wb(p, i, 116)
+   i = wb(p, i, 95)
+   i = wb(p, i, 102)
+   i = wb(p, i, 105)
+   i = wb(p, i, 108)
+   i = wb(p, i, 101)
+   i = wb(p, i, 62)
+   i = wb(p, i, 32)
+   i = wb(p, i, 91)
+   i = wb(p, i, 112)
+   i = wb(p, i, 101)
+   i = wb(p, i, 97)
+   i = wb(p, i, 107)
+   i = wb(p, i, 95)
+   i = wb(p, i, 114)
+   i = wb(p, i, 115)
+   i = wb(p, i, 115)
+   i = wb(p, i, 95)
+   i = wb(p, i, 107)
+   i = wb(p, i, 98)
+   i = wb(p, i, 93)
+   i = wb(p, i, 10)
+   store8(p + i, 0)
+   return i
+
+fun set_err_open(p):
+   i = 0
+   i = wb(p, i, 112)
+   i = wb(p, i, 114)
+   i = wb(p, i, 111)
+   i = wb(p, i, 97)
+   i = wb(p, i, 114)
+   i = wb(p, i, 95)
+   i = wb(p, i, 103)
+   i = wb(p, i, 114)
+   i = wb(p, i, 97)
+   i = wb(p, i, 112)
+   i = wb(p, i, 104)
+   i = wb(p, i, 58)
+   i = wb(p, i, 32)
+   i = wb(p, i, 99)
+   i = wb(p, i, 97)
+   i = wb(p, i, 110)
+   i = wb(p, i, 110)
+   i = wb(p, i, 111)
+   i = wb(p, i, 116)
+   i = wb(p, i, 32)
+   i = wb(p, i, 111)
+   i = wb(p, i, 112)
+   i = wb(p, i, 101)
+   i = wb(p, i, 110)
+   i = wb(p, i, 32)
+   i = wb(p, i, 109)
+   i = wb(p, i, 97)
+   i = wb(p, i, 110)
+   i = wb(p, i, 105)
+   i = wb(p, i, 102)
+   i = wb(p, i, 101)
+   i = wb(p, i, 115)
+   i = wb(p, i, 116)
+   i = wb(p, i, 10)
+   store8(p + i, 0)
+   return i
+
+fun set_lbl_units(p):
+   i = 0
+   i = wb(p, i, 117)
+   i = wb(p, i, 110)
+   i = wb(p, i, 105)
+   i = wb(p, i, 116)
+   i = wb(p, i, 115)
+   i = wb(p, i, 95)
+   i = wb(p, i, 113)
+   i = wb(p, i, 117)
+   i = wb(p, i, 101)
+   i = wb(p, i, 117)
+   i = wb(p, i, 101)
+   i = wb(p, i, 100)
+   i = wb(p, i, 58)
+   i = wb(p, i, 32)
+   store8(p + i, 0)
+   return i
+
+fun set_lbl_cap(p):
+   i = 0
+   i = wb(p, i, 114)
+   i = wb(p, i, 97)
+   i = wb(p, i, 109)
+   i = wb(p, i, 95)
+   i = wb(p, i, 99)
+   i = wb(p, i, 101)
+   i = wb(p, i, 105)
+   i = wb(p, i, 108)
+   i = wb(p, i, 105)
+   i = wb(p, i, 110)
+   i = wb(p, i, 103)
+   i = wb(p, i, 95)
+   i = wb(p, i, 107)
+   i = wb(p, i, 98)
+   i = wb(p, i, 58)
+   i = wb(p, i, 32)
+   i = wb(p, i, 53)
+   i = wb(p, i, 50)
+   i = wb(p, i, 52)
+   i = wb(p, i, 50)
+   i = wb(p, i, 56)
+   i = wb(p, i, 56)
+   i = wb(p, i, 48)
+   i = wb(p, i, 32)
+   i = wb(p, i, 40)
+   i = wb(p, i, 53)
+   i = wb(p, i, 32)
+   i = wb(p, i, 71)
+   i = wb(p, i, 66)
+   i = wb(p, i, 41)
+   i = wb(p, i, 10)
+   store8(p + i, 0)
+   return i
+
+fun set_lbl_ok(p):
+   i = 0
+   i = wb(p, i, 80)
+   i = wb(p, i, 65)
+   i = wb(p, i, 83)
+   i = wb(p, i, 83)
+   i = wb(p, i, 58)
+   i = wb(p, i, 32)
+   i = wb(p, i, 119)
+   i = wb(p, i, 105)
+   i = wb(p, i, 116)
+   i = wb(p, i, 104)
+   i = wb(p, i, 105)
+   i = wb(p, i, 110)
+   i = wb(p, i, 32)
+   i = wb(p, i, 53)
+   i = wb(p, i, 32)
+   i = wb(p, i, 71)
+   i = wb(p, i, 66)
+   i = wb(p, i, 32)
+   i = wb(p, i, 82)
+   i = wb(p, i, 65)
+   i = wb(p, i, 77)
+   i = wb(p, i, 32)
+   i = wb(p, i, 99)
+   i = wb(p, i, 101)
+   i = wb(p, i, 105)
+   i = wb(p, i, 108)
+   i = wb(p, i, 105)
+   i = wb(p, i, 110)
+   i = wb(p, i, 103)
+   i = wb(p, i, 44)
+   i = wb(p, i, 32)
+   i = wb(p, i, 112)
+   i = wb(p, i, 101)
+   i = wb(p, i, 97)
+   i = wb(p, i, 107)
+   i = wb(p, i, 95)
+   i = wb(p, i, 107)
+   i = wb(p, i, 98)
+   i = wb(p, i, 61)
+   store8(p + i, 0)
+   return i
+
+fun set_lbl_over(p):
+   i = 0
+   i = wb(p, i, 70)
+   i = wb(p, i, 65)
+   i = wb(p, i, 73)
+   i = wb(p, i, 76)
+   i = wb(p, i, 58)
+   i = wb(p, i, 32)
+   i = wb(p, i, 101)
+   i = wb(p, i, 120)
+   i = wb(p, i, 99)
+   i = wb(p, i, 101)
+   i = wb(p, i, 101)
+   i = wb(p, i, 100)
+   i = wb(p, i, 115)
+   i = wb(p, i, 32)
+   i = wb(p, i, 53)
+   i = wb(p, i, 32)
+   i = wb(p, i, 71)
+   i = wb(p, i, 66)
+   i = wb(p, i, 32)
+   i = wb(p, i, 82)
+   i = wb(p, i, 65)
+   i = wb(p, i, 77)
+   i = wb(p, i, 32)
+   i = wb(p, i, 99)
+   i = wb(p, i, 101)
+   i = wb(p, i, 105)
+   i = wb(p, i, 108)
+   i = wb(p, i, 105)
+   i = wb(p, i, 110)
+   i = wb(p, i, 103)
+   i = wb(p, i, 33)
+   i = wb(p, i, 32)
+   i = wb(p, i, 112)
+   i = wb(p, i, 101)
+   i = wb(p, i, 97)
+   i = wb(p, i, 107)
+   i = wb(p, i, 95)
+   i = wb(p, i, 107)
+   i = wb(p, i, 98)
+   i = wb(p, i, 61)
+   store8(p + i, 0)
+   return i
+
+
+fun count_manifest_units(arena, path, peak_kb):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      p = arena + 4608
+      return write_all(2, p, set_err_open(p))
+   buf = arena + 8192
+   units = 0
+   at_start = 1
+   is_comment = 0
+   done = 0
+   cyc done == 0:
+      n = syscall(63, fd, buf, 8192)
+      if n <= 0:
+         done = 1
+      else:
+         i = 0
+         cyc i < n:
+            ch = load8(buf + i)
+            if at_start == 1:
+               if ch == 35:
+                  is_comment = 1
+               else:
+                  if ch != 10:
+                     if ch != 13:
+                        if ch != 32:
+                           units = units + 1
+                           is_comment = 0
+               at_start = 0
+            if ch == 10:
+               at_start = 1
+               is_comment = 0
+            i = i + 1
+   syscall(57, fd)
+   p = arena + 4608
+   write_all(1, p, set_lbl_units(p))
+   print_uint(p, units)
+   put_nl(p)
+   write_all(1, p, set_lbl_cap(p))
+   if peak_kb <= 5242880:
+      write_all(1, p, set_lbl_ok(p))
+   else:
+      write_all(1, p, set_lbl_over(p))
+   print_uint(p, peak_kb)
+   return put_nl(p)
+
+arena = syscall(222, 0, 65536, 3, 34, 0 - 1, 0)
+if arena > 0:
+   argc = load_argv(arena)
+   if argc >= 2:
+      pk = 64
+      if argc >= 3:
+         pk = parse_uint(arg_at(arena, 2))
+      count_manifest_units(arena, arg_at(arena, 1), pk)
+   else:
+      p = arena + 4608
+      write_all(1, p, set_usage(p))
+   syscall(215, arena, 65536)
+syscall(94, 0)
+
