@@ -1,0 +1,465 @@
+# Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
+# tools/proar_cc.inq - Minimal AArch64 ELF64 machine-code emitter (zero Clang/GAS)
+# Emits hardened static ELF64 (BTI c landing pad + NX stack + W^X PF_R|PF_X)
+
+fun wb(addr, idx, ch):
+   store8(addr + idx, ch)
+   return idx + 1
+
+fun write_all(fd, buf, len):
+   sent = 0
+   cyc sent < len:
+      n = syscall(64, fd, buf + sent, len - sent)
+      if n <= 0:
+         return sent
+      sent = sent + n
+   return sent
+
+fun pread_all(fd, buf, len, off):
+   got = 0
+   cyc got < len:
+      n = syscall(67, fd, buf + got, len - got, off + got)
+      if n <= 0:
+         return got
+      got = got + n
+   return got
+
+fun pwrite_all(fd, buf, len, off):
+   sent = 0
+   cyc sent < len:
+      n = syscall(68, fd, buf + sent, len - sent, off + sent)
+      if n <= 0:
+         return sent
+      sent = sent + n
+   return sent
+
+fun cstr_len(p):
+   i = 0
+   cyc load8(p + i) != 0:
+      i = i + 1
+   return i
+
+fun puts_cstr(p):
+   return write_all(1, p, cstr_len(p))
+
+fun put_nl(tmp):
+   store8(tmp, 10)
+   return write_all(1, tmp, 1)
+
+fun put_sp(tmp):
+   store8(tmp, 32)
+   return write_all(1, tmp, 1)
+
+fun str_eq(a, b):
+   i = 0
+   cyc 1 == 1:
+      ca = load8(a + i)
+      cb = load8(b + i)
+      if ca != cb:
+         return 0
+      if ca == 0:
+         return 1
+      i = i + 1
+   return 0
+
+fun str_starts_with(s, prefix):
+   i = 0
+   cyc load8(prefix + i) != 0:
+      if load8(s + i) != load8(prefix + i):
+         return 0
+      i = i + 1
+   return 1
+
+fun parse_uint(p):
+   val = 0
+   i = 0
+   cyc 1 == 1:
+      c = load8(p + i)
+      if c < 48:
+         return val
+      if c > 57:
+         return val
+      val = val * 10 + (c - 48)
+      i = i + 1
+   return val
+
+fun write_uint_buf(p, idx, val):
+   if val < 0:
+      idx = wb(p, idx, 45)
+      val = 0 - val
+   if val == 0:
+      return wb(p, idx, 48)
+   div = 1
+   cyc div <= val / 10:
+      div = div * 10
+   cyc div > 0:
+      d = val / div
+      idx = wb(p, idx, 48 + d)
+      val = val - d * div
+      div = div / 10
+   return idx
+
+fun print_uint(tmp, val):
+   n = write_uint_buf(tmp, 0, val)
+   return write_all(1, tmp, n)
+
+fun zero_mem(p, len):
+   i = 0
+   cyc i < len:
+      store8(p + i, 0)
+      i = i + 1
+   return 0
+
+fun load32_le(p):
+   b0 = load8(p + 0)
+   b1 = load8(p + 1)
+   b2 = load8(p + 2)
+   b3 = load8(p + 3)
+   return b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+
+fun load16_le(p):
+   return load8(p + 0) + load8(p + 1) * 256
+
+fun store32_le(p, val):
+   store8(p + 0, val - (val / 256) * 256)
+   v1 = val / 256
+   store8(p + 1, v1 - (v1 / 256) * 256)
+   v2 = v1 / 256
+   store8(p + 2, v2 - (v2 / 256) * 256)
+   v3 = v2 / 256
+   store8(p + 3, v3 - (v3 / 256) * 256)
+   return 0
+
+fun parse_argv_table(arena, total):
+   cmdbuf = arena
+   tbl = arena + 4096
+   argc = 0
+   in_arg = 0
+   i = 0
+   cyc i < total:
+      ch = load8(cmdbuf + i)
+      if ch == 0:
+         in_arg = 0
+      else:
+         if in_arg == 0:
+            if argc < 64:
+               store64(tbl + argc * 8, cmdbuf + i)
+               argc = argc + 1
+            in_arg = 1
+      i = i + 1
+   return argc
+
+fun load_argv(arena):
+   path = arena + 4608
+   set_proc_cmdline(path)
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      return 0
+   cmdbuf = arena
+   total = 0
+   done = 0
+   cyc done == 0:
+      if total >= 4095:
+         done = 1
+      else:
+         n = syscall(63, fd, cmdbuf + total, 4095 - total)
+         if n <= 0:
+            done = 1
+         else:
+            total = total + n
+   syscall(57, fd)
+   store8(cmdbuf + total, 0)
+   return parse_argv_table(arena, total)
+
+fun arg_at(arena, idx):
+   return load64(arena + 4096 + idx * 8)
+
+
+fun set_proc_cmdline(p):
+   i = 0
+   i = wb(p, i, 47)
+   i = wb(p, i, 112)
+   i = wb(p, i, 114)
+   i = wb(p, i, 111)
+   i = wb(p, i, 99)
+   i = wb(p, i, 47)
+   i = wb(p, i, 115)
+   i = wb(p, i, 101)
+   i = wb(p, i, 108)
+   i = wb(p, i, 102)
+   i = wb(p, i, 47)
+   i = wb(p, i, 99)
+   i = wb(p, i, 109)
+   i = wb(p, i, 100)
+   i = wb(p, i, 108)
+   i = wb(p, i, 105)
+   i = wb(p, i, 110)
+   i = wb(p, i, 101)
+   store8(p + i, 0)
+   return i
+
+fun set_usage(p):
+   i = 0
+   i = wb(p, i, 112)
+   i = wb(p, i, 114)
+   i = wb(p, i, 111)
+   i = wb(p, i, 97)
+   i = wb(p, i, 114)
+   i = wb(p, i, 95)
+   i = wb(p, i, 99)
+   i = wb(p, i, 99)
+   i = wb(p, i, 32)
+   i = wb(p, i, 118)
+   i = wb(p, i, 49)
+   i = wb(p, i, 46)
+   i = wb(p, i, 48)
+   i = wb(p, i, 32)
+   i = wb(p, i, 45)
+   i = wb(p, i, 32)
+   i = wb(p, i, 85)
+   i = wb(p, i, 115)
+   i = wb(p, i, 97)
+   i = wb(p, i, 103)
+   i = wb(p, i, 101)
+   i = wb(p, i, 58)
+   i = wb(p, i, 32)
+   i = wb(p, i, 112)
+   i = wb(p, i, 114)
+   i = wb(p, i, 111)
+   i = wb(p, i, 97)
+   i = wb(p, i, 114)
+   i = wb(p, i, 95)
+   i = wb(p, i, 99)
+   i = wb(p, i, 99)
+   i = wb(p, i, 32)
+   i = wb(p, i, 101)
+   i = wb(p, i, 109)
+   i = wb(p, i, 105)
+   i = wb(p, i, 116)
+   i = wb(p, i, 45)
+   i = wb(p, i, 101)
+   i = wb(p, i, 120)
+   i = wb(p, i, 105)
+   i = wb(p, i, 116)
+   i = wb(p, i, 32)
+   i = wb(p, i, 60)
+   i = wb(p, i, 101)
+   i = wb(p, i, 120)
+   i = wb(p, i, 105)
+   i = wb(p, i, 116)
+   i = wb(p, i, 95)
+   i = wb(p, i, 99)
+   i = wb(p, i, 111)
+   i = wb(p, i, 100)
+   i = wb(p, i, 101)
+   i = wb(p, i, 62)
+   i = wb(p, i, 32)
+   i = wb(p, i, 60)
+   i = wb(p, i, 111)
+   i = wb(p, i, 117)
+   i = wb(p, i, 116)
+   i = wb(p, i, 95)
+   i = wb(p, i, 101)
+   i = wb(p, i, 108)
+   i = wb(p, i, 102)
+   i = wb(p, i, 54)
+   i = wb(p, i, 52)
+   i = wb(p, i, 62)
+   i = wb(p, i, 10)
+   store8(p + i, 0)
+   return i
+
+fun set_cmd_emit(p):
+   i = 0
+   i = wb(p, i, 101)
+   i = wb(p, i, 109)
+   i = wb(p, i, 105)
+   i = wb(p, i, 116)
+   i = wb(p, i, 45)
+   i = wb(p, i, 101)
+   i = wb(p, i, 120)
+   i = wb(p, i, 105)
+   i = wb(p, i, 116)
+   store8(p + i, 0)
+   return i
+
+fun set_ok_msg(p):
+   i = 0
+   i = wb(p, i, 112)
+   i = wb(p, i, 114)
+   i = wb(p, i, 111)
+   i = wb(p, i, 97)
+   i = wb(p, i, 114)
+   i = wb(p, i, 95)
+   i = wb(p, i, 99)
+   i = wb(p, i, 99)
+   i = wb(p, i, 58)
+   i = wb(p, i, 32)
+   i = wb(p, i, 101)
+   i = wb(p, i, 109)
+   i = wb(p, i, 105)
+   i = wb(p, i, 116)
+   i = wb(p, i, 116)
+   i = wb(p, i, 101)
+   i = wb(p, i, 100)
+   i = wb(p, i, 32)
+   i = wb(p, i, 104)
+   i = wb(p, i, 97)
+   i = wb(p, i, 114)
+   i = wb(p, i, 100)
+   i = wb(p, i, 101)
+   i = wb(p, i, 110)
+   i = wb(p, i, 101)
+   i = wb(p, i, 100)
+   i = wb(p, i, 32)
+   i = wb(p, i, 65)
+   i = wb(p, i, 82)
+   i = wb(p, i, 77)
+   i = wb(p, i, 54)
+   i = wb(p, i, 52)
+   i = wb(p, i, 32)
+   i = wb(p, i, 69)
+   i = wb(p, i, 76)
+   i = wb(p, i, 70)
+   i = wb(p, i, 54)
+   i = wb(p, i, 52)
+   i = wb(p, i, 32)
+   i = wb(p, i, 40)
+   i = wb(p, i, 66)
+   i = wb(p, i, 84)
+   i = wb(p, i, 73)
+   i = wb(p, i, 43)
+   i = wb(p, i, 87)
+   i = wb(p, i, 88)
+   i = wb(p, i, 41)
+   i = wb(p, i, 44)
+   i = wb(p, i, 32)
+   i = wb(p, i, 98)
+   i = wb(p, i, 121)
+   i = wb(p, i, 116)
+   i = wb(p, i, 101)
+   i = wb(p, i, 115)
+   i = wb(p, i, 61)
+   store8(p + i, 0)
+   return i
+
+fun set_err_open(p):
+   i = 0
+   i = wb(p, i, 112)
+   i = wb(p, i, 114)
+   i = wb(p, i, 111)
+   i = wb(p, i, 97)
+   i = wb(p, i, 114)
+   i = wb(p, i, 95)
+   i = wb(p, i, 99)
+   i = wb(p, i, 99)
+   i = wb(p, i, 58)
+   i = wb(p, i, 32)
+   i = wb(p, i, 99)
+   i = wb(p, i, 97)
+   i = wb(p, i, 110)
+   i = wb(p, i, 110)
+   i = wb(p, i, 111)
+   i = wb(p, i, 116)
+   i = wb(p, i, 32)
+   i = wb(p, i, 99)
+   i = wb(p, i, 114)
+   i = wb(p, i, 101)
+   i = wb(p, i, 97)
+   i = wb(p, i, 116)
+   i = wb(p, i, 101)
+   i = wb(p, i, 32)
+   i = wb(p, i, 111)
+   i = wb(p, i, 117)
+   i = wb(p, i, 116)
+   i = wb(p, i, 112)
+   i = wb(p, i, 117)
+   i = wb(p, i, 116)
+   i = wb(p, i, 32)
+   i = wb(p, i, 102)
+   i = wb(p, i, 105)
+   i = wb(p, i, 108)
+   i = wb(p, i, 101)
+   i = wb(p, i, 10)
+   store8(p + i, 0)
+   return i
+
+
+fun store16_le(p, val):
+   store8(p + 0, val - (val / 256) * 256)
+   v1 = val / 256
+   store8(p + 1, v1 - (v1 / 256) * 256)
+   return 0
+
+fun store64_le(p, val):
+   store64(p, val)
+   return 0
+
+fun emit_elf_exit(arena, code_val, out_path):
+   # 64 B ELF hdr + 56 B PT_LOAD (PF_R|PF_X) + 56 B PT_GNU_STACK (PF_R|PF_W) + 16 B code = 192 B
+   buf = arena + 8192
+   zero_mem(buf, 256)
+   store8(buf + 0, 127)
+   store8(buf + 1, 69)
+   store8(buf + 2, 76)
+   store8(buf + 3, 70)
+   store8(buf + 4, 2)
+   store8(buf + 5, 1)
+   store8(buf + 6, 1)
+   store16_le(buf + 16, 2)
+   store16_le(buf + 18, 183)
+   store32_le(buf + 20, 1)
+   # entry = 0x400000 + 176
+   store64_le(buf + 24, 4194480)
+   store64_le(buf + 32, 64)
+   store16_le(buf + 52, 64)
+   store16_le(buf + 54, 56)
+   store16_le(buf + 56, 2)
+
+   # PT_LOAD @ 64: PF_R|PF_X = 5 (strict W^X!)
+   store32_le(buf + 64, 1)
+   store32_le(buf + 68, 5)
+   store64_le(buf + 72, 0)
+   store64_le(buf + 80, 4194304)
+   store64_le(buf + 88, 4194304)
+   store64_le(buf + 96, 192)
+   store64_le(buf + 104, 192)
+   store64_le(buf + 112, 4096)
+
+   # PT_GNU_STACK @ 120: 0x6474e551, PF_R|PF_W = 6 (NX stack!)
+   store32_le(buf + 120, 1685382481)
+   store32_le(buf + 124, 6)
+   store64_le(buf + 168, 16)
+
+   # Code @ 176: BTI c (0xD503245F), movz x0,#code, movz x8,#93, svc #0
+   store32_le(buf + 176, 3573752927)
+   store32_le(buf + 180, 3531603968 + (code_val - (code_val / 65536) * 65536) * 32)
+   store32_le(buf + 184, 3531606952)
+   store32_le(buf + 188, 3556769793)
+
+   fd = syscall(56, 0 - 100, out_path, 577, 493)
+   if fd < 0:
+      p = arena + 4608
+      return write_all(2, p, set_err_open(p))
+   write_all(fd, buf, 192)
+   syscall(57, fd)
+   p = arena + 4608
+   write_all(1, p, set_ok_msg(p))
+   print_uint(p, 192)
+   return put_nl(p)
+
+arena = syscall(222, 0, 65536, 3, 34, 0 - 1, 0)
+if arena > 0:
+   argc = load_argv(arena)
+   p = arena + 4608
+   if argc >= 4:
+      set_cmd_emit(p)
+      if str_eq(arg_at(arena, 1), p) == 1:
+         emit_elf_exit(arena, parse_uint(arg_at(arena, 2)), arg_at(arena, 3))
+      else:
+         write_all(1, p, set_usage(p))
+   else:
+      write_all(1, p, set_usage(p))
+   syscall(215, arena, 65536)
+syscall(94, 0)
+
