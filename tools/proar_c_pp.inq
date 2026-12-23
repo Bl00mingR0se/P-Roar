@@ -387,6 +387,9 @@ fun handle_dir(st):
                   store8(fbuf + 6, 47)
                   copy_z(fbuf + 7, src + fs, flen)
                   fd_inc = syscall(56, 0 - 100, fbuf, 0, 0)
+                  if fd_inc < 0:
+                     copy_z(fbuf, src + fs, flen)
+                     fd_inc = syscall(56, 0 - 100, fbuf, 0, 0)
                   if fd_inc >= 0:
                      hbuf = load64(st + 0) + 115712
                      hn = syscall(63, fd_inc, hbuf, 15000)
