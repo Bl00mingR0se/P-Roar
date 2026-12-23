@@ -18,10 +18,6 @@ fun dump_at(st, code):
    return 0
 
 
-fun dump_site(st, code, tag):
-   say(tag)
-   return dump_at(st, code)
-
 fun emit_u8(st, v):
    cl = load64(st + 32)
    if cl >= 49146:
@@ -540,7 +536,8 @@ fun c_atom(st):
       if peek(st) == 41:
          adv(st)
       else:
-         dump_site(st, 12, "SITE:c_atom:L543:RC12")
+         say("SITE:c_atom:L543:RC12")
+         dump_at(st, 12)
       return 0
    if c == 45:
       adv(st)
@@ -599,7 +596,8 @@ fun c_atom(st):
          if gidx > 0:
             emit_push_imm(st, 0)
             return 0
-         dump_site(st, 13, "SITE:c_atom:L602:RC13")
+         say("SITE:c_atom:L602:RC13")
+         dump_at(st, 13)
          return 0
       emit_lea_disp(st, 0, 0 - (slot * 8))
       emit_push(st, 0)
@@ -633,7 +631,8 @@ fun c_atom(st):
       nptr = load64(st + 0) + s
       slot = sym_find(st, nptr, nlen)
       if slot == 0:
-         dump_site(st, 13, "SITE:c_atom:L636:RC13")
+         say("SITE:c_atom:L636:RC13")
+         dump_at(st, 13)
          return 0
       emit_load_slot(st, slot)
       emit_push_imm(st, 1)
@@ -666,7 +665,8 @@ fun c_atom(st):
          if peek(st) == 41:
             adv(st)
          else:
-            dump_site(st, 12, "SITE:c_atom:L669:RC12")
+            say("SITE:c_atom:L669:RC12")
+            dump_at(st, 12)
          if match_kw(nptr, nlen, "load8"):
             emit_pop(st, 0)
             emit_insn(st, 960495616)
@@ -715,7 +715,8 @@ fun c_atom(st):
          return 0
       slot = sym_find(st, nptr, nlen)
       if slot == 0:
-         dump_site(st, 13, "SITE:c_atom:L718:RC13")
+         say("SITE:c_atom:L718:RC13")
+         dump_at(st, 13)
          return 0
       if peek(st) == 91:
          adv(st)
@@ -804,7 +805,8 @@ fun c_atom(st):
             emit_bin_alu(st, 45)
             emit_store_slot(st, slot)
       return 0
-   dump_site(st, 14, "SITE:c_atom:L807:RC14")
+   say("SITE:c_atom:L807:RC14")
+   dump_at(st, 14)
    return 0
 
 fun c_mul(st):
@@ -1142,7 +1144,8 @@ fun c_stmt(st):
          c_stmt(st)
          skip_ws(st)
          if load64(st + 16) == pg_blk and load64(st + 136) == 0:
-            dump_site(st, 32, "SITE:c_stmt:L1145:RC32")
+            say("SITE:c_stmt:L1145:RC32")
+            dump_at(st, 32)
       if peek(st) == 125:
          adv(st)
       return 0
@@ -1288,7 +1291,8 @@ fun c_stmt(st):
                         c_stmt(st)
                         skip_ws(st)
                         if load64(st + 16) == sv and load64(st + 136) == 0:
-                           dump_site(st, 32, "SITE:c_stmt:L1291:RC32")
+                           say("SITE:c_stmt:L1291:RC32")
+                           dump_at(st, 32)
                   if jc > 0:
                      patch_rel32(st, jc, load64(st + 32))
                else:
@@ -1302,13 +1306,15 @@ fun c_stmt(st):
                         c_stmt(st)
                         skip_ws(st)
                         if load64(st + 16) == pg_sd and load64(st + 136) == 0:
-                           dump_site(st, 32, "SITE:c_stmt:L1305:RC32")
+                           say("SITE:c_stmt:L1305:RC32")
+                           dump_at(st, 32)
                   else:
                      store64(st + 16, ks)
                      c_stmt(st)
                skip_ws(st)
                if load64(st + 16) == ks and load64(st + 136) == 0:
-                  dump_site(st, 32, "SITE:c_stmt:L1311:RC32")
+                  say("SITE:c_stmt:L1311:RC32")
+                  dump_at(st, 32)
             if peek(st) == 125:
                adv(st)
          sw_end = load64(st + 32)
@@ -1468,7 +1474,8 @@ fun c_stmt(st):
          store64(st + 16, load64(st + 16) + 2)
          slot = sym_find(st, nptr, nlen)
          if slot == 0:
-            dump_site(st, 13, "SITE:c_stmt:L1471:RC13")
+            say("SITE:c_stmt:L1471:RC13")
+            dump_at(st, 13)
             return 0
          emit_load_slot(st, slot)
          emit_push_imm(st, 1)
@@ -1482,7 +1489,8 @@ fun c_stmt(st):
          store64(st + 16, load64(st + 16) + 2)
          slot = sym_find(st, nptr, nlen)
          if slot == 0:
-            dump_site(st, 13, "SITE:c_stmt:L1485:RC13")
+            say("SITE:c_stmt:L1485:RC13")
+            dump_at(st, 13)
             return 0
          emit_load_slot(st, slot)
          c_cmp(st)
@@ -1545,7 +1553,8 @@ fun c_stmt(st):
          adv(st)
          slot = sym_find(st, nptr, nlen)
          if slot == 0:
-            dump_site(st, 13, "SITE:c_stmt:L1548:RC13")
+            say("SITE:c_stmt:L1548:RC13")
+            dump_at(st, 13)
             return 0
          c_cmp(st)
          skip_ws(st)
@@ -1596,7 +1605,8 @@ fun c_stmt(st):
          if peek(st) == 59:
             adv(st)
          return 0
-   dump_site(st, 31, "SITE:c_stmt:L1599:RC31")
+   say("SITE:c_stmt:L1599:RC31")
+   dump_at(st, 31)
    return 0
 
 fun c_func(st):
@@ -1724,7 +1734,8 @@ fun c_func(st):
                adv(st)
             skip_ws(st)
             if load64(st + 16) == pg_en and load64(st + 136) == 0:
-               dump_site(st, 32, "SITE:c_func:L1727:RC32")
+               say("SITE:c_func:L1727:RC32")
+               dump_at(st, 32)
          if peek(st) == 125:
             adv(st)
       skip_ws(st)
@@ -1748,7 +1759,8 @@ fun c_func(st):
                   bd = bd - 1
             adv(st)
          return 0
-      dump_site(st, 30, "SITE:c_func:L1751:RC30")
+      say("SITE:c_func:L1751:RC30")
+      dump_at(st, 30)
       return 0
    nptr = 0
    nlen = 0
@@ -1830,7 +1842,8 @@ fun c_func(st):
       adv(st)
       return 0
    if peek(st) != 123:
-      dump_site(st, 30, "SITE:c_func:L1833:RC30")
+      say("SITE:c_func:L1833:RC30")
+      dump_at(st, 30)
       return 0
    foff = load64(st + 32)
    fn_add(st, nptr, nlen, foff)
@@ -1919,7 +1932,8 @@ cyc peek(st) != 0 and load64(st + 136) == 0:
    c_func(st)
    skip_ws(st)
    if load64(st + 16) == pg_main and load64(st + 136) == 0:
-      dump_site(st, 32, "SITE:c_func:L1922:RC32")
+      say("SITE:c_func:L1922:RC32")
+      dump_at(st, 32)
 if load64(st + 248) >= 0:
    syscall(57, load64(st + 248))
 if load64(st + 136) == 0:
