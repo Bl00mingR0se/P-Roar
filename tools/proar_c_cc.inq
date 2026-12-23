@@ -218,8 +218,22 @@ fun parse_int_lit(st):
    return val
 
 fun macro_add(st, nptr, nlen, val):
+   if nlen <= 0:
+      return 0
+   if nlen > 23:
+      if nlen > 55:
+         return 0
+      ar = load64(st + 0)
+      lc = load64(ar + 128784)
+      if lc >= 32:
+         return 0
+      lbase = ar + 128792 + lc * 64
+      copy_z(lbase, nptr, nlen)
+      store64(lbase + 56, val)
+      store64(ar + 128784, lc + 1)
+      return 0
    mc = load64(st + 160)
-   if mc >= 128 or nlen > 23:
+   if mc >= 128:
       return 0
    base = load64(st + 152) + mc * 32
    copy_z(base, nptr, nlen)
@@ -228,6 +242,20 @@ fun macro_add(st, nptr, nlen, val):
    return 0
 
 fun macro_find(st, nptr, nlen):
+   if nlen <= 0:
+      return 0
+   if nlen > 23:
+      if nlen > 55:
+         return 0
+      ar = load64(st + 0)
+      lc = load64(ar + 128784)
+      i = 0
+      cyc i < lc:
+         lbase = ar + 128792 + i * 64
+         if eq_z(lbase, nptr, nlen):
+            return lbase + 56
+         i = i + 1
+      return 0
    mp = load64(st + 152)
    mc = load64(st + 160)
    i = 0
@@ -1122,6 +1150,29 @@ fun c_stmt(st):
    if c == 59:
       adv(st)
       return 0
+   if c == 40:
+      c_atom(st)
+      skip_ws(st)
+      p0 = peek(st)
+      p1 = peek_at(st, 1)
+      if (p0 == 43 or p0 == 45 or p0 == 38 or p0 == 124 or p0 == 94) and p1 == 61:
+         store64(st + 16, load64(st + 16) + 2)
+         c_cmp(st)
+         emit_pop(st, 1)
+         emit_pop(st, 0)
+         emit_push(st, 1)
+      else:
+         if p0 == 61 and p1 != 61:
+            adv(st)
+            c_cmp(st)
+            emit_pop(st, 0)
+            emit_pop(st, 1)
+         else:
+            emit_pop(st, 0)
+      skip_ws(st)
+      if peek(st) == 59:
+         adv(st)
+      return 0
    if c == 42:
       adv(st)
       skip_ws(st)
@@ -1763,7 +1814,7 @@ fun c_func(st):
                      ml = load64(st + 16) - ms
                      mp = macro_find(st, load64(st + 0) + ms, ml)
                      if mp > 0:
-                        eval_n = load64(mp + 40)
+                        eval_n = load64(mp)
                skip_ws(st)
                eop = 0
                if peek(st) == 60 and peek_at(st, 1) == 60:
@@ -1802,7 +1853,7 @@ fun c_func(st):
                         rl = load64(st + 16) - rs
                         rp = macro_find(st, load64(st + 0) + rs, rl)
                         if rp > 0:
-                           erhs = load64(rp + 40)
+                           erhs = load64(rp)
                   if eop == 1:
                      eval_n = eval_n << erhs
                   if eop == 2:
