@@ -518,7 +518,7 @@ fun c_atom(st):
          adv(st)
       clen = load64(st + 16) - sv
       cptr = load64(st + 0) + sv
-      if is_c_type(cptr, clen) or match_kw(cptr, clen, "struct") or match_kw(cptr, clen, "union") or match_kw(cptr, clen, "enum"):
+      if is_c_type_td(st, cptr, clen) or match_kw(cptr, clen, "struct") or match_kw(cptr, clen, "union") or match_kw(cptr, clen, "enum"):
          cd = 1
          cyc cd > 0 and peek(st) != 0:
             if peek(st) == 40:
@@ -894,6 +894,35 @@ fun c_cmp(st):
 fun is_c_type(p, n):
    return match_kw(p, n, "int") or match_kw(p, n, "long") or match_kw(p, n, "short") or match_kw(p, n, "char") or match_kw(p, n, "void") or match_kw(p, n, "unsigned") or match_kw(p, n, "signed") or match_kw(p, n, "const") or match_kw(p, n, "static") or match_kw(p, n, "extern") or match_kw(p, n, "volatile") or match_kw(p, n, "register") or match_kw(p, n, "inline") or match_kw(p, n, "bool") or match_kw(p, n, "u8") or match_kw(p, n, "u16") or match_kw(p, n, "u32") or match_kw(p, n, "u64") or match_kw(p, n, "s8") or match_kw(p, n, "s16") or match_kw(p, n, "s32") or match_kw(p, n, "s64") or match_kw(p, n, "uint8_t") or match_kw(p, n, "uint16_t") or match_kw(p, n, "uint32_t") or match_kw(p, n, "uint64_t") or match_kw(p, n, "int8_t") or match_kw(p, n, "int16_t") or match_kw(p, n, "int32_t") or match_kw(p, n, "int64_t") or match_kw(p, n, "size_t") or match_kw(p, n, "ssize_t") or match_kw(p, n, "uintptr_t") or match_kw(p, n, "intptr_t") or match_kw(p, n, "ptrdiff_t") or match_kw(p, n, "float") or match_kw(p, n, "double")
 
+fun td_add(st, nptr, nlen):
+   if nlen <= 0 or nlen > 31:
+      return 0
+   cnt = load64(st + 264)
+   if cnt >= 64:
+      return 0
+   base = load64(st + 256)
+   copy_z(base + cnt * 32, nptr, nlen)
+   store64(st + 264, cnt + 1)
+   return 1
+
+fun td_find(st, nptr, nlen):
+   if nlen <= 0 or nlen > 31:
+      return 0
+   base = load64(st + 256)
+   cnt = load64(st + 264)
+   i = 0
+   cyc i < cnt:
+      if eq_z(base + i * 32, nptr, nlen):
+         return 1
+      i = i + 1
+   return 0
+
+fun is_c_type_td(st, p, n):
+   if is_c_type(p, n):
+      return 1
+   return td_find(st, p, n)
+
+
 fun c_stmt(st):
    skip_ws(st)
    c = peek(st)
@@ -1011,7 +1040,7 @@ fun c_stmt(st):
          adv(st)
       nlen = load64(st + 16) - s
       nptr = load64(st + 0) + s
-      if is_c_type(nptr, nlen) or match_kw(nptr, nlen, "struct") or match_kw(nptr, nlen, "union") or match_kw(nptr, nlen, "enum"):
+      if is_c_type_td(st, nptr, nlen) or match_kw(nptr, nlen, "struct") or match_kw(nptr, nlen, "union") or match_kw(nptr, nlen, "enum"):
          if match_kw(nptr, nlen, "struct") or match_kw(nptr, nlen, "union") or match_kw(nptr, nlen, "enum"):
             skip_ws(st)
             cyc is_alnum(peek(st)):
@@ -1034,7 +1063,7 @@ fun c_stmt(st):
             else:
                vptr = tp
                vlen = tl
-               if not is_c_type(tp, tl):
+               if not is_c_type_td(st, tp, tl):
                   ddone = 1
          if vlen > 0:
             sym_add(st, vptr, vlen)
@@ -1453,15 +1482,27 @@ fun c_func(st):
    tlen = load64(st + 16) - s
    tptr = load64(st + 0) + s
    if match_kw(tptr, tlen, "typedef") or match_kw(tptr, tlen, "struct") or match_kw(tptr, tlen, "union"):
+      is_td = match_kw(tptr, tlen, "typedef")
+      last_ptr = 0
+      last_len = 0
       bdepth = 0
       cyc (peek(st) != 59 or bdepth > 0) and peek(st) != 0:
          ch = peek(st)
-         if ch == 123:
-            bdepth = bdepth + 1
+         if is_td and bdepth == 0 and is_alpha(ch):
+            ids = load64(st + 16)
+            cyc is_alnum(peek(st)):
+               adv(st)
+            last_ptr = load64(st + 0) + ids
+            last_len = load64(st + 16) - ids
          else:
-            if ch == 125 and bdepth > 0:
-               bdepth = bdepth - 1
-         adv(st)
+            if ch == 123:
+               bdepth = bdepth + 1
+            else:
+               if ch == 125 and bdepth > 0:
+                  bdepth = bdepth - 1
+            adv(st)
+      if is_td and last_len > 0:
+         td_add(st, last_ptr, last_len)
       if peek(st) == 59:
          adv(st)
       return 0
@@ -1486,6 +1527,68 @@ fun c_func(st):
                skip_ws(st)
                if is_digit(peek(st)):
                   eval_n = parse_int_lit(st)
+               else:
+                  if is_alpha(peek(st)):
+                     ms = load64(st + 16)
+                     cyc is_alnum(peek(st)):
+                        adv(st)
+                     ml = load64(st + 16) - ms
+                     mp = macro_find(st, load64(st + 0) + ms, ml)
+                     if mp > 0:
+                        eval_n = load64(mp + 40)
+               skip_ws(st)
+               eop = 0
+               if peek(st) == 60 and peek_at(st, 1) == 60:
+                  eop = 1
+                  store64(st + 16, load64(st + 16) + 2)
+               else:
+                  if peek(st) == 62 and peek_at(st, 1) == 62:
+                     eop = 2
+                     store64(st + 16, load64(st + 16) + 2)
+                  else:
+                     if peek(st) == 124:
+                        eop = 3
+                        adv(st)
+                     else:
+                        if peek(st) == 38:
+                           eop = 4
+                           adv(st)
+                        else:
+                           if peek(st) == 43:
+                              eop = 5
+                              adv(st)
+                           else:
+                              if peek(st) == 45:
+                                 eop = 6
+                                 adv(st)
+               if eop > 0:
+                  skip_ws(st)
+                  erhs = 0
+                  if is_digit(peek(st)):
+                     erhs = parse_int_lit(st)
+                  else:
+                     if is_alpha(peek(st)):
+                        rs = load64(st + 16)
+                        cyc is_alnum(peek(st)):
+                           adv(st)
+                        rl = load64(st + 16) - rs
+                        rp = macro_find(st, load64(st + 0) + rs, rl)
+                        if rp > 0:
+                           erhs = load64(rp + 40)
+                  if eop == 1:
+                     eval_n = eval_n << erhs
+                  if eop == 2:
+                     eval_n = eval_n >> erhs
+                  if eop == 3:
+                     eval_n = eval_n | erhs
+                  if eop == 4:
+                     eval_n = eval_n & erhs
+                  if eop == 5:
+                     eval_n = eval_n + erhs
+                  if eop == 6:
+                     eval_n = eval_n - erhs
+               cyc peek(st) != 44 and peek(st) != 125 and peek(st) != 0:
+                  adv(st)
             if elen > 0:
                macro_add(st, eptr, elen, eval_n)
                eval_n = eval_n + 1
@@ -1501,7 +1604,7 @@ fun c_func(st):
       if peek(st) == 59:
          adv(st)
       return 0
-   if not is_c_type(tptr, tlen):
+   if not is_c_type_td(st, tptr, tlen):
       cyc peek(st) != 59 and peek(st) != 123 and peek(st) != 0:
          adv(st)
       if peek(st) == 59:
@@ -1538,7 +1641,7 @@ fun c_func(st):
       else:
          nptr = np
          nlen = nl
-         if not is_c_type(np, nl):
+         if not is_c_type_td(st, np, nl):
             tdone = 1
    skip_ws(st)
    if peek(st) != 40:
@@ -1575,7 +1678,7 @@ fun c_func(st):
                if not match_kw(pp, pl, "void") or peek(st) != 41:
                   pnptr = pp
                   pnlen = pl
-               if not is_c_type(pp, pl):
+               if not is_c_type_td(st, pp, pl):
                   pd = 1
       if pnlen > 0 and pcount < 6:
          sym_add(st, pnptr, pnlen)
@@ -1637,6 +1740,8 @@ store64(st + 224, 0)
 store64(st + 232, arena + 119552)
 store64(st + 240, 0)
 store64(st + 248, 0 - 1)
+store64(st + 256, arena + 124672)
+store64(st + 264, 0)
 fd_lay = syscall(56, 0 - 100, "layout.tmp", 0, 0)
 if fd_lay >= 0:
    ln = syscall(63, fd_lay, arena + 119552, 8)
