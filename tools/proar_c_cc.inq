@@ -550,6 +550,47 @@ fun c_atom(st):
                   cd = cd - 1
             adv(st)
          c_atom(st)
+         mdone = 0
+         cyc mdone == 0 and load64(st + 136) == 0:
+            skip_ws(st)
+            if peek(st) == 45 and peek_at(st, 1) == 62:
+               store64(st + 16, load64(st + 16) + 2)
+               skip_ws(st)
+               fs2 = load64(st + 16)
+               cyc is_alnum(peek(st)):
+                  adv(st)
+               foff2 = layout_find(st, load64(st + 0) + fs2, load64(st + 16) - fs2)
+               emit_pop(st, 9)
+               if foff2 > 0 and foff2 <= 4095:
+                  emit_insn(st, 2432696617 | ((foff2 & 4095) << 10))
+               emit_insn(st, 4181721376)
+               emit_push(st, 0)
+            else:
+               if peek(st) == 46:
+                  adv(st)
+                  skip_ws(st)
+                  fs2 = load64(st + 16)
+                  cyc is_alnum(peek(st)):
+                     adv(st)
+                  foff2 = layout_find(st, load64(st + 0) + fs2, load64(st + 16) - fs2)
+                  emit_pop(st, 9)
+                  if foff2 > 0 and foff2 <= 4095:
+                     emit_insn(st, 2432696617 | ((foff2 & 4095) << 10))
+                  emit_insn(st, 4181721376)
+                  emit_push(st, 0)
+               else:
+                  if peek(st) == 91:
+                     adv(st)
+                     c_cmp(st)
+                     skip_ws(st)
+                     if peek(st) == 93:
+                        adv(st)
+                     emit_pop(st, 0)
+                     emit_pop(st, 9)
+                     emit_insn(st, 4167072032)
+                     emit_push(st, 0)
+                  else:
+                     mdone = 1
          return 0
       store64(st + 16, sv)
       c_cmp(st)
@@ -696,7 +737,18 @@ fun c_atom(st):
                   if foff2 > 0 and foff2 <= 4095:
                      emit_insn(st, 2432696617 | ((foff2 & 4095) << 10))
                else:
-                  mdone = 1
+                  if peek(st) == 91:
+                     adv(st)
+                     emit_push(st, 9)
+                     c_cmp(st)
+                     skip_ws(st)
+                     if peek(st) == 93:
+                        adv(st)
+                     emit_pop(st, 0)
+                     emit_pop(st, 9)
+                     emit_insn(st, 2332033033)
+                  else:
+                     mdone = 1
          emit_push(st, 9)
          return 0
       if peek(st) == 46:
@@ -714,7 +766,18 @@ fun c_atom(st):
                if foff2 > 0 and foff2 <= 4095:
                   emit_insn(st, 2432696617 | ((foff2 & 4095) << 10))
             else:
-               mdone = 1
+               if peek(st) == 91:
+                  adv(st)
+                  emit_push(st, 9)
+                  c_cmp(st)
+                  skip_ws(st)
+                  if peek(st) == 93:
+                     adv(st)
+                  emit_pop(st, 0)
+                  emit_pop(st, 9)
+                  emit_insn(st, 2332033033)
+               else:
+                  mdone = 1
          emit_push(st, 9)
          return 0
       if peek(st) == 91:
