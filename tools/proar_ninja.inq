@@ -1,12 +1,21 @@
 # Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
 # Adapted in part from Ninja (Copyright Google Inc., Apache License 2.0)
-# tools/proar_ninja.inq v2.1 - Zero-GC streaming Ninja runner (Phase 1 + Phase 2, AArch64)
-# Flat 64 KiB mmap arena | Zero libc | Zero heap | Zero GC
+# tools/proar_ninja.inq v3 - Zero-GC streaming Ninja runner (Phase 1 + 2 + 3, AArch64)
+# Flat 256 KiB mmap arena | Zero libc | Zero heap | Zero GC
+# Features:
+#   - rule (command, depfile), 64 rules x 512 B
+#   - top-level variables (key = val), 64 vars x 512 B, $var / ${var} expansion
+#   - multi-input / multi-output build lines, implicit (|) & order-only (||) deps
+#   - .d depfile streaming (Makefile target: dep1 dep2 \ continuations)
+#   - FNV-1a 32-bit command-hash dirty check in .proar_ninja_log
+#   - include / subninja bounded streaming recursion (depth <= 4)
+#   - default target counting
 # Commands:
 #   proar_ninja version
 #   proar_ninja vercheck <major.minor>
 #   proar_ninja dist <a> <b>
 #   proar_ninja json <text>
+#   proar_ninja hash <text>
 #   proar_ninja plan <build.ninja>
 #   proar_ninja mtime <path>
 #   proar_ninja uptodate <target> <dep>
@@ -51,6 +60,17 @@ fun starts_with(p, n, kw, kn):
       i = i + 1
    return 1
 
+fun is_ident_char(c):
+   if c >= 48 and c <= 57:
+      return 1
+   if c >= 65 and c <= 90:
+      return 1
+   if c >= 97 and c <= 122:
+      return 1
+   if c == 95 or c == 45:
+      return 1
+   return 0
+
 fun print_u64(buf, n):
    if n == 0:
       store8(buf, 48)
@@ -66,6 +86,31 @@ fun print_u64(buf, n):
       i = i + 1
    syscall(64, 1, buf + 32 - i, i)
    return 0
+
+fun fnv1a_32(p):
+   h = 2166136261
+   i = 0
+   cyc 1 == 1:
+      c = load8(p + i)
+      if c == 0:
+         return h & 4294967295
+      h = (h + c) - 2 * (h & c)
+      h = (h * 16777619) & 4294967295
+      i = i + 1
+   return h & 4294967295
+
+fun fmt_hex32(dst, val):
+   i = 0
+   cyc i < 8:
+      sh = (7 - i) * 4
+      nib = (val >> sh) & 15
+      if nib < 10:
+         store8(dst + i, 48 + nib)
+      else:
+         store8(dst + i, 87 + nib)
+      i = i + 1
+   store8(dst + 8, 0)
+   return 8
 
 fun set_proc_cmdline(p):
    store8(p + 0, 47)
@@ -182,17 +227,14 @@ fun is_cmd_dist(cmd, p):
 fun is_cmd_json(cmd, p):
    return set_cmd(p, 106, 115, 111, 110, 0) == 0 and str_eq(cmd, p) == 1
 
+fun is_cmd_hash(cmd, p):
+   return set_cmd(p, 104, 97, 115, 104, 0) == 0 and str_eq(cmd, p) == 1
+
 fun is_cmd_plan(cmd, p):
    return set_cmd(p, 112, 108, 97, 110, 0) == 0 and str_eq(cmd, p) == 1
 
 fun is_cmd_mtime(cmd, p):
-   store8(p + 0, 109)
-   store8(p + 1, 116)
-   store8(p + 2, 105)
-   store8(p + 3, 109)
-   store8(p + 4, 101)
-   store8(p + 5, 0)
-   return str_eq(cmd, p)
+   return set_cmd(p, 109, 116, 105, 109, 101) == 0 and str_eq(cmd, p) == 1
 
 fun is_cmd_uptodate(cmd, p):
    store8(p + 0, 117)
@@ -207,13 +249,7 @@ fun is_cmd_uptodate(cmd, p):
    return str_eq(cmd, p)
 
 fun is_cmd_build(cmd, p):
-   store8(p + 0, 98)
-   store8(p + 1, 117)
-   store8(p + 2, 105)
-   store8(p + 3, 108)
-   store8(p + 4, 100)
-   store8(p + 5, 0)
-   return str_eq(cmd, p)
+   return set_cmd(p, 98, 117, 105, 108, 100) == 0 and str_eq(cmd, p) == 1
 
 fun read_cmdline(cmdbuf, tbl):
    path = cmdbuf + 4608
@@ -282,8 +318,47 @@ fun run_shell_cmd(cmd, exbuf, statbuf):
    st = load64(status_p) & 65535
    return (st >> 8) & 255
 
-# Expand $in and $out tokens from rule command template into dst
-fun expand_cmd(dst, tmpl, in_p, out_p, max_len):
+# Var table: 64 entries x 512 B stride (name[64], val[448])
+fun var_find(vtab, vcnt, name):
+   i = 0
+   cyc i < vcnt:
+      vp = vtab + i * 512
+      if str_eq(vp, name) == 1:
+         return vp + 64
+      i = i + 1
+   return 0
+
+fun var_set(vtab, state, name, val):
+   vcnt = load64(state + 32)
+   i = 0
+   cyc i < vcnt:
+      vp = vtab + i * 512
+      if str_eq(vp, name) == 1:
+         copy_cstr(vp + 64, val, 446)
+         return 0
+      i = i + 1
+   if vcnt < 64:
+      vp = vtab + vcnt * 512
+      copy_cstr(vp, name, 62)
+      copy_cstr(vp + 64, val, 446)
+      store64(state + 32, vcnt + 1)
+   return 0
+
+# Rule table: 64 entries x 512 B stride (name[32], cmd[384], depfile[96])
+fun rule_find_slot(rtab, rcnt, name):
+   i = 0
+   cyc i < rcnt:
+      rp = rtab + i * 512
+      if str_eq(rp, name) == 1:
+         return rp
+      i = i + 1
+   return 0
+
+# Expand $in, $out, $var, ${var} into dst
+fun expand_vars(dst, tmpl, vtab, vcnt, work, max_len):
+   in_p = work + 1024
+   out_p = work + 4864
+   vname = work + 3840
    ti = 0
    di = 0
    cyc di < max_len:
@@ -291,49 +366,154 @@ fun expand_cmd(dst, tmpl, in_p, out_p, max_len):
       if ch == 0:
          store8(dst + di, 0)
          return di
-      if ch == 36 and load8(tmpl + ti + 1) == 105 and load8(tmpl + ti + 2) == 110:
-         ti = ti + 3
-         si = 0
-         cyc load8(in_p + si) != 0 and di < max_len:
-            store8(dst + di, load8(in_p + si))
+      if ch == 36:
+         nxt = load8(tmpl + ti + 1)
+         if nxt == 36:
+            store8(dst + di, 36)
             di = di + 1
-            si = si + 1
-      else:
-         if ch == 36 and load8(tmpl + ti + 1) == 111 and load8(tmpl + ti + 2) == 117 and load8(tmpl + ti + 3) == 116:
-            ti = ti + 4
-            si = 0
-            cyc load8(out_p + si) != 0 and di < max_len:
-               store8(dst + di, load8(out_p + si))
-               di = di + 1
-               si = si + 1
+            ti = ti + 2
          else:
-            store8(dst + di, ch)
-            di = di + 1
-            ti = ti + 1
+            if nxt == 123:
+               ti = ti + 2
+               vi = 0
+               cyc load8(tmpl + ti) != 0 and load8(tmpl + ti) != 125 and vi < 62:
+                  store8(vname + vi, load8(tmpl + ti))
+                  vi = vi + 1
+                  ti = ti + 1
+               if load8(tmpl + ti) == 125:
+                  ti = ti + 1
+               store8(vname + vi, 0)
+            else:
+               ti = ti + 1
+               vi = 0
+               cyc is_ident_char(load8(tmpl + ti)) == 1 and vi < 62:
+                  store8(vname + vi, load8(tmpl + ti))
+                  vi = vi + 1
+                  ti = ti + 1
+               store8(vname + vi, 0)
+            val_p = 0
+            if vi == 2 and load8(vname) == 105 and load8(vname + 1) == 110:
+               val_p = in_p
+            else:
+               if vi == 3 and load8(vname) == 111 and load8(vname + 1) == 117 and load8(vname + 2) == 116:
+                  val_p = out_p
+               else:
+                  val_p = var_find(vtab, vcnt, vname)
+            if val_p != 0:
+               si = 0
+               cyc load8(val_p + si) != 0 and di < max_len:
+                  store8(dst + di, load8(val_p + si))
+                  di = di + 1
+                  si = si + 1
+      else:
+         store8(dst + di, ch)
+         di = di + 1
+         ti = ti + 1
    store8(dst + max_len, 0)
    return di
 
-# Rule table: up to 16 entries, 256 B stride (name[32], cmd[224])
-fun rule_find(rtab, rcnt, name):
-   i = 0
-   cyc i < rcnt:
-      rp = rtab + i * 256
-      if str_eq(rp, name) == 1:
-         return rp + 32
-      i = i + 1
-   return 0
+# Scan .proar_ninja_log for last recorded hash for out_p (tab-separated: out\thash\n)
+fun lookup_log_hash(out_p, logbuf, rbuf, lbuf, dst_hash):
+   store8(dst_hash, 0)
+   set_log_path(logbuf)
+   fd = syscall(56, 0 - 100, logbuf, 0, 0)
+   if fd < 0:
+      return 0
+   found = 0
+   llen = 0
+   done = 0
+   cyc done == 0:
+      n = syscall(63, fd, rbuf, 4096)
+      if n <= 0:
+         done = 1
+      else:
+         i = 0
+         cyc i < n:
+            ch = load8(rbuf + i)
+            if ch == 10:
+               store8(lbuf + llen, 0)
+               t = 0
+               cyc t < llen and load8(lbuf + t) != 9:
+                  t = t + 1
+               if t < llen:
+                  store8(lbuf + t, 0)
+                  if str_eq(lbuf, out_p) == 1:
+                     copy_cstr(dst_hash, lbuf + t + 1, 16)
+                     found = 1
+               llen = 0
+            else:
+               if ch != 13 and llen < 4094:
+                  store8(lbuf + llen, ch)
+                  llen = llen + 1
+            i = i + 1
+   syscall(57, fd)
+   return found
 
-fun append_log(out_p, logbuf):
+fun append_log_hash(out_p, hex_h, logbuf):
    set_log_path(logbuf)
    fd = syscall(56, 0 - 100, logbuf, 1089, 420)
    if fd < 0:
       return 0
-   n = c_strlen(out_p)
-   syscall(64, fd, out_p, n)
+   syscall(64, fd, out_p, c_strlen(out_p))
+   store8(logbuf + 32, 9)
+   syscall(64, fd, logbuf + 32, 1)
+   syscall(64, fd, hex_h, c_strlen(hex_h))
    store8(logbuf + 32, 10)
    syscall(64, fd, logbuf + 32, 1)
    syscall(57, fd)
    return 0
+
+# Stream a Makefile-style .d depfile and return max dep mtime (-1 if missing)
+fun scan_depfile_max_mtime(dep_p, rbuf, tok_p, statbuf):
+   fd = syscall(56, 0 - 100, dep_p, 0, 0)
+   if fd < 0:
+      return 0 - 1
+   max_mt = 0 - 1
+   past_colon = 0
+   tlen = 0
+   esc = 0
+   done = 0
+   cyc done == 0:
+      n = syscall(63, fd, rbuf, 4096)
+      if n <= 0:
+         done = 1
+      else:
+         i = 0
+         cyc i < n:
+            ch = load8(rbuf + i)
+            if past_colon == 0:
+               if ch == 58:
+                  past_colon = 1
+            else:
+               if esc == 1:
+                  esc = 0
+                  if ch != 10 and ch != 13:
+                     if tlen < 510:
+                        store8(tok_p + tlen, ch)
+                        tlen = tlen + 1
+               else:
+                  if ch == 92:
+                     esc = 1
+                  else:
+                     if ch == 32 or ch == 9 or ch == 10 or ch == 13:
+                        if tlen > 0:
+                           store8(tok_p + tlen, 0)
+                           mt = file_mtime_sec(tok_p, statbuf)
+                           if mt > max_mt:
+                              max_mt = mt
+                           tlen = 0
+                     else:
+                        if tlen < 510:
+                           store8(tok_p + tlen, ch)
+                           tlen = tlen + 1
+            i = i + 1
+   if tlen > 0:
+      store8(tok_p + tlen, 0)
+      mt = file_mtime_sec(tok_p, statbuf)
+      if mt > max_mt:
+         max_mt = mt
+   syscall(57, fd)
+   return max_mt
 
 fun parse_ver_pair(p, out_pair):
    maj = 0
@@ -364,32 +544,37 @@ fun parse_ver_pair(p, out_pair):
 fun edit_distance(s1, s2, rowbuf, max_row):
    m = c_strlen(s1)
    n = c_strlen(s2)
-   if n + 1 > max_row:
+   if n > max_row:
       return 0 - 1
+   if m == 0:
+      return n
+   if n == 0:
+      return m
    i = 0
    cyc i <= n:
       store64(rowbuf + i * 8, i)
       i = i + 1
    y = 1
    cyc y <= m:
-      prev = load64(rowbuf)
+      prev_diag = load64(rowbuf)
       store64(rowbuf, y)
+      c1 = load8(s1 + y - 1)
       x = 1
       cyc x <= n:
          old_top = load64(rowbuf + x * 8)
          cost = 1
-         if load8(s1 + y - 1) == load8(s2 + x - 1):
+         if c1 == load8(s2 + x - 1):
             cost = 0
-         rep_c = prev + cost
+         sub_c = prev_diag + cost
          del_c = old_top + 1
          ins_c = load64(rowbuf + (x - 1) * 8) + 1
-         best = rep_c
+         best = sub_c
          if del_c < best:
             best = del_c
          if ins_c < best:
             best = ins_c
          store64(rowbuf + x * 8, best)
-         prev = old_top
+         prev_diag = old_top
          x = x + 1
       y = y + 1
    return load64(rowbuf + n * 8)
@@ -402,58 +587,58 @@ fun emit_hex_nib(buf, v):
    return 0
 
 fun print_json_escaped(s, tmp):
-   n = c_strlen(s)
    i = 0
-   cyc i < n:
-      c = load8(s + i)
-      if c == 8:
+   cyc 1 == 1:
+      ch = load8(s + i)
+      if ch == 0:
+         return 0
+      if ch == 34:
          store8(tmp, 92)
-         store8(tmp + 1, 98)
+         store8(tmp + 1, 34)
          syscall(64, 1, tmp, 2)
       else:
-         if c == 12:
+         if ch == 92:
             store8(tmp, 92)
-            store8(tmp + 1, 102)
+            store8(tmp + 1, 92)
             syscall(64, 1, tmp, 2)
          else:
-            if c == 10:
+            if ch == 8:
                store8(tmp, 92)
-               store8(tmp + 1, 110)
+               store8(tmp + 1, 98)
                syscall(64, 1, tmp, 2)
             else:
-               if c == 13:
+               if ch == 12:
                   store8(tmp, 92)
-                  store8(tmp + 1, 114)
+                  store8(tmp + 1, 102)
                   syscall(64, 1, tmp, 2)
                else:
-                  if c == 9:
+                  if ch == 10:
                      store8(tmp, 92)
-                     store8(tmp + 1, 116)
+                     store8(tmp + 1, 110)
                      syscall(64, 1, tmp, 2)
                   else:
-                     if c == 92:
+                     if ch == 13:
                         store8(tmp, 92)
-                        store8(tmp + 1, 92)
+                        store8(tmp + 1, 114)
                         syscall(64, 1, tmp, 2)
                      else:
-                        if c == 34:
+                        if ch == 9:
                            store8(tmp, 92)
-                           store8(tmp + 1, 34)
+                           store8(tmp + 1, 116)
                            syscall(64, 1, tmp, 2)
                         else:
-                           if c < 32:
+                           if ch < 32:
                               store8(tmp, 92)
                               store8(tmp + 1, 117)
                               store8(tmp + 2, 48)
                               store8(tmp + 3, 48)
-                              emit_hex_nib(tmp + 4, c >> 4)
-                              emit_hex_nib(tmp + 5, c & 15)
+                              emit_hex_nib(tmp + 4, ch / 16)
+                              emit_hex_nib(tmp + 5, ch - (ch / 16) * 16)
                               syscall(64, 1, tmp, 6)
                            else:
-                              store8(tmp, c)
+                              store8(tmp, ch)
                               syscall(64, 1, tmp, 1)
       i = i + 1
-   say("")
    return 0
 
 fun plan_ninja_file(path, rbuf, lbuf, numbuf):
@@ -465,15 +650,16 @@ fun plan_ninja_file(path, rbuf, lbuf, numbuf):
    builds = 0
    defaults = 0
    subninjas = 0
+   includes = 0
    llen = 0
    done = 0
    cyc done == 0:
-      nr = syscall(63, fd, rbuf, 4096)
-      if nr <= 0:
+      n = syscall(63, fd, rbuf, 4096)
+      if n <= 0:
          done = 1
       else:
          i = 0
-         cyc i < nr:
+         cyc i < n:
             ch = load8(rbuf + i)
             if ch == 10:
                store8(lbuf + llen, 0)
@@ -491,6 +677,9 @@ fun plan_ninja_file(path, rbuf, lbuf, numbuf):
                      else:
                         if starts_with(lbuf, llen, "subninja ", 9) == 1:
                            subninjas = subninjas + 1
+                        else:
+                           if starts_with(lbuf, llen, "include ", 8) == 1:
+                              includes = includes + 1
                llen = 0
             else:
                if ch != 13 and llen < 4094:
@@ -507,130 +696,322 @@ fun plan_ninja_file(path, rbuf, lbuf, numbuf):
    print_u64(numbuf, defaults)
    syscall(64, 1, " subninjas=", 11)
    print_u64(numbuf, subninjas)
+   syscall(64, 1, " includes=", 10)
+   print_u64(numbuf, includes)
    say("")
    return 0
 
-fun handle_build_line(lbuf, llen, rtab, state, work):
-   rcnt = load64(state)
-   cur_rule = load64(state + 8)
-   out_p = work
-   in_p = work + 512
-   rname_p = work + 1024
-   cmd_out = work + 1280
-   statbuf = work + 2304
-   exbuf = work + 2560
-   logbuf = work + 2816
+fun handle_build_line(lbuf, llen, rtab, vtab, state, arena):
+   work = arena + 87424
+   statbuf = arena + 21376
+   df_rbuf = arena + 95616
+   df_lbuf = arena + 99712
+   cur_rule = load64(state)
+   rcnt = load64(state + 8)
    if llen == 0 or load8(lbuf) == 35:
       return 0
+   # rule <name>
    if starts_with(lbuf, llen, "rule ", 5) == 1:
-      if rcnt < 16:
-         rp = rtab + rcnt * 256
-         copy_cstr(rp, lbuf + 5, 31)
+      if rcnt < 64:
+         rp = rtab + rcnt * 512
+         copy_cstr(rp, lbuf + 5, 30)
          store8(rp + 32, 0)
-         store64(state + 8, rcnt)
-         store64(state, rcnt + 1)
+         store8(rp + 416, 0)
+         store64(state, rcnt)
+         store64(state + 8, rcnt + 1)
       return 0
-   if starts_with(lbuf, llen, "  command = ", 12) == 1:
-      if cur_rule >= 0 and cur_rule < 16:
-         rp = rtab + cur_rule * 256
-         copy_cstr(rp + 32, lbuf + 12, 223)
-      return 0
-   if starts_with(lbuf, llen, "build ", 6) == 1:
-      p = 6
-      oi = 0
-      cyc p < llen and load8(lbuf + p) != 58 and load8(lbuf + p) != 32 and oi < 510:
-         store8(out_p + oi, load8(lbuf + p))
-         oi = oi + 1
-         p = p + 1
-      store8(out_p + oi, 0)
-      cyc p < llen and (load8(lbuf + p) == 32 or load8(lbuf + p) == 58):
-         p = p + 1
-      ri = 0
-      cyc p < llen and load8(lbuf + p) != 32 and ri < 31:
-         store8(rname_p + ri, load8(lbuf + p))
-         ri = ri + 1
-         p = p + 1
-      store8(rname_p + ri, 0)
+   # indented rule property: command = ... or depfile = ...
+   if load8(lbuf) == 32:
+      p = 0
       cyc p < llen and load8(lbuf + p) == 32:
          p = p + 1
-      ii = 0
-      cyc p < llen and ii < 510:
-         store8(in_p + ii, load8(lbuf + p))
-         ii = ii + 1
+      if cur_rule >= 0 and cur_rule < 64:
+         rp = rtab + cur_rule * 512
+         if starts_with(lbuf + p, llen - p, "command = ", 10) == 1:
+            copy_cstr(rp + 32, lbuf + p + 10, 382)
+            return 0
+         if starts_with(lbuf + p, llen - p, "depfile = ", 10) == 1:
+            copy_cstr(rp + 416, lbuf + p + 10, 94)
+            return 0
+      return 0
+   # default <target...>
+   if starts_with(lbuf, llen, "default ", 8) == 1:
+      store64(state + 40, load64(state + 40) + 1)
+      return 0
+   # include <file> or subninja <file> -> signal iterative file stack (rc == 99)
+   if starts_with(lbuf, llen, "include ", 8) == 1:
+      copy_cstr(work + 7424, lbuf + 8, 510)
+      return 99
+   if starts_with(lbuf, llen, "subninja ", 9) == 1:
+      copy_cstr(work + 7424, lbuf + 9, 510)
+      return 99
+   # build out1 [out2 ...]: rule in1 [in2 ...] [| imp ...] [|| ord ...]
+   if starts_with(lbuf, llen, "build ", 6) == 1:
+      out_p = work
+      rname = work + 512
+      in_all = work + 1024
+      cmd_out = work + 2048
+      exbuf = work + 3072
+      logbuf = work + 3584
+      tok_p = work + 3840
+      dep_p = work + 4352
+      out_all = work + 4864
+      prev_h = work + 5888
+      cur_h = work + 6912
+      p = 6
+      cyc p < llen and load8(lbuf + p) == 32:
          p = p + 1
-      store8(in_p + ii, 0)
-      tmpl = rule_find(rtab, rcnt, rname_p)
-      if tmpl == 0:
-         say("proar_ninja: missing rule")
-         return 5
+      # Capture outputs until ':'
+      oi = 0
+      o_all_i = 0
+      got_first_out = 0
+      cyc p < llen and load8(lbuf + p) != 58:
+         ch = load8(lbuf + p)
+         if ch == 32:
+            if got_first_out == 0 and oi > 0:
+               store8(out_p + oi, 0)
+               got_first_out = 1
+            if o_all_i > 0 and o_all_i < 1022 and load8(out_all + o_all_i - 1) != 32:
+               store8(out_all + o_all_i, 32)
+               o_all_i = o_all_i + 1
+         else:
+            if got_first_out == 0 and oi < 510:
+               store8(out_p + oi, ch)
+               oi = oi + 1
+            if o_all_i < 1022:
+               store8(out_all + o_all_i, ch)
+               o_all_i = o_all_i + 1
+         p = p + 1
+      if got_first_out == 0:
+         store8(out_p + oi, 0)
+      cyc o_all_i > 0 and load8(out_all + o_all_i - 1) == 32:
+         o_all_i = o_all_i - 1
+      store8(out_all + o_all_i, 0)
+      # Skip ':' and spaces
+      cyc p < llen and (load8(lbuf + p) == 32 or load8(lbuf + p) == 58):
+         p = p + 1
+      # Read rule name
+      ri = 0
+      cyc p < llen and load8(lbuf + p) != 32 and ri < 31:
+         store8(rname + ri, load8(lbuf + p))
+         ri = ri + 1
+         p = p + 1
+      store8(rname + ri, 0)
+      # Parse explicit inputs, implicit (|), and order-only (||) deps
+      # mode: 0=explicit, 1=implicit, 2=order-only
+      mode = 0
+      ii = 0
+      max_dep_mt = 0 - 1
+      need_rebuild = 0
       t_mt = file_mtime_sec(out_p, statbuf)
-      d_mt = file_mtime_sec(in_p, statbuf)
-      if t_mt >= 0 and d_mt >= 0 and t_mt >= d_mt:
+      if t_mt < 0:
+         need_rebuild = 1
+      cyc p < llen:
+         cyc p < llen and load8(lbuf + p) == 32:
+            p = p + 1
+         if p < llen:
+            if load8(lbuf + p) == 124:
+               if p + 1 < llen and load8(lbuf + p + 1) == 124:
+                  mode = 2
+                  p = p + 2
+               else:
+                  mode = 1
+                  p = p + 1
+            else:
+               ti = 0
+               cyc p < llen and load8(lbuf + p) != 32 and load8(lbuf + p) != 124 and ti < 510:
+                  store8(tok_p + ti, load8(lbuf + p))
+                  ti = ti + 1
+                  p = p + 1
+               store8(tok_p + ti, 0)
+               if mode == 0:
+                  if ii > 0 and ii < 1022:
+                     store8(in_all + ii, 32)
+                     ii = ii + 1
+                  si = 0
+                  cyc si < ti and ii < 1022:
+                     store8(in_all + ii, load8(tok_p + si))
+                     ii = ii + 1
+                     si = si + 1
+               d_mt = file_mtime_sec(tok_p, statbuf)
+               if mode == 2:
+                  if d_mt < 0:
+                     need_rebuild = 1
+               else:
+                  if d_mt < 0:
+                     need_rebuild = 1
+                  else:
+                     if d_mt > max_dep_mt:
+                        max_dep_mt = d_mt
+      store8(in_all + ii, 0)
+      rp = rule_find_slot(rtab, rcnt, rname)
+      if rp == 0:
+         say("proar_ninja: missing rule")
+         return 3
+      # Check .d depfile if rule defines one
+      if load8(rp + 416) != 0 and need_rebuild == 0:
+         expand_vars(dep_p, rp + 416, vtab, load64(state + 32), work, 510)
+         df_mt = scan_depfile_max_mtime(dep_p, df_rbuf, tok_p, statbuf)
+         if df_mt > max_dep_mt:
+            max_dep_mt = df_mt
+      # Expand full command & compute FNV-1a 32-bit hash
+      expand_vars(cmd_out, rp + 32, vtab, load64(state + 32), work, 1022)
+      hval = fnv1a_32(cmd_out)
+      fmt_hex32(cur_h, hval)
+      if need_rebuild == 0 and max_dep_mt > t_mt:
+         need_rebuild = 1
+      # Command-hash dirty check against .proar_ninja_log
+      if need_rebuild == 0:
+         has_h = lookup_log_hash(out_p, logbuf, df_rbuf, df_lbuf, prev_h)
+         if has_h == 1 and str_eq(prev_h, cur_h) == 0:
+            need_rebuild = 1
+      if need_rebuild == 0:
          syscall(64, 1, "[skip] ", 7)
          syscall(64, 1, out_p, c_strlen(out_p))
          say("")
          store64(state + 24, load64(state + 24) + 1)
          return 0
-      expand_cmd(cmd_out, tmpl, in_p, out_p, 1020)
       syscall(64, 1, "[run] ", 6)
       syscall(64, 1, cmd_out, c_strlen(cmd_out))
       say("")
-      rc = run_shell_cmd(cmd_out, exbuf, statbuf)
-      if rc != 0:
+      erc = run_shell_cmd(cmd_out, exbuf, statbuf)
+      if erc != 0:
          say("proar_ninja: command failed")
-         return rc
-      append_log(out_p, logbuf)
+         return erc
+      append_log_hash(out_p, cur_h, logbuf)
       store64(state + 16, load64(state + 16) + 1)
       return 0
+   # Top-level variable assignment: name = value
+   eq = 0
+   cyc eq < llen and load8(lbuf + eq) != 61:
+      eq = eq + 1
+   if eq > 0 and eq < llen:
+      ni = eq
+      cyc ni > 0 and load8(lbuf + ni - 1) == 32:
+         ni = ni - 1
+      if ni > 0 and ni < 62 and is_ident_char(load8(lbuf)) == 1:
+         vname = work + 3840
+         i = 0
+         cyc i < ni:
+            store8(vname + i, load8(lbuf + i))
+            i = i + 1
+         store8(vname + ni, 0)
+         vp = eq + 1
+         cyc vp < llen and load8(lbuf + vp) == 32:
+            vp = vp + 1
+         var_set(vtab, state, vname, lbuf + vp)
    return 0
 
-fun run_ninja_build(path, rbuf, lbuf, rtab, state, work):
-   fd = syscall(56, 0 - 100, path, 0, 0)
-   if fd < 0:
-      say("proar_ninja: open failed")
-      return 2
-   store64(state, 0)
-   store64(state + 8, 0 - 1)
+# Iterative 4-level file stack (zero recursion, zero forward calls)
+# Stack frame in arena + 136576 (4 * 64 B): +0 fd, +8 llen, +16 pos, +24 n
+fun run_ninja_build(path, rtab, vtab, state, arena):
+   store64(state + 0, 0 - 1)
+   store64(state + 8, 0)
    store64(state + 16, 0)
    store64(state + 24, 0)
-   llen = 0
-   done = 0
-   cyc done == 0:
-      nr = syscall(63, fd, rbuf, 4096)
-      if nr <= 0:
-         done = 1
-      else:
-         i = 0
-         cyc i < nr:
-            ch = load8(rbuf + i)
-            if ch == 10:
-               store8(lbuf + llen, 0)
-               rc = handle_build_line(lbuf, llen, rtab, state, work)
+   store64(state + 32, 0)
+   store64(state + 40, 0)
+   store64(state + 48, 0)
+   work = arena + 87424
+   fstack = arena + 136576
+   fd0 = syscall(56, 0 - 100, path, 0, 0)
+   if fd0 < 0:
+      say("proar_ninja: open failed")
+      return 2
+   depth = 0
+   store64(fstack + 0, fd0)
+   store64(fstack + 8, 0)
+   store64(fstack + 16, 0)
+   store64(fstack + 24, 0)
+   cyc depth >= 0:
+      fp = fstack + depth * 64
+      fd = load64(fp + 0)
+      llen = load64(fp + 8)
+      pos = load64(fp + 16)
+      n = load64(fp + 24)
+      rbuf = arena + 103808 + depth * 8192
+      lbuf = rbuf + 4096
+      if pos >= n:
+         n = syscall(63, fd, rbuf, 4096)
+         pos = 0
+         store64(fp + 16, 0)
+         store64(fp + 24, n)
+      if n <= 0:
+         if llen > 0:
+            store8(lbuf + llen, 0)
+            store64(fp + 8, 0)
+            rc = handle_build_line(lbuf, llen, rtab, vtab, state, arena)
+            if rc == 99:
+               if depth < 3:
+                  nfd = syscall(56, 0 - 100, work + 7424, 0, 0)
+                  if nfd < 0:
+                     syscall(57, fd)
+                     say("proar_ninja: open failed")
+                     return 2
+                  depth = depth + 1
+                  nfp = fstack + depth * 64
+                  store64(nfp + 0, nfd)
+                  store64(nfp + 8, 0)
+                  store64(nfp + 16, 0)
+                  store64(nfp + 24, 0)
+               else:
+                  syscall(57, fd)
+                  depth = depth - 1
+            else:
                if rc != 0:
                   syscall(57, fd)
                   return rc
+               syscall(57, fd)
+               depth = depth - 1
+         else:
+            syscall(57, fd)
+            depth = depth - 1
+      else:
+         pushed = 0
+         cyc pos < n and pushed == 0:
+            ch = load8(rbuf + pos)
+            pos = pos + 1
+            if ch == 10:
+               store8(lbuf + llen, 0)
+               store64(fp + 8, 0)
+               store64(fp + 16, pos)
+               rc = handle_build_line(lbuf, llen, rtab, vtab, state, arena)
                llen = 0
+               if rc == 99:
+                  if depth < 3:
+                     nfd = syscall(56, 0 - 100, work + 7424, 0, 0)
+                     if nfd < 0:
+                        syscall(57, fd)
+                        say("proar_ninja: open failed")
+                        return 2
+                     depth = depth + 1
+                     nfp = fstack + depth * 64
+                     store64(nfp + 0, nfd)
+                     store64(nfp + 8, 0)
+                     store64(nfp + 16, 0)
+                     store64(nfp + 24, 0)
+                     pushed = 1
+               else:
+                  if rc != 0:
+                     syscall(57, fd)
+                     return rc
             else:
                if ch != 13 and llen < 4094:
                   store8(lbuf + llen, ch)
                   llen = llen + 1
-            i = i + 1
-   if llen > 0:
-      store8(lbuf + llen, 0)
-      rc = handle_build_line(lbuf, llen, rtab, state, work)
-      if rc != 0:
-         syscall(57, fd)
-         return rc
-   syscall(57, fd)
+         if pushed == 0:
+            store64(fp + 8, llen)
+            store64(fp + 16, pos)
+   numbuf = arena + 21120
    say("PROAR_NINJA BUILD OK")
    syscall(64, 1, "built=", 6)
-   print_u64(work + 2880, load64(state + 16))
+   print_u64(numbuf, load64(state + 16))
    syscall(64, 1, " skipped=", 9)
-   print_u64(work + 2880, load64(state + 24))
+   print_u64(numbuf, load64(state + 24))
    say("")
    return 0
 
-arena = syscall(222, 0, 65536, 3, 34, 0 - 1, 0)
+arena = syscall(222, 0, 262144, 3, 34, 0 - 1, 0)
 if arena == 0:
    return 1
 
@@ -643,110 +1024,122 @@ numbuf = arena + 21120
 pairbuf = arena + 21248
 statbuf = arena + 21376
 rtab = arena + 21632
-bstate = arena + 25728
-bwork = arena + 25856
+vtab = arena + 54400
+bstate = arena + 87168
 
 argc = read_cmdline(cmdbuf, tbl)
 if argc < 2:
-   say("usage: proar_ninja <version|vercheck|dist|json|plan|mtime|uptodate|build> ...")
-   syscall(215, arena, 65536)
+   say("usage: proar_ninja <version|vercheck|dist|json|hash|plan|mtime|uptodate|build> ...")
+   syscall(215, arena, 262144)
    return 1
 
 cmd = load64(tbl + 8)
 
 if is_cmd_version(cmd, pairbuf + 32) == 1:
-   say("proar_ninja 1.14.0-proar v2.1 (Apache-2.0, zero-GC AArch64)")
-   syscall(215, arena, 65536)
+   say("proar_ninja 1.14.0-proar v3 (Apache-2.0, zero-GC AArch64)")
+   syscall(215, arena, 262144)
    return 0
 
 if is_cmd_vercheck(cmd, pairbuf + 32) == 1:
    if argc < 3:
       say("usage: proar_ninja vercheck <major.minor>")
-      syscall(215, arena, 65536)
+      syscall(215, arena, 262144)
       return 1
    parse_ver_pair(load64(tbl + 16), pairbuf)
    rmaj = load64(pairbuf)
    rmin = load64(pairbuf + 8)
    if rmaj > 1 or (rmaj == 1 and rmin > 14):
       say("INCOMPATIBLE")
-      syscall(215, arena, 65536)
+      syscall(215, arena, 262144)
       return 3
    say("OK")
-   syscall(215, arena, 65536)
+   syscall(215, arena, 262144)
    return 0
 
 if is_cmd_dist(cmd, pairbuf + 32) == 1:
    if argc < 4:
       say("usage: proar_ninja dist <a> <b>")
-      syscall(215, arena, 65536)
+      syscall(215, arena, 262144)
       return 1
    d = edit_distance(load64(tbl + 16), load64(tbl + 24), rowbuf, 1024)
    if d < 0:
       say("proar_ninja: string too long")
-      syscall(215, arena, 65536)
+      syscall(215, arena, 262144)
       return 4
    print_u64(numbuf, d)
    say("")
-   syscall(215, arena, 65536)
+   syscall(215, arena, 262144)
    return 0
 
 if is_cmd_json(cmd, pairbuf + 32) == 1:
    if argc < 3:
       say("usage: proar_ninja json <text>")
-      syscall(215, arena, 65536)
+      syscall(215, arena, 262144)
       return 1
    print_json_escaped(load64(tbl + 16), numbuf)
-   syscall(215, arena, 65536)
+   say("")
+   syscall(215, arena, 262144)
+   return 0
+
+if is_cmd_hash(cmd, pairbuf + 32) == 1:
+   if argc < 3:
+      say("usage: proar_ninja hash <text>")
+      syscall(215, arena, 262144)
+      return 1
+   fmt_hex32(numbuf, fnv1a_32(load64(tbl + 16)))
+   syscall(64, 1, numbuf, 8)
+   say("")
+   syscall(215, arena, 262144)
    return 0
 
 if is_cmd_plan(cmd, pairbuf + 32) == 1:
    if argc < 3:
       say("usage: proar_ninja plan <build.ninja>")
-      syscall(215, arena, 65536)
+      syscall(215, arena, 262144)
       return 1
    rc = plan_ninja_file(load64(tbl + 16), rbuf, lbuf, numbuf)
-   syscall(215, arena, 65536)
+   syscall(215, arena, 262144)
    return rc
 
 if is_cmd_mtime(cmd, pairbuf + 32) == 1:
    if argc < 3:
       say("usage: proar_ninja mtime <path>")
-      syscall(215, arena, 65536)
+      syscall(215, arena, 262144)
       return 1
    mt = file_mtime_sec(load64(tbl + 16), statbuf)
    if mt < 0:
       say("MISSING")
-      syscall(215, arena, 65536)
+      syscall(215, arena, 262144)
       return 2
    print_u64(numbuf, mt)
    say("")
-   syscall(215, arena, 65536)
+   syscall(215, arena, 262144)
    return 0
 
 if is_cmd_uptodate(cmd, pairbuf + 32) == 1:
    if argc < 4:
       say("usage: proar_ninja uptodate <target> <dep>")
-      syscall(215, arena, 65536)
+      syscall(215, arena, 262144)
       return 1
    t_mt = file_mtime_sec(load64(tbl + 16), statbuf)
    d_mt = file_mtime_sec(load64(tbl + 24), statbuf)
    if t_mt >= 0 and d_mt >= 0 and t_mt >= d_mt:
       say("UPTODATE")
-      syscall(215, arena, 65536)
+      syscall(215, arena, 262144)
       return 0
    say("REBUILD")
-   syscall(215, arena, 65536)
+   syscall(215, arena, 262144)
    return 1
 
 if is_cmd_build(cmd, pairbuf + 32) == 1:
    if argc < 3:
       say("usage: proar_ninja build <build.ninja>")
-      syscall(215, arena, 65536)
+      syscall(215, arena, 262144)
       return 1
-   rc = run_ninja_build(load64(tbl + 16), rbuf, lbuf, rtab, bstate, bwork)
-   syscall(215, arena, 65536)
+   rc = run_ninja_build(load64(tbl + 16), rtab, vtab, bstate, arena)
+   syscall(215, arena, 262144)
    return rc
 
 say("proar_ninja: unknown command")
-syscall(215, arena, 65536)
+syscall(215, arena, 262144)
 return 1
