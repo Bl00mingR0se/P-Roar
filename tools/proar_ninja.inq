@@ -16,7 +16,7 @@ fun c_strlen(p):
 
 fun str_eq(a, b):
    i = 0
-   cyc true:
+   cyc 1 == 1:
       ca = load8(a + i)
       cb = load8(b + i)
       if ca != cb:
@@ -25,6 +25,47 @@ fun str_eq(a, b):
          return 1
       i = i + 1
    return 0
+
+fun set_cmd(p, c0, c1, c2, c3, c4):
+   store8(p + 0, c0)
+   store8(p + 1, c1)
+   store8(p + 2, c2)
+   store8(p + 3, c3)
+   store8(p + 4, c4)
+   store8(p + 5, 0)
+   return 0
+
+fun is_cmd_version(cmd, p):
+   store8(p + 0, 118)
+   store8(p + 1, 101)
+   store8(p + 2, 114)
+   store8(p + 3, 115)
+   store8(p + 4, 105)
+   store8(p + 5, 111)
+   store8(p + 6, 110)
+   store8(p + 7, 0)
+   return str_eq(cmd, p)
+
+fun is_cmd_vercheck(cmd, p):
+   store8(p + 0, 118)
+   store8(p + 1, 101)
+   store8(p + 2, 114)
+   store8(p + 3, 99)
+   store8(p + 4, 104)
+   store8(p + 5, 101)
+   store8(p + 6, 99)
+   store8(p + 7, 107)
+   store8(p + 8, 0)
+   return str_eq(cmd, p)
+
+fun is_cmd_dist(cmd, p):
+   return set_cmd(p, 100, 105, 115, 116, 0) == 0 and str_eq(cmd, p) == 1
+
+fun is_cmd_json(cmd, p):
+   return set_cmd(p, 106, 115, 111, 110, 0) == 0 and str_eq(cmd, p) == 1
+
+fun is_cmd_plan(cmd, p):
+   return set_cmd(p, 112, 108, 97, 110, 0) == 0 and str_eq(cmd, p) == 1
 
 fun starts_with(p, n, kw, kn):
    if n < kn:
@@ -52,26 +93,60 @@ fun print_u64(buf, n):
    syscall(64, 1, buf + 32 - i, i)
    return 0
 
+fun set_proc_cmdline(p):
+   store8(p + 0, 47)
+   store8(p + 1, 112)
+   store8(p + 2, 114)
+   store8(p + 3, 111)
+   store8(p + 4, 99)
+   store8(p + 5, 47)
+   store8(p + 6, 115)
+   store8(p + 7, 101)
+   store8(p + 8, 108)
+   store8(p + 9, 102)
+   store8(p + 10, 47)
+   store8(p + 11, 99)
+   store8(p + 12, 109)
+   store8(p + 13, 100)
+   store8(p + 14, 108)
+   store8(p + 15, 105)
+   store8(p + 16, 110)
+   store8(p + 17, 101)
+   store8(p + 18, 0)
+   return 0
+
 fun read_cmdline(cmdbuf, tbl):
-   fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
+   path = cmdbuf + 4608
+   set_proc_cmdline(path)
+   fd = syscall(56, 0 - 100, path, 0, 0)
    if fd < 0:
       return 0
    total = 0
-   cyc total < 4095:
-      n = syscall(63, fd, cmdbuf + total, 4095 - total)
-      if n <= 0:
-         stop
-      total = total + n
+   done = 0
+   cyc done == 0:
+      if total >= 4095:
+         done = 1
+      else:
+         n = syscall(63, fd, cmdbuf + total, 4095 - total)
+         if n <= 0:
+            done = 1
+         else:
+            total = total + n
    syscall(57, fd)
    store8(cmdbuf + total, 0)
    argc = 0
+   in_arg = 0
    i = 0
-   cyc i < total and argc < 8:
-      if load8(cmdbuf + i) != 0:
-         store64(tbl + argc * 8, cmdbuf + i)
-         argc = argc + 1
-         cyc i < total and load8(cmdbuf + i) != 0:
-            i = i + 1
+   cyc i < total:
+      ch = load8(cmdbuf + i)
+      if ch == 0:
+         in_arg = 0
+      else:
+         if in_arg == 0:
+            if argc < 8:
+               store64(tbl + argc * 8, cmdbuf + i)
+               argc = argc + 1
+            in_arg = 1
       i = i + 1
    return argc
 
@@ -80,20 +155,24 @@ fun parse_ver_pair(p, out_pair):
    maj = 0
    minv = 0
    i = 0
-   cyc true:
+   d1 = 0
+   cyc d1 == 0:
       c = load8(p + i)
       if c < 48 or c > 57:
-         stop
-      maj = maj * 10 + (c - 48)
-      i = i + 1
+         d1 = 1
+      else:
+         maj = maj * 10 + (c - 48)
+         i = i + 1
    if load8(p + i) == 46:
       i = i + 1
-      cyc true:
+      d2 = 0
+      cyc d2 == 0:
          c = load8(p + i)
          if c < 48 or c > 57:
-            stop
-         minv = minv * 10 + (c - 48)
-         i = i + 1
+            d2 = 1
+         else:
+            minv = minv * 10 + (c - 48)
+            i = i + 1
    store64(out_pair, maj)
    store64(out_pair + 8, minv)
    return 0
@@ -268,11 +347,11 @@ if arena == 0:
 
 cmdbuf = arena
 tbl = arena + 4096
-rbuf = arena + 4224
-lbuf = arena + 8320
-rowbuf = arena + 12416
-numbuf = arena + 20608
-pairbuf = arena + 20736
+rbuf = arena + 4736
+lbuf = arena + 8832
+rowbuf = arena + 12928
+numbuf = arena + 21120
+pairbuf = arena + 21248
 
 argc = read_cmdline(cmdbuf, tbl)
 if argc < 2:
@@ -282,12 +361,12 @@ if argc < 2:
 
 cmd = load64(tbl + 8)
 
-if str_eq(cmd, "version") == 1:
+if is_cmd_version(cmd, pairbuf + 32) == 1:
    say("proar_ninja 1.14.0-proar (Apache-2.0, zero-GC AArch64)")
    syscall(215, arena, 65536)
    return 0
 
-if str_eq(cmd, "vercheck") == 1:
+if is_cmd_vercheck(cmd, pairbuf + 32) == 1:
    if argc < 3:
       say("usage: proar_ninja vercheck <major.minor>")
       syscall(215, arena, 65536)
@@ -303,7 +382,7 @@ if str_eq(cmd, "vercheck") == 1:
    syscall(215, arena, 65536)
    return 0
 
-if str_eq(cmd, "dist") == 1:
+if is_cmd_dist(cmd, pairbuf + 32) == 1:
    if argc < 4:
       say("usage: proar_ninja dist <a> <b>")
       syscall(215, arena, 65536)
@@ -318,7 +397,7 @@ if str_eq(cmd, "dist") == 1:
    syscall(215, arena, 65536)
    return 0
 
-if str_eq(cmd, "json") == 1:
+if is_cmd_json(cmd, pairbuf + 32) == 1:
    if argc < 3:
       say("usage: proar_ninja json <text>")
       syscall(215, arena, 65536)
@@ -327,7 +406,7 @@ if str_eq(cmd, "json") == 1:
    syscall(215, arena, 65536)
    return 0
 
-if str_eq(cmd, "plan") == 1:
+if is_cmd_plan(cmd, pairbuf + 32) == 1:
    if argc < 3:
       say("usage: proar_ninja plan <build.ninja>")
       syscall(215, arena, 65536)
