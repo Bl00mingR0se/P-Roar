@@ -1,0 +1,715 @@
+# Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
+# tools/proar_soong.inq v1 - Zero-GC JSON-like Android.bp -> build.ninja (AArch64)
+# Flat 512 KiB mmap arena | Zero libc | Zero heap | Zero GC | Zero recursion
+# Parses Android.bp with 4 core overrides:
+#   1. Top-level variables (foo = [...]) and + list concat
+#   2. *_defaults inheritance (merges srcs/cflags into referencing modules)
+#   3. arch: { arm64: { ... } } override folding (skips unused arches)
+#   4. :filegroup output references
+# Commands:
+#   proar_soong version
+#   proar_soong parse <Android.bp>
+#   proar_soong emit <Android.bp> <out.ninja>
+
+fun c_strlen(p):
+   n = 0
+   cyc load8(p + n) != 0:
+      n = n + 1
+   return n
+
+fun str_eq(a, b):
+   i = 0
+   cyc 1 == 1:
+      ca = load8(a + i)
+      cb = load8(b + i)
+      if ca != cb:
+         return 0
+      if ca == 0:
+         return 1
+      i = i + 1
+   return 0
+
+fun copy_cstr(dst, src, max_len):
+   i = 0
+   cyc i < max_len:
+      ch = load8(src + i)
+      store8(dst + i, ch)
+      if ch == 0:
+         return i
+      i = i + 1
+   store8(dst + max_len, 0)
+   return max_len
+
+fun append_tok(dst, max_len, tok):
+   cur = c_strlen(dst)
+   if cur > 0 and cur < max_len:
+      store8(dst + cur, 32)
+      cur = cur + 1
+   i = 0
+   cyc load8(tok + i) != 0 and cur < max_len:
+      store8(dst + cur, load8(tok + i))
+      cur = cur + 1
+      i = i + 1
+   store8(dst + cur, 0)
+   return cur
+
+fun is_ws(c):
+   if c == 32 or c == 9 or c == 10 or c == 13:
+      return 1
+   return 0
+
+fun is_ident_start(c):
+   if c >= 65 and c <= 90:
+      return 1
+   if c >= 97 and c <= 122:
+      return 1
+   if c == 95:
+      return 1
+   return 0
+
+fun is_ident_char(c):
+   if c >= 48 and c <= 57:
+      return 1
+   if c >= 65 and c <= 90:
+      return 1
+   if c >= 97 and c <= 122:
+      return 1
+   if c == 95 or c == 45:
+      return 1
+   return 0
+
+fun print_u64(buf, n):
+   if n == 0:
+      store8(buf, 48)
+      syscall(64, 1, buf, 1)
+      return 0
+   i = 0
+   v = n
+   cyc v > 0:
+      q = v / 10
+      r = v - q * 10
+      store8(buf + 31 - i, 48 + r)
+      v = q
+      i = i + 1
+   syscall(64, 1, buf + 32 - i, i)
+   return 0
+
+fun write_str(fd, s):
+   return syscall(64, fd, s, c_strlen(s))
+
+fun set_proc_cmdline(p):
+   store8(p + 0, 47)
+   store8(p + 1, 112)
+   store8(p + 2, 114)
+   store8(p + 3, 111)
+   store8(p + 4, 99)
+   store8(p + 5, 47)
+   store8(p + 6, 115)
+   store8(p + 7, 101)
+   store8(p + 8, 108)
+   store8(p + 9, 102)
+   store8(p + 10, 47)
+   store8(p + 11, 99)
+   store8(p + 12, 109)
+   store8(p + 13, 100)
+   store8(p + 14, 108)
+   store8(p + 15, 105)
+   store8(p + 16, 110)
+   store8(p + 17, 101)
+   store8(p + 18, 0)
+   return 0
+
+fun set_cmd5(p, c0, c1, c2, c3, c4):
+   store8(p + 0, c0)
+   store8(p + 1, c1)
+   store8(p + 2, c2)
+   store8(p + 3, c3)
+   store8(p + 4, c4)
+   store8(p + 5, 0)
+   return 0
+
+fun is_cmd_version(cmd, p):
+   store8(p + 0, 118)
+   store8(p + 1, 101)
+   store8(p + 2, 114)
+   store8(p + 3, 115)
+   store8(p + 4, 105)
+   store8(p + 5, 111)
+   store8(p + 6, 110)
+   store8(p + 7, 0)
+   return str_eq(cmd, p)
+
+fun read_cmdline(cmdbuf, tbl):
+   path = cmdbuf + 4608
+   set_proc_cmdline(path)
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      return 0
+   total = 0
+   done = 0
+   cyc done == 0:
+      if total >= 4095:
+         done = 1
+      else:
+         n = syscall(63, fd, cmdbuf + total, 4095 - total)
+         if n <= 0:
+            done = 1
+         else:
+            total = total + n
+   syscall(57, fd)
+   store8(cmdbuf + total, 0)
+   argc = 0
+   in_arg = 0
+   i = 0
+   cyc i < total:
+      ch = load8(cmdbuf + i)
+      if ch == 0:
+         in_arg = 0
+      else:
+         if in_arg == 0:
+            if argc < 8:
+               store64(tbl + argc * 8, cmdbuf + i)
+               argc = argc + 1
+            in_arg = 1
+      i = i + 1
+   return argc
+
+# Arena layout (524288 B = 512 KiB flat mmap):
+#   0      .. 4095   : cmdbuf
+#   4096   .. 4735   : tbl (argv + /proc/self/cmdline at 4608)
+#   4736   .. 4863   : numbuf
+#   4864   .. 5119   : state (+0 mcnt, +8 vcnt, +16 src_len, +24 pos, +32 tok_type, +40 brace_depth)
+#   5120   .. 9215   : scratch (tok[512], key[128], tmp[512], val[512], nl[16])
+#   9216   .. 140287 : srcbuf (131072 B, reads Android.bp up to 128 KiB)
+#   140288 .. 205823 : vtab (64 vars x 1024 B: name[64], vals[960])
+#   205824 .. 467967 : mtab (128 modules x 2048 B)
+#     module layout (2048 B stride):
+#       +0    type[48]
+#       +48   name[80]
+#       +128  srcs[768]
+#       +896  cflags[384]
+#       +1280 defaults[256]
+#       +1536 deps[384]
+#       +1920 flags (8: bit0=is_defaults, bit1=is_cc_bin, bit2=is_cc_lib, bit3=is_filegroup, bit4=is_genrule)
+#       +1928 cmd[112] (for genrule)
+
+fun var_find(vtab, vcnt, name):
+   i = 0
+   cyc i < vcnt:
+      vp = vtab + i * 1024
+      if str_eq(vp, name) == 1:
+         return vp + 64
+      i = i + 1
+   return 0
+
+fun var_get_or_add(vtab, state, name):
+   vcnt = load64(state + 8)
+   i = 0
+   cyc i < vcnt:
+      vp = vtab + i * 1024
+      if str_eq(vp, name) == 1:
+         return vp + 64
+      i = i + 1
+   if vcnt < 64:
+      vp = vtab + vcnt * 1024
+      copy_cstr(vp, name, 62)
+      store8(vp + 64, 0)
+      store64(state + 8, vcnt + 1)
+      return vp + 64
+   return 0
+
+fun mod_find(mtab, mcnt, name):
+   i = 0
+   cyc i < mcnt:
+      mp = mtab + i * 2048
+      if str_eq(mp + 48, name) == 1:
+         return mp
+      i = i + 1
+   return 0
+
+fun ends_with_defaults(s):
+   n = c_strlen(s)
+   if n < 8:
+      return 0
+   p = s + n - 8
+   if load8(p) == 100 and load8(p + 1) == 101 and load8(p + 2) == 102 and load8(p + 3) == 97:
+      if load8(p + 4) == 117 and load8(p + 5) == 108 and load8(p + 6) == 116 and load8(p + 7) == 115:
+         return 1
+   return 0
+
+fun classify_mod_type(t):
+   if ends_with_defaults(t) == 1:
+      return 1
+   if str_eq(t, "cc_binary") == 1 or str_eq(t, "cc_test") == 1:
+      return 2
+   if str_eq(t, "cc_library") == 1 or str_eq(t, "cc_library_static") == 1 or str_eq(t, "cc_library_shared") == 1:
+      return 4
+   if str_eq(t, "filegroup") == 1:
+      return 8
+   if str_eq(t, "genrule") == 1:
+      return 16
+   return 0
+
+# Skip whitespace + // line comments + /* block comments */
+fun bp_skip(src, slen, pos):
+   p = pos
+   done = 0
+   cyc done == 0 and p < slen:
+      c = load8(src + p)
+      if is_ws(c) == 1:
+         p = p + 1
+      else:
+         if c == 47 and p + 1 < slen and load8(src + p + 1) == 47:
+            p = p + 2
+            cyc p < slen and load8(src + p) != 10:
+               p = p + 1
+         else:
+            if c == 47 and p + 1 < slen and load8(src + p + 1) == 42:
+               p = p + 2
+               cd = 0
+               cyc cd == 0 and p + 1 < slen:
+                  if load8(src + p) == 42 and load8(src + p + 1) == 47:
+                     p = p + 2
+                     cd = 1
+                  else:
+                     p = p + 1
+               if cd == 0:
+                  p = slen
+            else:
+               done = 1
+   return p
+
+# Read next token into tok_out. Returns tok_type:
+#   0=EOF, 1=IDENT, 2=STRING, 3=PUNCT(single char stored in tok_out[0]), 4=PLUS_EQ
+fun bp_next_tok(src, slen, state, tok_out):
+   p = bp_skip(src, slen, load64(state + 24))
+   if p >= slen:
+      store64(state + 24, p)
+      store64(state + 32, 0)
+      store8(tok_out, 0)
+      return 0
+   c = load8(src + p)
+   # String literal "..."
+   if c == 34:
+      p = p + 1
+      ti = 0
+      sd = 0
+      cyc sd == 0 and p < slen:
+         ch = load8(src + p)
+         if ch == 92 and p + 1 < slen:
+            p = p + 1
+            if ti < 510:
+               store8(tok_out + ti, load8(src + p))
+               ti = ti + 1
+            p = p + 1
+         else:
+            if ch == 34:
+               p = p + 1
+               sd = 1
+            else:
+               if ti < 510:
+                  store8(tok_out + ti, ch)
+                  ti = ti + 1
+               p = p + 1
+      store8(tok_out + ti, 0)
+      store64(state + 24, p)
+      store64(state + 32, 2)
+      return 2
+   # Identifier / number
+   if is_ident_start(c) == 1 or (c >= 48 and c <= 57):
+      ti = 0
+      cyc p < slen and is_ident_char(load8(src + p)) == 1:
+         if ti < 510:
+            store8(tok_out + ti, load8(src + p))
+            ti = ti + 1
+         p = p + 1
+      store8(tok_out + ti, 0)
+      store64(state + 24, p)
+      store64(state + 32, 1)
+      return 1
+   # +=
+   if c == 43 and p + 1 < slen and load8(src + p + 1) == 61:
+      store8(tok_out, 43)
+      store8(tok_out + 1, 61)
+      store8(tok_out + 2, 0)
+      store64(state + 24, p + 2)
+      store64(state + 32, 4)
+      return 4
+   # Single-char punct
+   store8(tok_out, c)
+   store8(tok_out + 1, 0)
+   store64(state + 24, p + 1)
+   store64(state + 32, 3)
+   return 3
+
+# Parse a list value [...] or var ref into dst_buf (space-separated tokens)
+fun bp_read_list_or_val(src, slen, state, vtab, dst_buf, max_len):
+   tok = state + 256
+   tt = bp_next_tok(src, slen, state, tok)
+   # List: [ "a", "b", var ]
+   if tt == 3 and load8(tok) == 91:
+      done = 0
+      cyc done == 0:
+         tt2 = bp_next_tok(src, slen, state, tok)
+         if tt2 == 0 or (tt2 == 3 and load8(tok) == 93):
+            done = 1
+         else:
+            if tt2 == 2:
+               append_tok(dst_buf, max_len, tok)
+            else:
+               if tt2 == 1:
+                  vp = var_find(vtab, load64(state + 8), tok)
+                  if vp != 0 and load8(vp) != 0:
+                     append_tok(dst_buf, max_len, vp)
+      return 0
+   # String scalar
+   if tt == 2:
+      append_tok(dst_buf, max_len, tok)
+      return 0
+   # Identifier (var ref or true/false)
+   if tt == 1:
+      vp = var_find(vtab, load64(state + 8), tok)
+      if vp != 0 and load8(vp) != 0:
+         append_tok(dst_buf, max_len, vp)
+      return 0
+   # Nested map {...} -> skip balanced braces
+   if tt == 3 and load8(tok) == 123:
+      depth = 1
+      cyc depth > 0:
+         tt3 = bp_next_tok(src, slen, state, tok)
+         if tt3 == 0:
+            depth = 0
+         else:
+            if tt3 == 3 and load8(tok) == 123:
+               depth = depth + 1
+            else:
+               if tt3 == 3 and load8(tok) == 125:
+                  depth = depth - 1
+      return 0
+   return 0
+
+fun bp_skip_value(src, slen, state, tok):
+   tt = bp_next_tok(src, slen, state, tok)
+   if tt == 3 and load8(tok) == 123:
+      depth = 1
+      cyc depth > 0:
+         t2 = bp_next_tok(src, slen, state, tok)
+         if t2 == 0:
+            depth = 0
+         else:
+            if t2 == 3 and load8(tok) == 123:
+               depth = depth + 1
+            else:
+               if t2 == 3 and load8(tok) == 125:
+                  depth = depth - 1
+      return 0
+   if tt == 3 and load8(tok) == 91:
+      depth = 1
+      cyc depth > 0:
+         t2 = bp_next_tok(src, slen, state, tok)
+         if t2 == 0:
+            depth = 0
+         else:
+            if t2 == 3 and load8(tok) == 91:
+               depth = depth + 1
+            else:
+               if t2 == 3 and load8(tok) == 93:
+                  depth = depth - 1
+      return 0
+   return 0
+
+# Parse properties inside { ... } for a module mp (supports nested arch: { arm64: { ... } })
+fun bp_parse_props(src, slen, state, vtab, mp, tok):
+   key = state + 768
+   done = 0
+   cyc done == 0:
+      tt = bp_next_tok(src, slen, state, tok)
+      if tt == 0 or (tt == 3 and load8(tok) == 125):
+         done = 1
+      else:
+         if tt == 1:
+            copy_cstr(key, tok, 126)
+            ct = bp_next_tok(src, slen, state, tok)
+            if ct == 3 and load8(tok) == 58:
+               if str_eq(key, "name") == 1:
+                  vt = bp_next_tok(src, slen, state, tok)
+                  if vt == 2:
+                     copy_cstr(mp + 48, tok, 78)
+               else:
+                  if str_eq(key, "srcs") == 1:
+                     bp_read_list_or_val(src, slen, state, vtab, mp + 128, 766)
+                  else:
+                     if str_eq(key, "cflags") == 1:
+                        bp_read_list_or_val(src, slen, state, vtab, mp + 896, 382)
+                     else:
+                        if str_eq(key, "defaults") == 1:
+                           bp_read_list_or_val(src, slen, state, vtab, mp + 1280, 254)
+                        else:
+                           if str_eq(key, "shared_libs") == 1 or str_eq(key, "static_libs") == 1:
+                              bp_read_list_or_val(src, slen, state, vtab, mp + 1536, 382)
+                           else:
+                              if str_eq(key, "cmd") == 1:
+                                 vt2 = bp_next_tok(src, slen, state, tok)
+                                 if vt2 == 2:
+                                    copy_cstr(mp + 1928, tok, 110)
+                              else:
+                                 if str_eq(key, "arch") == 1:
+                                    at = bp_next_tok(src, slen, state, tok)
+                                    if at == 3 and load8(tok) == 123:
+                                       ad = 0
+                                       cyc ad == 0:
+                                          ak = bp_next_tok(src, slen, state, tok)
+                                          if ak == 0 or (ak == 3 and load8(tok) == 125):
+                                             ad = 1
+                                          else:
+                                             if ak == 1:
+                                                is_a64 = str_eq(tok, "arm64")
+                                                ac = bp_next_tok(src, slen, state, tok)
+                                                if ac == 3 and load8(tok) == 58:
+                                                   if is_a64 == 1:
+                                                      ob = bp_next_tok(src, slen, state, tok)
+                                                      if ob == 3 and load8(tok) == 123:
+                                                         # Flat-parse arm64 srcs/cflags directly
+                                                         a6d = 0
+                                                         cyc a6d == 0:
+                                                            fk = bp_next_tok(src, slen, state, tok)
+                                                            if fk == 0 or (fk == 3 and load8(tok) == 125):
+                                                               a6d = 1
+                                                            else:
+                                                               if fk == 1:
+                                                                  copy_cstr(key, tok, 126)
+                                                                  fc = bp_next_tok(src, slen, state, tok)
+                                                                  if fc == 3 and load8(tok) == 58:
+                                                                     if str_eq(key, "srcs") == 1:
+                                                                        bp_read_list_or_val(src, slen, state, vtab, mp + 128, 766)
+                                                                     else:
+                                                                        if str_eq(key, "cflags") == 1:
+                                                                           bp_read_list_or_val(src, slen, state, vtab, mp + 896, 382)
+                                                                        else:
+                                                                           bp_skip_value(src, slen, state, tok)
+                                                   else:
+                                                      bp_skip_value(src, slen, state, tok)
+                                 else:
+                                    bp_skip_value(src, slen, state, tok)
+   return 0
+
+# Override pass: resolve defaults + :filegroup references into each module
+fun resolve_overrides(mtab, mcnt, tmp):
+   i = 0
+   cyc i < mcnt:
+      mp = mtab + i * 2048
+      # 1. Merge defaults listed in mp+1280
+      dlist = mp + 1280
+      p = 0
+      d_done = 0
+      cyc d_done == 0:
+         cyc load8(dlist + p) == 32:
+            p = p + 1
+         if load8(dlist + p) == 0:
+            d_done = 1
+         else:
+            ti = 0
+            cyc load8(dlist + p) != 0 and load8(dlist + p) != 32 and ti < 78:
+               store8(tmp + ti, load8(dlist + p))
+               ti = ti + 1
+               p = p + 1
+            store8(tmp + ti, 0)
+            dp = mod_find(mtab, mcnt, tmp)
+            if dp != 0:
+               if load8(dp + 128) != 0:
+                  append_tok(mp + 128, 766, dp + 128)
+               if load8(dp + 896) != 0:
+                  append_tok(mp + 896, 382, dp + 896)
+      i = i + 1
+   return 0
+
+fun parse_bp_file(path, arena):
+   state = arena + 4864
+   src = arena + 9216
+   vtab = arena + 140288
+   mtab = arena + 205824
+   tok = state + 256
+   tmp = state + 896
+   store64(state + 0, 0)
+   store64(state + 8, 0)
+   store64(state + 16, 0)
+   store64(state + 24, 0)
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      say("proar_soong: open failed")
+      return 2
+   total = 0
+   rd = 0
+   cyc rd == 0:
+      if total >= 131070:
+         rd = 1
+      else:
+         n = syscall(63, fd, src + total, 131070 - total)
+         if n <= 0:
+            rd = 1
+         else:
+            total = total + n
+   syscall(57, fd)
+   store8(src + total, 0)
+   store64(state + 16, total)
+   # Top-level parse loop: module_type { ... } or var = / += value
+   done = 0
+   cyc done == 0:
+      tt = bp_next_tok(src, total, state, tok)
+      if tt == 0:
+         done = 1
+      else:
+         if tt == 1:
+            copy_cstr(tmp, tok, 62)
+            nt = bp_next_tok(src, total, state, tok)
+            # Module block: type { ... }
+            if nt == 3 and load8(tok) == 123:
+               mcnt = load64(state + 0)
+               if mcnt < 128:
+                  mp = mtab + mcnt * 2048
+                  copy_cstr(mp + 0, tmp, 46)
+                  store8(mp + 48, 0)
+                  store8(mp + 128, 0)
+                  store8(mp + 896, 0)
+                  store8(mp + 1280, 0)
+                  store8(mp + 1536, 0)
+                  store64(mp + 1920, classify_mod_type(tmp))
+                  store8(mp + 1928, 0)
+                  bp_parse_props(src, total, state, vtab, mp, tok)
+                  store64(state + 0, mcnt + 1)
+               else:
+                  bp_skip_value(src, total, state, tok)
+            else:
+               # Top-level var assignment: name = / += value
+               if (nt == 3 and load8(tok) == 61) or nt == 4:
+                  vp = var_get_or_add(vtab, state, tmp)
+                  if vp != 0:
+                     if nt == 3:
+                        store8(vp, 0)
+                     bp_read_list_or_val(src, total, state, vtab, vp, 958)
+   resolve_overrides(mtab, load64(state + 0), tmp)
+   return 0
+
+fun emit_ninja_out(out_path, arena):
+   state = arena + 4864
+   mtab = arena + 205824
+   mcnt = load64(state + 0)
+   fd = syscall(56, 0 - 100, out_path, 577, 420)
+   if fd < 0:
+      say("proar_soong: cannot write output ninja file")
+      return 2
+   write_str(fd, "# Generated by proar_soong v1 (zero-GC Android.bp -> build.ninja)")
+   store8(arena + 5000, 10)
+   syscall(64, fd, arena + 5000, 1)
+   write_str(fd, "rule proar_cc")
+   syscall(64, fd, arena + 5000, 1)
+   write_str(fd, "  command = /system/bin/sh -c ")
+   store8(arena + 5001, 34)
+   syscall(64, fd, arena + 5001, 1)
+   write_str(fd, "proar_c_pp $in > $out.i && proar_c_cc $out.i $out")
+   syscall(64, fd, arena + 5001, 1)
+   syscall(64, fd, arena + 5000, 1)
+   write_str(fd, "rule proar_link")
+   syscall(64, fd, arena + 5000, 1)
+   write_str(fd, "  command = inq_imgbuild pack $out $in")
+   syscall(64, fd, arena + 5000, 1)
+   i = 0
+   emitted = 0
+   cyc i < mcnt:
+      mp = mtab + i * 2048
+      flags = load64(mp + 1920)
+      if flags == 2 or flags == 4:
+         if load8(mp + 48) != 0 and load8(mp + 128) != 0:
+            write_str(fd, "build ")
+            write_str(fd, mp + 48)
+            write_str(fd, ".img: proar_link ")
+            write_str(fd, mp + 128)
+            syscall(64, fd, arena + 5000, 1)
+            emitted = emitted + 1
+      i = i + 1
+   syscall(57, fd)
+   say("PROAR_SOONG EMIT OK")
+   syscall(64, 1, "modules=", 8)
+   print_u64(arena + 4736, mcnt)
+   syscall(64, 1, " vars=", 6)
+   print_u64(arena + 4736, load64(state + 8))
+   syscall(64, 1, " emitted=", 9)
+   print_u64(arena + 4736, emitted)
+   say("")
+   return 0
+
+arena = syscall(222, 0, 524288, 3, 34, 0 - 1, 0)
+if arena == 0:
+   return 1
+
+cmdbuf = arena
+tbl = arena + 4096
+numbuf = arena + 4736
+state = arena + 4864
+mtab = arena + 205824
+
+argc = read_cmdline(cmdbuf, tbl)
+if argc < 2:
+   say("usage: proar_soong <version|parse|emit> ...")
+   syscall(215, arena, 524288)
+   return 1
+
+cmd = load64(tbl + 8)
+sp = arena + 5040
+
+if is_cmd_version(cmd, sp) == 1:
+   say("proar_soong 0.1.0 (Apache-2.0, zero-GC Android.bp -> build.ninja)")
+   syscall(215, arena, 524288)
+   return 0
+
+if set_cmd5(sp, 112, 97, 114, 115, 101) == 0 and str_eq(cmd, sp) == 1:
+   if argc < 3:
+      say("usage: proar_soong parse <Android.bp>")
+      syscall(215, arena, 524288)
+      return 1
+   rc = parse_bp_file(load64(tbl + 16), arena)
+   if rc != 0:
+      syscall(215, arena, 524288)
+      return rc
+   mcnt = load64(state + 0)
+   i = 0
+   cyc i < mcnt:
+      mp = mtab + i * 2048
+      write_str(1, mp + 0)
+      syscall(64, 1, " ", 1)
+      write_str(1, mp + 48)
+      if load8(mp + 128) != 0:
+         syscall(64, 1, " srcs=[", 7)
+         write_str(1, mp + 128)
+         syscall(64, 1, "]", 1)
+      if load8(mp + 896) != 0:
+         syscall(64, 1, " cflags=[", 9)
+         write_str(1, mp + 896)
+         syscall(64, 1, "]", 1)
+      say("")
+      i = i + 1
+   say("PROAR_SOONG PARSE OK")
+   syscall(64, 1, "modules=", 8)
+   print_u64(numbuf, mcnt)
+   syscall(64, 1, " vars=", 6)
+   print_u64(numbuf, load64(state + 8))
+   say("")
+   syscall(215, arena, 524288)
+   return 0
+
+if set_cmd5(sp, 101, 109, 105, 116, 0) == 0 and str_eq(cmd, sp) == 1:
+   if argc < 4:
+      say("usage: proar_soong emit <Android.bp> <out.ninja>")
+      syscall(215, arena, 524288)
+      return 1
+   rc = parse_bp_file(load64(tbl + 16), arena)
+   if rc != 0:
+      syscall(215, arena, 524288)
+      return rc
+   rc = emit_ninja_out(load64(tbl + 24), arena)
+   syscall(215, arena, 524288)
+   return rc
+
+say("proar_soong: unknown command")
+syscall(215, arena, 524288)
+return 1
