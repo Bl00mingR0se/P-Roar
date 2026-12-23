@@ -1,0 +1,309 @@
+# Apache License 2.0 - copied from Inquisition-language/bootstrap/p_roar_chain_link_arm64.inq
+# P-Roar Chain-Link V3-ARM64 (pure Inquisition, 128 KiB flat arena, Termux/aarch64 syscalls)
+# Same crash-safe pairwise incremental linker as V2, using state struct st
+# so every function and top-level scope stays far below the 64-local limit.
+# Arena layout (131072 bytes):
+#        0 .. 65536 : incoming out.o ET_REL buffer (64 KiB)
+#    65536 .. 65664 : scratch sym record (128 B)
+#    65664 .. 65792 : scratch reloc record (128 B)
+#    65792 .. 65888 : chain_state.bin buffer (96 B)
+#    65920 .. 66432 : state struct st (8-byte slots)
+
+fun rd16(p):
+   return load8(p) + load8(p + 1) * 256
+
+fun rd32(p):
+   return load8(p) + load8(p + 1) * 256 + load8(p + 2) * 65536 + load8(p + 3) * 16777216
+
+fun rd64(p):
+   return rd32(p) + rd32(p + 4) * 4294967296
+
+fun wr32(p, v):
+   store8(p, v & 255)
+   store8(p + 1, (v >> 8) & 255)
+   store8(p + 2, (v >> 16) & 255)
+   store8(p + 3, (v >> 24) & 255)
+   return 0
+
+fun wr64(p, v):
+   wr32(p, v & 4294967295)
+   wr32(p + 4, (v >> 32) & 4294967295)
+   return 0
+
+fun zero_mem(dst, n):
+   i = 0
+   cyc i < n:
+      store8(dst + i, 0)
+      i = i + 1
+   return 0
+
+fun copy_z(dst, src, maxn):
+   i = 0
+   cyc i < maxn:
+      b = load8(src + i)
+      store8(dst + i, b)
+      if b == 0:
+         return i
+      i = i + 1
+   store8(dst + maxn, 0)
+   return maxn
+
+fun open_trunc_to(path, target_sz):
+   fd = syscall(56, 0 - 100, path, 66, 420)
+   if fd < 0:
+      return 0 - 1
+   cur = syscall(62, fd, 0, 2)
+   if cur > target_sz:
+      syscall(46, fd, target_sz)
+   syscall(62, fd, target_sz, 0)
+   return fd
+
+fun save_state(sbuf, mach, tsz, rsz, dsz, bsz):
+   fd_s = syscall(56, 0 - 100, "chain_state.bin.part", 577, 420)
+   if fd_s < 0:
+      return 0 - 1
+   wr32(sbuf + 0, 1280197200)
+   wr32(sbuf + 4, mach)
+   wr64(sbuf + 8, tsz)
+   wr64(sbuf + 16, rsz)
+   wr64(sbuf + 24, dsz)
+   wr64(sbuf + 32, bsz)
+   nw = syscall(64, fd_s, sbuf, 56)
+   syscall(57, fd_s)
+   if nw != 56:
+      return 0 - 2
+   return syscall(38, 0 - 100, "chain_state.bin.part", 0 - 100, "chain_state.bin")
+
+# st layout (8-byte slots):
+#   0:arena, 8:symbuf, 16:relbuf, 24:sbuf
+#  32:c_mach, 40:c_tsz, 48:c_rsz, 56:c_dsz, 64:c_bsz, 72:c_ssz, 80:c_lsz
+#  88:e_mach, 96:e_shoff, 104:e_shentsz, 112:e_shnum, 120:e_shstr
+# 128:text_si, 136:text_off, 144:text_sz
+# 152:rod_si,  160:rod_off,  168:rod_sz
+# 176:dat_si,  184:dat_off,  192:dat_sz
+# 200:bss_si,  208:bss_sz
+# 216:sym_off, 224:sym_sz,   232:str_off
+# 240:rtxt_off, 248:rtxt_sz, 256:rdat_off, 264:rdat_sz
+# 272:fd_txt, 280:fd_rod, 288:fd_dat, 296:fd_sym, 304:fd_rel
+# 312:new_ssz, 320:new_lsz
+
+fun scan_sections(st):
+   arena = load64(st + 0)
+   e_shoff = load64(st + 96)
+   e_shentsz = load64(st + 104)
+   e_shnum = load64(st + 112)
+   e_shstr = load64(st + 120)
+   si = 0
+   cyc si < e_shnum:
+      sh = arena + e_shoff + si * e_shentsz
+      styp = rd32(sh + 4)
+      sflg = rd64(sh + 8)
+      soff = rd64(sh + 24)
+      ssz = rd64(sh + 32)
+      sinf = rd32(sh + 44)
+      if styp == 1 and (sflg & 4) != 0 and load64(st + 144) == 0:
+         store64(st + 128, si)
+         store64(st + 136, soff)
+         store64(st + 144, ssz)
+      if styp == 1 and (sflg & 2) != 0 and (sflg & 4) == 0 and (sflg & 1) == 0 and load64(st + 168) == 0:
+         store64(st + 152, si)
+         store64(st + 160, soff)
+         store64(st + 168, ssz)
+      if styp == 1 and (sflg & 2) != 0 and (sflg & 1) != 0 and (sflg & 4) == 0 and load64(st + 192) == 0:
+         store64(st + 176, si)
+         store64(st + 184, soff)
+         store64(st + 192, ssz)
+      if styp == 8 and (sflg & 2) != 0 and (sflg & 1) != 0 and load64(st + 208) == 0:
+         store64(st + 200, si)
+         store64(st + 208, ssz)
+      if styp == 2:
+         store64(st + 216, soff)
+         store64(st + 224, ssz)
+      if styp == 3 and load64(st + 232) == 0 and si != e_shstr:
+         store64(st + 232, soff)
+      if styp == 4:
+         if sinf == load64(st + 128) and load64(st + 128) != 0:
+            store64(st + 240, soff)
+            store64(st + 248, ssz)
+         else:
+            if sinf == load64(st + 176) and load64(st + 176) != 0:
+               store64(st + 256, soff)
+               store64(st + 264, ssz)
+            else:
+               if load64(st + 248) == 0:
+                  store64(st + 240, soff)
+                  store64(st + 248, ssz)
+      si = si + 1
+   return 0
+
+fun append_syms(st):
+   arena = load64(st + 0)
+   symbuf = load64(st + 8)
+   sym_off = load64(st + 216)
+   sym_sz = load64(st + 224)
+   str_off = load64(st + 232)
+   fd_sym = load64(st + 296)
+   if sym_sz == 0 or str_off == 0:
+      return 0
+   n = sym_sz / 24
+   k = 0
+   cyc k < n:
+      sy = arena + sym_off + k * 24
+      st_name = rd32(sy + 0)
+      st_shndx = rd16(sy + 6)
+      st_val = rd64(sy + 8)
+      sec_id = 0
+      sec_base = 0
+      if st_shndx != 0:
+         if st_shndx == load64(st + 128) and load64(st + 128) != 0:
+            sec_id = 1
+            sec_base = load64(st + 40)
+         if st_shndx == load64(st + 152) and load64(st + 152) != 0:
+            sec_id = 2
+            sec_base = load64(st + 48)
+         if st_shndx == load64(st + 176) and load64(st + 176) != 0:
+            sec_id = 3
+            sec_base = load64(st + 56)
+         if st_shndx == load64(st + 200) and load64(st + 200) != 0:
+            sec_id = 4
+            sec_base = load64(st + 64)
+      if st_name > 0 and sec_id != 0:
+         zero_mem(symbuf, 64)
+         copy_z(symbuf, arena + str_off + st_name, 47)
+         wr64(symbuf + 48, sec_base + st_val)
+         wr64(symbuf + 56, sec_id)
+         syscall(64, fd_sym, symbuf, 64)
+         store64(st + 312, load64(st + 312) + 64)
+      k = k + 1
+   return 0
+
+fun append_relas(st, rela_off, rela_sz, psec, base_off):
+   arena = load64(st + 0)
+   relbuf = load64(st + 16)
+   sym_off = load64(st + 216)
+   sym_sz = load64(st + 224)
+   str_off = load64(st + 232)
+   fd_rel = load64(st + 304)
+   if rela_sz == 0 or sym_sz == 0 or str_off == 0:
+      return 0
+   n = rela_sz / 24
+   ri = 0
+   cyc ri < n:
+      re = arena + rela_off + ri * 24
+      r_off = rd64(re + 0)
+      r_info = rd64(re + 8)
+      r_add = rd64(re + 16)
+      r_sym = (r_info >> 32) & 4294967295
+      r_type = r_info & 4294967295
+      sy = arena + sym_off + r_sym * 24
+      st_name = rd32(sy + 0)
+      if st_name > 0 and r_type != 0:
+         zero_mem(relbuf, 80)
+         copy_z(relbuf, arena + str_off + st_name, 47)
+         wr64(relbuf + 48, base_off + r_off)
+         wr64(relbuf + 56, r_add)
+         wr32(relbuf + 64, r_type)
+         wr32(relbuf + 68, load64(st + 88))
+         wr32(relbuf + 72, psec)
+         syscall(64, fd_rel, relbuf, 80)
+         store64(st + 320, load64(st + 320) + 80)
+      ri = ri + 1
+   return 0
+
+fun append_sec(fd, base, off, sz):
+   if sz <= 0:
+      return 0
+   if syscall(64, fd, base + off, sz) != sz:
+      return 0 - 1
+   return sz
+
+fun run_chain_link(st):
+   arena = load64(st + 0)
+   sbuf = load64(st + 24)
+   zero_mem(sbuf, 64)
+   store64(st + 32, 183)
+
+   fd_st = syscall(56, 0 - 100, "chain_state.bin", 0, 0)
+   if fd_st >= 0:
+      if syscall(63, fd_st, sbuf, 56) == 56 and rd32(sbuf + 0) == 1280197200:
+         store64(st + 32, rd32(sbuf + 4))
+         store64(st + 40, rd64(sbuf + 8))
+         store64(st + 48, rd64(sbuf + 16))
+         store64(st + 56, rd64(sbuf + 24))
+         store64(st + 64, rd64(sbuf + 32))
+         store64(st + 72, rd64(sbuf + 40))
+         store64(st + 80, rd64(sbuf + 48))
+      syscall(57, fd_st)
+
+   fd_in = syscall(56, 0 - 100, "out.o", 0, 0)
+   if fd_in < 0:
+      say("ERR: missing out.o")
+      return 2
+   nr = syscall(63, fd_in, arena, 65536)
+   syscall(57, fd_in)
+   if nr < 64:
+      return 3
+   if load8(arena) != 127 or load8(arena + 1) != 69 or load8(arena + 2) != 76 or load8(arena + 3) != 70:
+      return 4
+   if rd16(arena + 16) != 1:
+      return 5
+
+   store64(st + 88, rd16(arena + 18))
+   store64(st + 96, rd64(arena + 40))
+   store64(st + 104, rd16(arena + 58))
+   store64(st + 112, rd16(arena + 60))
+   store64(st + 120, rd16(arena + 62))
+   if load64(st + 40) == 0 and load64(st + 48) == 0 and load64(st + 56) == 0:
+      store64(st + 32, load64(st + 88))
+
+   scan_sections(st)
+
+   store64(st + 272, open_trunc_to("chain_text.bin", load64(st + 40)))
+   store64(st + 280, open_trunc_to("chain_rodata.bin", load64(st + 48)))
+   store64(st + 288, open_trunc_to("chain_data.bin", load64(st + 56)))
+   store64(st + 296, open_trunc_to("chain_syms.bin", load64(st + 72)))
+   store64(st + 304, open_trunc_to("chain_rels.bin", load64(st + 80)))
+   if load64(st + 272) < 0 or load64(st + 280) < 0 or load64(st + 288) < 0 or load64(st + 296) < 0 or load64(st + 304) < 0:
+      say("ERR: open chain files")
+      return 6
+
+   if append_sec(load64(st + 272), arena, load64(st + 136), load64(st + 144)) < 0:
+      return 7
+   if append_sec(load64(st + 280), arena, load64(st + 160), load64(st + 168)) < 0:
+      return 8
+   if append_sec(load64(st + 288), arena, load64(st + 184), load64(st + 192)) < 0:
+      return 9
+
+   store64(st + 312, load64(st + 72))
+   store64(st + 320, load64(st + 80))
+   append_syms(st)
+   append_relas(st, load64(st + 240), load64(st + 248), 1, load64(st + 40))
+   append_relas(st, load64(st + 256), load64(st + 264), 3, load64(st + 56))
+
+   syscall(57, load64(st + 304))
+   syscall(57, load64(st + 296))
+   syscall(57, load64(st + 288))
+   syscall(57, load64(st + 280))
+   syscall(57, load64(st + 272))
+
+   wr64(sbuf + 40, load64(st + 312))
+   wr64(sbuf + 48, load64(st + 320))
+   rc = save_state(sbuf, load64(st + 32), load64(st + 40) + load64(st + 144), load64(st + 48) + load64(st + 168), load64(st + 56) + load64(st + 192), load64(st + 64) + load64(st + 208))
+   if rc < 0:
+      say("ERR: checkpoint commit")
+      return 10
+   say("P-Roar Chain-Link V3-ARM64 OK")
+   return 0
+
+arena = syscall(222, 0, 131072, 3, 34, 0 - 1, 0)
+if arena == 0 or arena == 0 - 1:
+   return 1
+st = arena + 65920
+zero_mem(st, 512)
+store64(st + 0, arena)
+store64(st + 8, arena + 65536)
+store64(st + 16, arena + 65664)
+store64(st + 24, arena + 65792)
+rc = run_chain_link(st)
+syscall(215, arena, 131072)
+return rc
