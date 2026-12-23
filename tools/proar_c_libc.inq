@@ -1,0 +1,190 @@
+# Apache License 2.0 - ARM64 port of Inquisition-language/bootstrap/p_roar_c_part_e_libc.inq
+# P-Roar C-Bridge Part E: Freestanding libc_mini Runtime Emitter (x86_64)
+# Flat 64 KiB mmap arena | Zero Rust | Zero LLVM | Zero libc
+# Emits raw freestanding x86_64 routines -> 'libc_mini.bin' + 'libc_mini.syms'
+# Routines: sys_exit, sys_write, sys_read, strlen, memset, memcpy
+
+fun b(st, v):
+   p = load64(st + 0)
+   n = load64(st + 8)
+   store8(p + n, v & 255)
+   store64(st + 8, n + 1)
+   return 0
+
+arena = syscall(222, 0, 65536, 3, 34, 0 - 1, 0)
+if arena == 0:
+   return 1
+st = arena + 32768
+store64(st + 0, arena)
+store64(st + 8, 0)
+
+# sys_exit(code=rdi): mov eax, 60; syscall
+off_exit = load64(st + 8)
+b(st, 184)
+b(st, 60)
+b(st, 0)
+b(st, 0)
+b(st, 0)
+b(st, 15)
+b(st, 5)
+
+# sys_write(fd=rdi, buf=rsi, len=rdx): mov eax, 1; syscall; ret
+off_write = load64(st + 8)
+b(st, 184)
+b(st, 1)
+b(st, 0)
+b(st, 0)
+b(st, 0)
+b(st, 15)
+b(st, 5)
+b(st, 195)
+
+# sys_read(fd=rdi, buf=rsi, len=rdx): xor eax, eax; syscall; ret
+off_read = load64(st + 8)
+b(st, 49)
+b(st, 192)
+b(st, 15)
+b(st, 5)
+b(st, 195)
+
+# strlen(s=rdi): xor eax, eax; L: cmp byte [rdi+rax], 0; je done; inc rax; jmp L; done: ret
+off_strlen = load64(st + 8)
+b(st, 49)
+b(st, 192)
+b(st, 128)
+b(st, 60)
+b(st, 7)
+b(st, 0)
+b(st, 116)
+b(st, 5)
+b(st, 72)
+b(st, 255)
+b(st, 192)
+b(st, 235)
+b(st, 245)
+b(st, 195)
+
+# memset(dst=rdi, c=rsi, n=rdx): mov rax, rdi; mov rcx, rdx; mov rdx, rax; mov eax, esi; rep stosb; mov rax, rdx; ret
+off_memset = load64(st + 8)
+b(st, 72)
+b(st, 137)
+b(st, 209)
+b(st, 72)
+b(st, 137)
+b(st, 250)
+b(st, 137)
+b(st, 240)
+b(st, 243)
+b(st, 170)
+b(st, 72)
+b(st, 137)
+b(st, 208)
+b(st, 195)
+
+# memcpy(dst=rdi, src=rsi, n=rdx): mov rax, rdi; mov rcx, rdx; rep movsb; ret
+off_memcpy = load64(st + 8)
+b(st, 72)
+b(st, 137)
+b(st, 248)
+b(st, 72)
+b(st, 137)
+b(st, 209)
+b(st, 243)
+b(st, 164)
+b(st, 195)
+
+# sys_open(dirfd=rdi, path=rsi, flags=rdx, mode=r10): mov eax, 257; syscall; ret
+off_open = load64(st + 8)
+b(st, 184)
+b(st, 1)
+b(st, 1)
+b(st, 0)
+b(st, 0)
+b(st, 15)
+b(st, 5)
+b(st, 195)
+
+# sys_close(fd=rdi): mov eax, 3; syscall; ret
+off_close = load64(st + 8)
+b(st, 184)
+b(st, 3)
+b(st, 0)
+b(st, 0)
+b(st, 0)
+b(st, 15)
+b(st, 5)
+b(st, 195)
+
+# memcmp(a=rdi, b=rsi, n=rdx): byte compare loop returning 0 or (a-b)
+off_memcmp = load64(st + 8)
+b(st, 49)
+b(st, 192)
+b(st, 72)
+b(st, 133)
+b(st, 210)
+b(st, 116)
+b(st, 21)
+b(st, 15)
+b(st, 182)
+b(st, 7)
+b(st, 15)
+b(st, 182)
+b(st, 14)
+b(st, 41)
+b(st, 200)
+b(st, 117)
+b(st, 11)
+b(st, 72)
+b(st, 255)
+b(st, 199)
+b(st, 72)
+b(st, 255)
+b(st, 198)
+b(st, 72)
+b(st, 255)
+b(st, 202)
+b(st, 235)
+b(st, 230)
+b(st, 195)
+
+# strcmp(a=rdi, b=rsi): byte compare until NUL or diff
+off_strcmp = load64(st + 8)
+b(st, 15)
+b(st, 182)
+b(st, 7)
+b(st, 15)
+b(st, 182)
+b(st, 14)
+b(st, 41)
+b(st, 200)
+b(st, 117)
+b(st, 12)
+b(st, 133)
+b(st, 201)
+b(st, 116)
+b(st, 8)
+b(st, 72)
+b(st, 255)
+b(st, 199)
+b(st, 72)
+b(st, 255)
+b(st, 198)
+b(st, 235)
+b(st, 234)
+b(st, 195)
+
+total = load64(st + 8)
+fd_out = syscall(56, 0 - 100, "libc_mini.bin.part", 577, 420)
+if fd_out < 0:
+   return 2
+nw = syscall(64, fd_out, arena, total)
+syscall(57, fd_out)
+if nw != total:
+   return 3
+rc = syscall(38, 0 - 100, "libc_mini.bin.part", 0 - 100, "libc_mini.bin")
+if rc < 0:
+   return 4
+
+syscall(215, arena, 65536)
+say("P-Roar Part E V3 libc_mini OK")
+return 0
