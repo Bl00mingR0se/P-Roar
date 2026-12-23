@@ -1,0 +1,163 @@
+# Apache License 2.0 - ARM64 port of Inquisition-language/bootstrap/p_roar_c_part_b_types.inq
+# P-Roar C-Bridge Part B0: struct / union / array Layout Engine
+# Flat 64 KiB mmap arena | Zero Rust | Zero LLVM | Zero libc
+# Scans 'in.c' for struct/union definitions, computes field offsets & sizes
+# Writes atomic 'layout.tmp.part' -> 'layout.tmp' (binary table)
+#
+# Layout entry (48B each, up to 128 entries at 49152..55296):
+#   name[24], field_name[16] -> Wait: compact 32B: type_name[16], offset[8], size[8]
+
+fun is_alpha(c):
+   return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+
+fun is_alnum(c):
+   return is_alpha(c) or (c >= 48 and c <= 57)
+
+fun is_digit(c):
+   return c >= 48 and c <= 57
+
+fun match_kw(p, n, kw):
+   i = 0
+   cyc i < n:
+      b = load8(kw + i)
+      if b == 0 or b != load8(p + i):
+         return 0
+      i = i + 1
+   return load8(kw + i) == 0
+
+fun copy_z(dst, src, n):
+   if n > 23:
+      n = 23
+   i = 0
+   cyc i < n:
+      store8(dst + i, load8(src + i))
+      i = i + 1
+   store8(dst + n, 0)
+   return 0
+
+fun type_size(p, n):
+   if match_kw(p, n, "char") or match_kw(p, n, "uint8_t") or match_kw(p, n, "int8_t"):
+      return 1
+   if match_kw(p, n, "short") or match_kw(p, n, "uint16_t") or match_kw(p, n, "int16_t"):
+      return 2
+   if match_kw(p, n, "int") or match_kw(p, n, "float") or match_kw(p, n, "uint32_t") or match_kw(p, n, "int32_t"):
+      return 4
+   return 8
+
+fun add_rec(st, name_p, name_n, off, sz):
+   cnt = load64(st + 16)
+   if cnt >= 128:
+      return 0
+   base = load64(st + 8) + cnt * 40
+   copy_z(base, name_p, name_n)
+   store64(base + 24, off)
+   store64(base + 32, sz)
+   store64(st + 16, cnt + 1)
+   return 0
+
+arena = syscall(222, 0, 65536, 3, 34, 0 - 1, 0)
+if arena == 0:
+   return 1
+st = arena + 57344
+store64(st + 0, arena)
+store64(st + 8, arena + 49152)
+store64(st + 16, 0)
+
+fd_in = syscall(56, 0 - 100, "in.c", 0, 0)
+if fd_in < 0:
+   return 2
+nread = syscall(63, fd_in, arena, 49151)
+syscall(57, fd_in)
+if nread < 0:
+   return 3
+store8(arena + nread, 0)
+
+p = 0
+cyc p < nread:
+   if is_alpha(load8(arena + p)):
+      s = p
+      cyc p < nread and is_alnum(load8(arena + p)):
+         p = p + 1
+      tlen = p - s
+      is_st = match_kw(arena + s, tlen, "struct")
+      is_un = match_kw(arena + s, tlen, "union")
+      if is_st or is_un:
+         cyc p < nread and (load8(arena + p) == 32 or load8(arena + p) == 9 or load8(arena + p) == 10):
+            p = p + 1
+         ns = p
+         cyc p < nread and is_alnum(load8(arena + p)):
+            p = p + 1
+         nlen = p - ns
+         cyc p < nread and (load8(arena + p) == 32 or load8(arena + p) == 9 or load8(arena + p) == 10):
+            p = p + 1
+         if p < nread and load8(arena + p) == 123:
+            p = p + 1
+            cur_off = 0
+            max_sz = 0
+            cyc p < nread and load8(arena + p) != 125:
+               cyc p < nread and (load8(arena + p) == 32 or load8(arena + p) == 9 or load8(arena + p) == 10 or load8(arena + p) == 13 or load8(arena + p) == 59):
+                  p = p + 1
+               if p < nread and load8(arena + p) != 125 and is_alpha(load8(arena + p)):
+                  fts = p
+                  cyc p < nread and is_alnum(load8(arena + p)):
+                     p = p + 1
+                  esz = type_size(arena + fts, p - fts)
+                  cyc p < nread and (load8(arena + p) == 32 or load8(arena + p) == 9):
+                     p = p + 1
+                  if p < nread and load8(arena + p) == 42:
+                     esz = 8
+                     p = p + 1
+                  cyc p < nread and (load8(arena + p) == 32 or load8(arena + p) == 9):
+                     p = p + 1
+                  fns = p
+                  cyc p < nread and is_alnum(load8(arena + p)):
+                     p = p + 1
+                  fnlen = p - fns
+                  arr_n = 1
+                  cyc p < nread and (load8(arena + p) == 32 or load8(arena + p) == 9):
+                     p = p + 1
+                  if p < nread and load8(arena + p) == 91:
+                     p = p + 1
+                     arr_n = 0
+                     cyc p < nread and is_digit(load8(arena + p)):
+                        arr_n = arr_n * 10 + (load8(arena + p) - 48)
+                        p = p + 1
+                     if arr_n == 0:
+                        arr_n = 1
+                     if p < nread and load8(arena + p) == 93:
+                        p = p + 1
+                  fsz = esz * arr_n
+                  if is_un:
+                     add_rec(st, arena + fns, fnlen, 0, fsz)
+                     if fsz > max_sz:
+                        max_sz = fsz
+                  else:
+                     rem = cur_off % esz
+                     if rem != 0:
+                        cur_off = cur_off + (esz - rem)
+                     add_rec(st, arena + fns, fnlen, cur_off, fsz)
+                     cur_off = cur_off + fsz
+               else:
+                  p = p + 1
+            if nlen > 0:
+               if is_un:
+                  add_rec(st, arena + ns, nlen, 0, max_sz)
+               else:
+                  add_rec(st, arena + ns, nlen, 0, cur_off)
+   else:
+      p = p + 1
+
+cnt = load64(st + 16)
+fd_out = syscall(56, 0 - 100, "layout.tmp.part", 577, 420)
+if fd_out < 0:
+   return 4
+syscall(64, fd_out, st + 16, 8)
+syscall(64, fd_out, load64(st + 8), cnt * 40)
+syscall(57, fd_out)
+rc = syscall(38, 0 - 100, "layout.tmp.part", 0 - 100, "layout.tmp")
+if rc < 0:
+   return 5
+
+syscall(215, arena, 65536)
+say("P-Roar Part B0 V5 layout OK")
+return 0
