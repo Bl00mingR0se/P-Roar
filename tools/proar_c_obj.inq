@@ -1,4 +1,4 @@
-# Apache License 2.0 - ARM64 port of Inquisition-language/bootstrap/p_roar_c_part_e_obj.inq
+# Apache License 2.0 - P-Roar Part E ET_REL V5 (native AArch64 EM_AARCH64=183)
 # P-Roar C-Bridge Part E (ET_REL) V4 (supports STB_LOCAL/STB_GLOBAL 56B dsym.tmp): Full .text/.rodata/.data/.bss + .rela.text Emitter
 # Flat 128 KiB mmap arena | Zero Rust | Zero LLVM | Zero libc
 # Reads: out_opt.bin, dbg.tmp, rel.tmp, rodata.tmp, data.tmp, dsym.tmp
@@ -133,7 +133,7 @@ fun finish_headers(st, sh_off, nsh):
    store8(out + 5, 1)
    store8(out + 6, 1)
    w16(out + 16, 1)
-   w16(out + 18, 62)
+   w16(out + 18, 183)
    w32(out + 20, 1)
    w64(out + 40, sh_off)
    w16(out + 52, 64)
@@ -158,10 +158,10 @@ fun emit_obj_v3(st):
    if nread >= 120 and load8(arena) == 127 and load8(arena + 1) == 69 and load8(arena + 2) == 76 and load8(arena + 3) == 70:
       code_src = arena + 120
       code_len = nread - 120
-      if code_len > 15 and load8(code_src) == 232:
-         code_src = code_src + 15
-         code_len = code_len - 15
-         stub_strip = 15
+      if code_len > 16 and (load8(code_src + 3) & 252) == 148:
+         code_src = code_src + 16
+         code_len = code_len - 16
+         stub_strip = 16
    store64(st + 32, code_len)
 
    i = 0
@@ -289,8 +289,8 @@ fun emit_obj_v3(st):
          poff = poff - stub_strip
       rel = out + rela_off + ri * 24
       w64(rel + 0, poff)
-      w64(rel + 8, (nsym << 32) | 2)
-      w64(rel + 16, 0 - 4)
+      w64(rel + 8, (nsym << 32) | 283)
+      w64(rel + 16, 0)
       nsym = nsym + 1
       ri = ri + 1
 
@@ -317,7 +317,7 @@ fun emit_obj_v3(st):
    rc = syscall(38, 0 - 100, "out.o.part", 0 - 100, "out.o")
    if rc < 0:
       return 6
-   say("P-Roar Part E ET_REL V4 object OK")
+   say("P-Roar Part E ET_REL V5 AArch64 object OK")
    return 0
 
 arena = syscall(222, 0, 131072, 3, 34, 0 - 1, 0)
