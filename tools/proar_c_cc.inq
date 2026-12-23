@@ -870,7 +870,7 @@ fun c_atom(st):
             c_cmp(st)
             nargs = 1
             skip_ws(st)
-            cyc peek(st) == 44 and nargs < 6 and load64(st + 136) == 0:
+            cyc peek(st) == 44 and nargs < 16 and load64(st + 136) == 0:
                adv(st)
                c_cmp(st)
                nargs = nargs + 1
@@ -917,7 +917,10 @@ fun c_atom(st):
          pi = nargs
          cyc pi > 0:
             pi = pi - 1
-            emit_pop_arg(st, pi)
+            if pi < 6:
+               emit_pop_arg(st, pi)
+            else:
+               emit_pop(st, 9)
          poff = emit_insn(st, 2483027968)
          call_patch_add(st, nptr, nlen, poff)
          emit_push(st, 0)
