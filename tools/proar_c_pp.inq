@@ -211,6 +211,32 @@ fun skip_eol(st):
    store64(st + 8, p)
    return 0
 
+fun splice_include(st, hbuf, hn):
+   inc_cnt = load64(st + 88)
+   if inc_cnt >= 32:
+      return 0
+   if hn <= 0:
+      return 0
+   src = load64(st + 0)
+   p = load64(st + 8)
+   n = load64(st + 72)
+   add = hn + 1
+   if n + add >= 49150:
+      return 0
+   j = n - 1
+   cyc j >= p:
+      store8(src + j + add, load8(src + j))
+      j = j - 1
+   k = 0
+   cyc k < hn:
+      store8(src + p + k, load8(hbuf + k))
+      k = k + 1
+   store8(src + p + hn, 10)
+   store64(st + 72, n + add)
+   store8(src + n + add, 0)
+   store64(st + 88, inc_cnt + 1)
+   return 1
+
 fun handle_dir(st):
    src = load64(st + 0)
    n = load64(st + 72)
@@ -329,11 +355,9 @@ fun handle_dir(st):
                   hbuf = load64(st + 0) + 115712
                   hn = syscall(63, fd_inc, hbuf, 15000)
                   syscall(57, fd_inc)
-                  hi = 0
-                  cyc hi < hn:
-                     out_b(st, load8(hbuf + hi))
-                     hi = hi + 1
-                  out_b(st, 10)
+                  skip_eol(st)
+                  splice_include(st, hbuf, hn)
+                  return 0
          else:
             if load8(src + load64(st + 8)) == 60:
                store64(st + 8, load64(st + 8) + 1)
@@ -357,11 +381,9 @@ fun handle_dir(st):
                      hbuf = load64(st + 0) + 115712
                      hn = syscall(63, fd_inc, hbuf, 15000)
                      syscall(57, fd_inc)
-                     hi = 0
-                     cyc hi < hn:
-                        out_b(st, load8(hbuf + hi))
-                        hi = hi + 1
-                     out_b(st, 10)
+                     skip_eol(st)
+                     splice_include(st, hbuf, hn)
+                     return 0
          skip_eol(st)
          return 0
    skip_eol(st)
@@ -382,6 +404,7 @@ store64(st + 56, 0)
 store64(st + 64, 0)
 store64(st + 72, 0)
 store64(st + 80, 0)
+store64(st + 88, 0)
 
 fd_in = syscall(56, 0 - 100, "in.c", 0, 0)
 if fd_in < 0:
@@ -406,7 +429,8 @@ mac_set(st, "EPERM", 5, "1", 1)
 mac_set(st, "EACCES", 6, "13", 2)
 mac_set(st, "EBUSY", 5, "16", 2)
 
-cyc load64(st + 8) < nread and load64(st + 64) == 0:
+cyc load64(st + 8) < load64(st + 72) and load64(st + 64) == 0:
+   nread = load64(st + 72)
    p = load64(st + 8)
    c = load8(arena + p)
    c1 = load8(arena + p + 1)
@@ -562,5 +586,5 @@ if rc < 0:
    return 7
 
 syscall(215, arena, 131072)
-say("P-Roar Part A V7 GNU-C+sysinc OK")
+say("P-Roar Part A V8 GNU-C+pp-inc OK")
 return 0
