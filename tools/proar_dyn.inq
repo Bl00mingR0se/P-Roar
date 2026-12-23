@@ -147,7 +147,29 @@ fun open_ro(path):
 fun file_size(fd):
    return syscall(62, fd, 0, 2)
 
-fun check_shard(fd, hdr):
+fun hash_update_buf(acc, buf, len):
+   i = 0
+   cyc i < len:
+      b = load8(buf + i)
+      acc = (acc * 131 + b) % 4294967291
+      i = i + 1
+   return acc
+
+fun compute_body_hash(fd, byte_len, iobuf):
+   acc = 17
+   pos = 0
+   cyc pos < byte_len:
+      want = byte_len - pos
+      if want > 16384:
+         want = 16384
+      got = pread_all(fd, iobuf, want, pos)
+      if got <= 0:
+         return 0 - 1
+      acc = hash_update_buf(acc, iobuf, got)
+      pos = pos + got
+   return acc
+
+fun check_shard(fd, hdr, iobuf):
    fsz = file_size(fd)
    if fsz < 96:
       return 0 - 1
@@ -170,6 +192,9 @@ fun check_shard(fd, hdr):
       return 0 - 7
    if rd_u64_le(hdr + 72) != fsz:
       return 0 - 8
+   got_hash = compute_body_hash(fd, tail_off, iobuf)
+   if got_hash != rd_u64_le(hdr + 80):
+      return 0 - 9
    return fsz
 
 fun find_export_off(fd, psz, ecnt, target_hash, iobuf):
@@ -191,10 +216,13 @@ fun cmd_list(path, hdr, iobuf, tmp):
       puts_cstr("proar_dyn: open failed")
       put_nl(tmp)
       return 2
-   fsz = check_shard(fd, hdr)
+   fsz = check_shard(fd, hdr, iobuf)
    if fsz < 0:
       syscall(57, fd)
-      puts_cstr("proar_dyn: bad PCACHE01 shard")
+      if fsz == 0 - 9:
+         puts_cstr("proar_dyn: FAIL checksum mismatch")
+      else:
+         puts_cstr("proar_dyn: bad PCACHE01 shard")
       put_nl(tmp)
       return 3
    psz = rd_u64_le(hdr + 16)
@@ -236,7 +264,7 @@ fun cmd_resolve(path, hash_str, hdr, iobuf, tmp):
    fd = open_ro(path)
    if fd < 0:
       return 2
-   fsz = check_shard(fd, hdr)
+   fsz = check_shard(fd, hdr, iobuf)
    if fsz < 0:
       syscall(57, fd)
       return 3
@@ -260,9 +288,12 @@ fun cmd_mapwx(path, hash_str, hdr, iobuf, tmp):
    fd = open_ro(path)
    if fd < 0:
       return 2
-   fsz = check_shard(fd, hdr)
+   fsz = check_shard(fd, hdr, iobuf)
    if fsz < 0:
       syscall(57, fd)
+      if fsz == 0 - 9:
+         puts_cstr("proar_dyn mapwx: FAIL checksum mismatch")
+         put_nl(tmp)
       return 3
    psz = rd_u64_le(hdr + 16)
    ecnt = rd_u64_le(hdr + 24)
