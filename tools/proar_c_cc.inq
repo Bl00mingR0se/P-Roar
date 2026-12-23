@@ -716,6 +716,23 @@ fun c_atom(st):
       nlen = load64(st + 16) - s
       nptr = load64(st + 0) + s
       skip_ws(st)
+      if match_kw(nptr, nlen, "sizeof"):
+         skip_ws(st)
+         if peek(st) == 40:
+            adv(st)
+            cd = 1
+            cyc cd > 0 and peek(st) != 0:
+               if peek(st) == 40:
+                  cd = cd + 1
+               else:
+                  if peek(st) == 41:
+                     cd = cd - 1
+               adv(st)
+         else:
+            cyc is_alnum(peek(st)):
+               adv(st)
+         emit_push_imm(st, 8)
+         return 0
       if peek(st) == 40:
          adv(st)
          nargs = 0
@@ -1898,7 +1915,8 @@ fun c_func(st):
                   cyc is_alnum(peek(st)):
                      adv(st)
                else:
-                  if not is_c_type_td(st, pp, pl):
+                  skip_ws(st)
+                  if peek(st) == 44 or peek(st) == 41 or peek(st) == 91 or peek(st) == 0:
                      pd = 1
       if pnlen > 0 and pcount < 6:
          sym_add(st, pnptr, pnlen)
