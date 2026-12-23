@@ -575,3 +575,6 @@ fun main():
             puts_cstr("error: unknown subcommand\n")
    syscall(215, arena, 65536)
    return rc
+
+exit_code = main()
+syscall(94, exit_code)
