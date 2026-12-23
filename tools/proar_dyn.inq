@@ -1,0 +1,358 @@
+# Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
+# tools/proar_dyn.inq - Opt-in W^X dynamic shard verifier, symbol resolver & RX mapper
+# Built on top of PCACHE01 (.pcache) export/import tables; zero cost when unused.
+# Strict W^X: maps payload RW (PROT_READ|PROT_WRITE=3), validates bounds, flips to
+# RX (PROT_READ|PROT_EXEC=5) via mprotect(226) -- NEVER maps RWX.
+#
+# Usage:
+#   proar_dyn list    <shard.pcache>
+#   proar_dyn resolve <shard.pcache> <sym_hash>
+#   proar_dyn mapwx   <shard.pcache> <sym_hash>
+#
+# Arena layout (65536 bytes):
+#       0 .. 16384 : streaming I/O copy buffer (16 KiB)
+#   16384 .. 20480 : cmdline buffer (4 KiB)
+#   20480 .. 20608 : argv ptr table (16 * 8B)
+#   20608 .. 20736 : head/tail scratch buffer (128 B)
+#   20736 .. 20992 : temp text/num buffer (256 B)
+
+fun write_all(fd, buf, len):
+   sent = 0
+   cyc sent < len:
+      n = syscall(64, fd, buf + sent, len - sent)
+      if n <= 0:
+         return sent
+      sent = sent + n
+   return sent
+
+fun pread_all(fd, buf, len, off):
+   got = 0
+   cyc got < len:
+      n = syscall(67, fd, buf + got, len - got, off + got)
+      if n <= 0:
+         return got
+      got = got + n
+   return got
+
+fun cstr_len(p):
+   i = 0
+   cyc load8(p + i) != 0:
+      i = i + 1
+   return i
+
+fun puts_cstr(p):
+   return write_all(1, p, cstr_len(p))
+
+fun put_nl(tmp):
+   store8(tmp, 10)
+   return write_all(1, tmp, 1)
+
+fun put_sp(tmp):
+   store8(tmp, 32)
+   return write_all(1, tmp, 1)
+
+fun str_eq(a, b):
+   i = 0
+   cyc 1 == 1:
+      ca = load8(a + i)
+      cb = load8(b + i)
+      if ca != cb:
+         return 0
+      if ca == 0:
+         return 1
+      i = i + 1
+   return 0
+
+fun parse_uint(p):
+   val = 0
+   i = 0
+   cyc 1 == 1:
+      c = load8(p + i)
+      if c < 48:
+         return val
+      if c > 57:
+         return val
+      val = val * 10 + (c - 48)
+      i = i + 1
+   return val
+
+fun write_uint_buf(p, idx, val):
+   if val < 0:
+      store8(p + idx, 45)
+      idx = idx + 1
+      val = 0 - val
+   if val == 0:
+      store8(p + idx, 48)
+      return idx + 1
+   digits = p + 64
+   cnt = 0
+   cyc val > 0:
+      d = val % 10
+      store8(digits + cnt, 48 + d)
+      val = val / 10
+      cnt = cnt + 1
+   cyc cnt > 0:
+      cnt = cnt - 1
+      store8(p + idx, load8(digits + cnt))
+      idx = idx + 1
+   return idx
+
+fun put_uint(tmp, val):
+   n = write_uint_buf(tmp, 0, val)
+   return write_all(1, tmp, n)
+
+fun rd_u32_le(p):
+   b0 = load8(p)
+   b1 = load8(p + 1)
+   b2 = load8(p + 2)
+   b3 = load8(p + 3)
+   return b0 + (b1 << 8) + (b2 << 16) + (b3 << 24)
+
+fun rd_u64_le(p):
+   lo = rd_u32_le(p)
+   hi = rd_u32_le(p + 4)
+   return lo + (hi << 32)
+
+fun magic_eq(buf, expected):
+   i = 0
+   cyc i < 8:
+      if load8(buf + i) != load8(expected + i):
+         return 0
+      i = i + 1
+   return 1
+
+fun read_cmdline(buf, argv_tbl):
+   fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
+   if fd < 0:
+      return 0
+   n = syscall(63, fd, buf, 4095)
+   syscall(57, fd)
+   if n <= 0:
+      return 0
+   store8(buf + n, 0)
+   argc = 0
+   i = 0
+   cyc i < n:
+      if argc < 16:
+         store64(argv_tbl + argc * 8, buf + i)
+         argc = argc + 1
+      cyc i < n and load8(buf + i) != 0:
+         i = i + 1
+      i = i + 1
+   return argc
+
+fun open_ro(path):
+   return syscall(56, 0 - 100, path, 0, 0)
+
+fun file_size(fd):
+   return syscall(62, fd, 0, 2)
+
+fun check_shard(fd, hdr):
+   fsz = file_size(fd)
+   if fsz < 96:
+      return 0 - 1
+   if pread_all(fd, hdr, 64, 0) != 64:
+      return 0 - 2
+   if magic_eq(hdr, "PCACHE01") == 0:
+      return 0 - 3
+   if rd_u32_le(hdr + 8) != 1:
+      return 0 - 4
+   psz = rd_u64_le(hdr + 16)
+   ecnt = rd_u64_le(hdr + 24)
+   icnt = rd_u64_le(hdr + 32)
+   expected = 64 + psz + ecnt * 16 + icnt * 32 + 32
+   if expected != fsz:
+      return 0 - 5
+   tail_off = fsz - 32
+   if pread_all(fd, hdr + 64, 32, tail_off) != 32:
+      return 0 - 6
+   if magic_eq(hdr + 64, "PCTAIL01") == 0:
+      return 0 - 7
+   if rd_u64_le(hdr + 72) != fsz:
+      return 0 - 8
+   return fsz
+
+fun find_export_off(fd, psz, ecnt, target_hash, iobuf):
+   base = 64 + psz
+   i = 0
+   cyc i < ecnt:
+      if pread_all(fd, iobuf, 16, base + i * 16) != 16:
+         return 0 - 1
+      sh = rd_u64_le(iobuf)
+      eo = rd_u64_le(iobuf + 8)
+      if sh == target_hash:
+         return eo
+      i = i + 1
+   return 0 - 1
+
+fun cmd_list(path, hdr, iobuf, tmp):
+   fd = open_ro(path)
+   if fd < 0:
+      puts_cstr("proar_dyn: open failed")
+      put_nl(tmp)
+      return 2
+   fsz = check_shard(fd, hdr)
+   if fsz < 0:
+      syscall(57, fd)
+      puts_cstr("proar_dyn: bad PCACHE01 shard")
+      put_nl(tmp)
+      return 3
+   psz = rd_u64_le(hdr + 16)
+   ecnt = rd_u64_le(hdr + 24)
+   icnt = rd_u64_le(hdr + 32)
+   puts_cstr("proar_dyn list: payload=")
+   put_uint(tmp, psz)
+   puts_cstr(" exports=")
+   put_uint(tmp, ecnt)
+   puts_cstr(" imports=")
+   put_uint(tmp, icnt)
+   put_nl(tmp)
+   ebase = 64 + psz
+   i = 0
+   cyc i < ecnt:
+      if pread_all(fd, iobuf, 16, ebase + i * 16) == 16:
+         puts_cstr("  exp ")
+         put_uint(tmp, rd_u64_le(iobuf))
+         put_sp(tmp)
+         put_uint(tmp, rd_u64_le(iobuf + 8))
+         put_nl(tmp)
+      i = i + 1
+   ibase = ebase + ecnt * 16
+   j = 0
+   cyc j < icnt:
+      if pread_all(fd, iobuf, 32, ibase + j * 32) == 32:
+         puts_cstr("  imp ")
+         put_uint(tmp, rd_u64_le(iobuf + 8))
+         put_sp(tmp)
+         put_uint(tmp, rd_u64_le(iobuf))
+         put_sp(tmp)
+         put_uint(tmp, rd_u64_le(iobuf + 16))
+         put_nl(tmp)
+      j = j + 1
+   syscall(57, fd)
+   return 0
+
+fun cmd_resolve(path, hash_str, hdr, iobuf, tmp):
+   fd = open_ro(path)
+   if fd < 0:
+      return 2
+   fsz = check_shard(fd, hdr)
+   if fsz < 0:
+      syscall(57, fd)
+      return 3
+   psz = rd_u64_le(hdr + 16)
+   ecnt = rd_u64_le(hdr + 24)
+   target = parse_uint(hash_str)
+   eoff = find_export_off(fd, psz, ecnt, target, iobuf)
+   syscall(57, fd)
+   if eoff < 0 or eoff >= psz:
+      puts_cstr("proar_dyn resolve: MISS")
+      put_nl(tmp)
+      return 4
+   puts_cstr("proar_dyn resolve: OK sym=")
+   put_uint(tmp, target)
+   puts_cstr(" off=")
+   put_uint(tmp, eoff)
+   put_nl(tmp)
+   return 0
+
+fun cmd_mapwx(path, hash_str, hdr, iobuf, tmp):
+   fd = open_ro(path)
+   if fd < 0:
+      return 2
+   fsz = check_shard(fd, hdr)
+   if fsz < 0:
+      syscall(57, fd)
+      return 3
+   psz = rd_u64_le(hdr + 16)
+   ecnt = rd_u64_le(hdr + 24)
+   icnt = rd_u64_le(hdr + 32)
+   if icnt != 0:
+      syscall(57, fd)
+      puts_cstr("proar_dyn mapwx: FAIL unresolved imports=")
+      put_uint(tmp, icnt)
+      put_nl(tmp)
+      return 5
+   target = parse_uint(hash_str)
+   eoff = find_export_off(fd, psz, ecnt, target, iobuf)
+   if eoff < 0 or eoff >= psz:
+      syscall(57, fd)
+      puts_cstr("proar_dyn mapwx: FAIL symbol not found")
+      put_nl(tmp)
+      return 4
+   if (eoff & 3) != 0:
+      syscall(57, fd)
+      puts_cstr("proar_dyn mapwx: FAIL unaligned entry")
+      put_nl(tmp)
+      return 6
+   # Round up to 64 KiB boundary (safe on 4K, 16K, and 64K Android page kernels)
+   map_sz = (psz + 65535) & (0 - 65536)
+   if map_sz < 65536:
+      map_sz = 65536
+   # Step 1: mmap RW (PROT_READ|PROT_WRITE = 3, MAP_PRIVATE|MAP_ANONYMOUS = 34)
+   rx_base = syscall(222, 0, map_sz, 3, 34, 0 - 1, 0)
+   if rx_base == 0 or rx_base == 0 - 1:
+      syscall(57, fd)
+      puts_cstr("proar_dyn mapwx: FAIL mmap RW")
+      put_nl(tmp)
+      return 7
+   # Step 2: stream payload into RW page
+   pos = 0
+   cyc pos < psz:
+      want = psz - pos
+      if want > 16384:
+         want = 16384
+      got = pread_all(fd, rx_base + pos, want, 64 + pos)
+      if got <= 0:
+         syscall(215, rx_base, map_sz)
+         syscall(57, fd)
+         return 8
+      pos = pos + got
+   syscall(57, fd)
+   # Step 3: flip strictly RW -> RX (PROT_READ|PROT_EXEC = 5) via mprotect(226)
+   mprc = syscall(226, rx_base, map_sz, 5)
+   if mprc < 0:
+      syscall(215, rx_base, map_sz)
+      puts_cstr("proar_dyn mapwx: FAIL mprotect RX")
+      put_nl(tmp)
+      return 9
+   puts_cstr("proar_dyn mapwx: OK W^X RX bytes=")
+   put_uint(tmp, psz)
+   puts_cstr(" map=")
+   put_uint(tmp, map_sz)
+   puts_cstr(" entry_off=")
+   put_uint(tmp, eoff)
+   put_nl(tmp)
+   syscall(215, rx_base, map_sz)
+   return 0
+
+arena = syscall(222, 0, 65536, 3, 34, 0 - 1, 0)
+if arena == 0 or arena == 0 - 1:
+   return 1
+iobuf = arena
+cmdbuf = arena + 16384
+argv_tbl = arena + 20480
+hdr = arena + 20608
+tmp = arena + 20736
+argc = read_cmdline(cmdbuf, argv_tbl)
+rc = 1
+if argc >= 3:
+   cmd = load64(argv_tbl + 8)
+   path = load64(argv_tbl + 16)
+   if str_eq(cmd, "list"):
+      rc = cmd_list(path, hdr, iobuf, tmp)
+   else:
+      if str_eq(cmd, "resolve") and argc >= 4:
+         rc = cmd_resolve(path, load64(argv_tbl + 24), hdr, iobuf, tmp)
+      else:
+         if str_eq(cmd, "mapwx") and argc >= 4:
+            rc = cmd_mapwx(path, load64(argv_tbl + 24), hdr, iobuf, tmp)
+         else:
+            puts_cstr("usage: proar_dyn list|resolve|mapwx <shard.pcache> [sym_hash]")
+            put_nl(tmp)
+            rc = 1
+else:
+   puts_cstr("usage: proar_dyn list|resolve|mapwx <shard.pcache> [sym_hash]")
+   put_nl(tmp)
+syscall(215, arena, 65536)
+return rc
