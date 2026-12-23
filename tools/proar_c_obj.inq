@@ -1,0 +1,336 @@
+# Apache License 2.0 - ARM64 port of Inquisition-language/bootstrap/p_roar_c_part_e_obj.inq
+# P-Roar C-Bridge Part E (ET_REL) V4 (supports STB_LOCAL/STB_GLOBAL 56B dsym.tmp): Full .text/.rodata/.data/.bss + .rela.text Emitter
+# Flat 128 KiB mmap arena | Zero Rust | Zero LLVM | Zero libc
+# Reads: out_opt.bin, dbg.tmp, rel.tmp, rodata.tmp, data.tmp, dsym.tmp
+# Emits standard ELF64 ET_REL 'out.o' with real sections & symbols:
+#   SH[1]=.text  SH[2]=.rodata  SH[3]=.data  SH[4]=.bss
+#   SH[5]=.shstrtab  SH[6]=.strtab  SH[7]=.symtab  SH[8]=.rela.text (when uc>0)
+# Arena layout (131072 bytes):
+#        0 .. 32768 : out_opt.bin buffer
+#    32768 .. 40960 : dbg.tmp + rel.tmp (4K each)
+#    40960 .. 49152 : dsym.tmp buffer (8K)
+#    49152 .. 98304 : output out.o buffer (48 KiB)
+#    98304 .. 98816 : state struct st
+
+fun w16(p, v):
+   store8(p, v & 255)
+   store8(p + 1, (v >> 8) & 255)
+   return 0
+
+fun w32(p, v):
+   store8(p, v & 255)
+   store8(p + 1, (v >> 8) & 255)
+   store8(p + 2, (v >> 16) & 255)
+   store8(p + 3, (v >> 24) & 255)
+   return 0
+
+fun w64(p, v):
+   w32(p, v & 4294967295)
+   w32(p + 4, (v >> 32) & 4294967295)
+   return 0
+
+fun r64(p):
+   lo = load8(p) + load8(p + 1) * 256 + load8(p + 2) * 65536 + load8(p + 3) * 16777216
+   hi = load8(p + 4) + load8(p + 5) * 256 + load8(p + 6) * 65536 + load8(p + 7) * 16777216
+   return lo + hi * 4294967296
+
+fun copy_cstr(dst, src):
+   i = 0
+   cyc load8(src + i) != 0 and i < 24:
+      store8(dst + i, load8(src + i))
+      i = i + 1
+   store8(dst + i, 0)
+   return i + 1
+
+fun zero_mem(p, n):
+   i = 0
+   cyc i < n:
+      store8(p + i, 0)
+      i = i + 1
+   return 0
+
+fun read_sec_file(path, dst, maxn):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      return 0
+   nr = syscall(63, fd, dst, maxn)
+   syscall(57, fd)
+   if nr < 0:
+      return 0
+   return nr
+
+fun write_sh(out, sh_off, idx, nm_off, typ):
+   sh = out + sh_off + idx * 64
+   w32(sh + 0, nm_off)
+   w32(sh + 4, typ)
+   return sh
+
+fun finish_headers(st, sh_off, nsh):
+   out = load64(st + 24)
+   # SH[1]: .text (SHT_PROGBITS=1, SHF_ALLOC|EXECINSTR=6)
+   sh1 = write_sh(out, sh_off, 1, 1, 1)
+   w64(sh1 + 8, 6)
+   w64(sh1 + 24, 64)
+   w64(sh1 + 32, load64(st + 32))
+   w64(sh1 + 48, 16)
+
+   # SH[2]: .rodata (SHT_PROGBITS=1, SHF_ALLOC=2)
+   sh2 = write_sh(out, sh_off, 2, load64(st + 136), 1)
+   w64(sh2 + 8, 2)
+   w64(sh2 + 24, load64(st + 40))
+   w64(sh2 + 32, load64(st + 48))
+   w64(sh2 + 48, 8)
+
+   # SH[3]: .data (SHT_PROGBITS=1, SHF_ALLOC|WRITE=3)
+   sh3 = write_sh(out, sh_off, 3, load64(st + 144), 1)
+   w64(sh3 + 8, 3)
+   w64(sh3 + 24, load64(st + 56))
+   w64(sh3 + 32, load64(st + 64))
+   w64(sh3 + 48, 8)
+
+   # SH[4]: .bss (SHT_NOBITS=8, SHF_ALLOC|WRITE=3)
+   sh4 = write_sh(out, sh_off, 4, load64(st + 152), 8)
+   w64(sh4 + 8, 3)
+   w64(sh4 + 24, load64(st + 56) + load64(st + 64))
+   w64(sh4 + 32, load64(st + 72))
+   w64(sh4 + 48, 8)
+
+   # SH[5]: .shstrtab
+   sh5 = write_sh(out, sh_off, 5, load64(st + 160), 3)
+   w64(sh5 + 24, load64(st + 80))
+   w64(sh5 + 32, load64(st + 88))
+   w64(sh5 + 48, 1)
+
+   # SH[6]: .strtab
+   sh6 = write_sh(out, sh_off, 6, load64(st + 168), 3)
+   w64(sh6 + 24, load64(st + 96))
+   w64(sh6 + 32, load64(st + 104))
+   w64(sh6 + 48, 1)
+
+   # SH[7]: .symtab (sh_link=6 (.strtab), sh_info=1, entsize=24)
+   sh7 = write_sh(out, sh_off, 7, load64(st + 176), 2)
+   w64(sh7 + 24, load64(st + 112))
+   w64(sh7 + 32, load64(st + 120))
+   w32(sh7 + 40, 6)
+   w32(sh7 + 44, 1)
+   w64(sh7 + 48, 8)
+   w64(sh7 + 56, 24)
+
+   if load64(st + 192) > 0:
+      sh8 = write_sh(out, sh_off, 8, load64(st + 184), 4)
+      w64(sh8 + 24, load64(st + 128))
+      w64(sh8 + 32, load64(st + 192))
+      w32(sh8 + 40, 7)
+      w32(sh8 + 44, 1)
+      w64(sh8 + 48, 8)
+      w64(sh8 + 56, 24)
+
+   store8(out + 0, 127)
+   store8(out + 1, 69)
+   store8(out + 2, 76)
+   store8(out + 3, 70)
+   store8(out + 4, 2)
+   store8(out + 5, 1)
+   store8(out + 6, 1)
+   w16(out + 16, 1)
+   w16(out + 18, 62)
+   w32(out + 20, 1)
+   w64(out + 40, sh_off)
+   w16(out + 52, 64)
+   w16(out + 58, 64)
+   w16(out + 60, nsh)
+   w16(out + 62, 5)
+   return sh_off + nsh * 64
+
+fun emit_obj_v3(st):
+   arena = load64(st + 0)
+   dbgb = load64(st + 8)
+   relb = load64(st + 200)
+   dsymb = load64(st + 16)
+   out = load64(st + 24)
+
+   nread = read_sec_file("out_opt.bin", arena, 30000)
+   if nread <= 0:
+      return 2
+   code_src = arena
+   code_len = nread
+   stub_strip = 0
+   if nread >= 120 and load8(arena) == 127 and load8(arena + 1) == 69 and load8(arena + 2) == 76 and load8(arena + 3) == 70:
+      code_src = arena + 120
+      code_len = nread - 120
+      if code_len > 15 and load8(code_src) == 232:
+         code_src = code_src + 15
+         code_len = code_len - 15
+         stub_strip = 15
+   store64(st + 32, code_len)
+
+   i = 0
+   cyc i < code_len:
+      store8(out + 64 + i, load8(code_src + i))
+      i = i + 1
+   pos = (64 + code_len + 7) & (0 - 8)
+
+   # Append .rodata & .data right after .text inside out
+   rod_off = pos
+   rod_sz = read_sec_file("rodata.tmp", out + rod_off, 12000)
+   pos = (rod_off + rod_sz + 7) & (0 - 8)
+   dat_off = pos
+   dat_sz = read_sec_file("data.tmp", out + dat_off, 12000)
+   pos = (dat_off + dat_sz + 7) & (0 - 8)
+
+   dc = 0
+   bss_sz = 0
+   if read_sec_file("dsym.tmp", dsymb, 8000) >= 16:
+      dc = r64(dsymb + 0)
+      bss_sz = r64(dsymb + 8)
+      if dc > 128:
+         dc = 128
+   store64(st + 40, rod_off)
+   store64(st + 48, rod_sz)
+   store64(st + 56, dat_off)
+   store64(st + 64, dat_sz)
+   store64(st + 72, bss_sz)
+
+   fc = 0
+   if read_sec_file("dbg.tmp", dbgb, 4000) >= 8:
+      fc = r64(dbgb)
+      if fc > 100:
+         fc = 100
+   uc = 0
+   if read_sec_file("rel.tmp", relb, 4000) >= 8:
+      uc = r64(relb)
+      if uc > 100:
+         uc = 100
+
+   # .shstrtab
+   shstr_off = pos
+   p = 1
+   store8(out + shstr_off, 0)
+   p = p + copy_cstr(out + shstr_off + p, ".text")
+   store64(st + 136, p)
+   p = p + copy_cstr(out + shstr_off + p, ".rodata")
+   store64(st + 144, p)
+   p = p + copy_cstr(out + shstr_off + p, ".data")
+   store64(st + 152, p)
+   p = p + copy_cstr(out + shstr_off + p, ".bss")
+   store64(st + 160, p)
+   p = p + copy_cstr(out + shstr_off + p, ".shstrtab")
+   store64(st + 168, p)
+   p = p + copy_cstr(out + shstr_off + p, ".strtab")
+   store64(st + 176, p)
+   p = p + copy_cstr(out + shstr_off + p, ".symtab")
+   store64(st + 184, p)
+   p = p + copy_cstr(out + shstr_off + p, ".rela.text")
+   store64(st + 80, shstr_off)
+   store64(st + 88, p)
+
+   str_off = (shstr_off + p + 7) & (0 - 8)
+   spos = 1
+   store8(out + str_off, 0)
+   sym_off = (str_off + 1 + (fc + dc + uc + 1) * 26 + 7) & (0 - 8)
+   nsym = 1
+
+   if fc == 0:
+      nm_off = spos
+      spos = spos + copy_cstr(out + str_off + spos, "main")
+      ent = out + sym_off + nsym * 24
+      w32(ent + 0, nm_off)
+      store8(ent + 4, 18)
+      w16(ent + 6, 1)
+      w64(ent + 8, 0)
+      w64(ent + 16, code_len)
+      nsym = nsym + 1
+   else:
+      fi = 0
+      cyc fi < fc:
+         rec = dbgb + 8 + fi * 32
+         nm_off = spos
+         spos = spos + copy_cstr(out + str_off + spos, rec)
+         foff = r64(rec + 24)
+         if foff >= stub_strip:
+            foff = foff - stub_strip
+         ent = out + sym_off + nsym * 24
+         w32(ent + 0, nm_off)
+         store8(ent + 4, 18)
+         w16(ent + 6, 1)
+         w64(ent + 8, foff)
+         nsym = nsym + 1
+         fi = fi + 1
+
+   di = 0
+   cyc di < dc:
+      rec = dsymb + 16 + di * 56
+      nm_off = spos
+      spos = spos + copy_cstr(out + str_off + spos, rec)
+      ent = out + sym_off + nsym * 24
+      w32(ent + 0, nm_off)
+      bind = r64(rec + 48)
+      if bind == 0:
+         bind = 17
+      store8(ent + 4, bind)
+      w16(ent + 6, r64(rec + 24))
+      w64(ent + 8, r64(rec + 32))
+      w64(ent + 16, r64(rec + 40))
+      nsym = nsym + 1
+      di = di + 1
+
+   rela_off = sym_off + (nsym + uc) * 24
+   ri = 0
+   cyc ri < uc:
+      rec = relb + 8 + ri * 32
+      nm_off = spos
+      spos = spos + copy_cstr(out + str_off + spos, rec)
+      ent = out + sym_off + nsym * 24
+      w32(ent + 0, nm_off)
+      store8(ent + 4, 16)
+      w16(ent + 6, 0)
+      poff = r64(rec + 24)
+      if poff >= stub_strip:
+         poff = poff - stub_strip
+      rel = out + rela_off + ri * 24
+      w64(rel + 0, poff)
+      w64(rel + 8, (nsym << 32) | 2)
+      w64(rel + 16, 0 - 4)
+      nsym = nsym + 1
+      ri = ri + 1
+
+   store64(st + 96, str_off)
+   store64(st + 104, spos)
+   store64(st + 112, sym_off)
+   store64(st + 120, nsym * 24)
+   store64(st + 128, rela_off)
+   store64(st + 192, uc * 24)
+
+   sh_off = (rela_off + uc * 24 + 7) & (0 - 8)
+   nsh = 8
+   if uc > 0:
+      nsh = 9
+   total = finish_headers(st, sh_off, nsh)
+
+   fd_out = syscall(56, 0 - 100, "out.o.part", 577, 420)
+   if fd_out < 0:
+      return 4
+   nw = syscall(64, fd_out, out, total)
+   syscall(57, fd_out)
+   if nw != total:
+      return 5
+   rc = syscall(38, 0 - 100, "out.o.part", 0 - 100, "out.o")
+   if rc < 0:
+      return 6
+   say("P-Roar Part E ET_REL V4 object OK")
+   return 0
+
+arena = syscall(222, 0, 131072, 3, 34, 0 - 1, 0)
+if arena == 0 or arena == 0 - 1:
+   return 1
+st = arena + 98304
+zero_mem(st, 256)
+zero_mem(arena + 49152, 49152)
+store64(st + 0, arena)
+store64(st + 8, arena + 32768)
+store64(st + 200, arena + 36864)
+store64(st + 16, arena + 40960)
+store64(st + 24, arena + 49152)
+rc = emit_obj_v3(st)
+syscall(215, arena, 131072)
+return rc
