@@ -590,6 +590,10 @@ fun c_atom(st):
       nptr = load64(st + 0) + s
       slot = sym_find(st, nptr, nlen)
       if slot == 0:
+         gidx = glob_find(st, nptr, nlen)
+         if gidx > 0:
+            emit_push_imm(st, 0)
+            return 0
          dump_at(st, 13)
          return 0
       emit_lea_disp(st, 0, 0 - (slot * 8))
@@ -730,6 +734,7 @@ fun c_atom(st):
          else:
             adv(st)
             emit_lea_disp(st, 9, 0 - (slot * 8))
+         skip_ws(st)
          fs = load64(st + 16)
          cyc is_alnum(peek(st)):
             adv(st)
@@ -740,10 +745,12 @@ fun c_atom(st):
             emit_insn(st, 2432696617 | ((foff & 4095) << 10))
          mdone = 0
          cyc mdone == 0:
+            skip_ws(st)
             if peek(st) == 45 and peek_at(st, 1) == 62:
                store64(st + 16, load64(st + 16) + 2)
                emit_insn(st, 4181721376)
                emit_insn(st, 2852127721)
+               skip_ws(st)
                fs2 = load64(st + 16)
                cyc is_alnum(peek(st)):
                   adv(st)
@@ -753,6 +760,7 @@ fun c_atom(st):
             else:
                if peek(st) == 46:
                   adv(st)
+                  skip_ws(st)
                   fs2 = load64(st + 16)
                   cyc is_alnum(peek(st)):
                      adv(st)
@@ -836,7 +844,7 @@ fun c_add(st):
             emit_insn(st, 2596350976)
          emit_push(st, 0)
       else:
-         if (op == 43 or op == 45 or op == 38 or op == 124 or op == 94) and op1 != op and op1 != 61:
+         if (op == 43 or op == 45 or op == 38 or op == 124 or op == 94) and op1 != op and op1 != 61 and not (op == 45 and op1 == 62):
             adv(st)
             c_mul(st)
             emit_bin_alu(st, op)
@@ -960,6 +968,32 @@ fun td_find(st, nptr, nlen):
    cyc i < cnt:
       if eq_z(base + i * 32, nptr, nlen):
          return 1
+      i = i + 1
+   return 0
+
+
+fun glob_add(st, nptr, nlen):
+   if nlen <= 0 or nlen > 31:
+      return 0
+   ar = load64(st + 0)
+   cnt = load64(ar + 126728)
+   if cnt >= 64:
+      return 0
+   base = ar + 126736
+   copy_z(base + cnt * 32, nptr, nlen)
+   store64(ar + 126728, cnt + 1)
+   return cnt + 1
+
+fun glob_find(st, nptr, nlen):
+   if nlen <= 0 or nlen > 31:
+      return 0
+   ar = load64(st + 0)
+   base = ar + 126736
+   cnt = load64(ar + 126728)
+   i = 0
+   cyc i < cnt:
+      if eq_z(base + i * 32, nptr, nlen):
+         return i + 1
       i = i + 1
    return 0
 
@@ -1691,6 +1725,8 @@ fun c_func(st):
             tdone = 1
    skip_ws(st)
    if peek(st) != 40:
+      if nlen > 0:
+         glob_add(st, nptr, nlen)
       cyc peek(st) != 59 and peek(st) != 0:
          adv(st)
       if peek(st) == 59:
@@ -1724,8 +1760,13 @@ fun c_func(st):
                if not match_kw(pp, pl, "void") or peek(st) != 41:
                   pnptr = pp
                   pnlen = pl
-               if not is_c_type_td(st, pp, pl):
-                  pd = 1
+               if match_kw(pp, pl, "struct") or match_kw(pp, pl, "union") or match_kw(pp, pl, "enum"):
+                  skip_ws(st)
+                  cyc is_alnum(peek(st)):
+                     adv(st)
+               else:
+                  if not is_c_type_td(st, pp, pl):
+                     pd = 1
       if pnlen > 0 and pcount < 6:
          sym_add(st, pnptr, pnlen)
          pcount = pcount + 1
@@ -1787,6 +1828,7 @@ store64(st + 232, arena + 119552)
 store64(st + 240, 0)
 store64(st + 248, 0 - 1)
 store64(arena + 124672, 0)
+store64(arena + 126728, 0)
 fd_lay = syscall(56, 0 - 100, "layout.tmp", 0, 0)
 if fd_lay >= 0:
    ln = syscall(63, fd_lay, arena + 119552, 8)
