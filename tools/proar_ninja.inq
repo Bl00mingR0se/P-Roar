@@ -1,12 +1,12 @@
-// Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
-// Adapted in part from Ninja (Copyright Google Inc., Apache License 2.0)
-// tools/proar_ninja.inq - Zero-GC streaming Ninja runner & Tier-1 helpers (AArch64)
-// Commands:
-//   proar_ninja version
-//   proar_ninja vercheck <major.minor>
-//   proar_ninja dist <a> <b>
-//   proar_ninja json <text>
-//   proar_ninja plan <build.ninja>
+# Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
+# Adapted in part from Ninja (Copyright Google Inc., Apache License 2.0)
+# tools/proar_ninja.inq - Zero-GC streaming Ninja runner & Tier-1 helpers (AArch64)
+# Commands:
+#   proar_ninja version
+#   proar_ninja vercheck <major.minor>
+#   proar_ninja dist <a> <b>
+#   proar_ninja json <text>
+#   proar_ninja plan <build.ninja>
 
 fun c_strlen(p):
    n = 0
@@ -75,7 +75,7 @@ fun read_cmdline(cmdbuf, tbl):
       i = i + 1
    return argc
 
-// Ported from Ninja src/version.cc (ParseVersion)
+# Ported from Ninja src/version.cc (ParseVersion)
 fun parse_ver_pair(p, out_pair):
    maj = 0
    minv = 0
@@ -98,7 +98,7 @@ fun parse_ver_pair(p, out_pair):
    store64(out_pair + 8, minv)
    return 0
 
-// Ported from Ninja src/edit_distance.cc (single-row Levenshtein DP in flat arena)
+# Ported from Ninja src/edit_distance.cc (single-row Levenshtein DP in flat arena)
 fun edit_distance(s1, s2, rowbuf, max_row):
    m = c_strlen(s1)
    n = c_strlen(s2)
@@ -132,7 +132,7 @@ fun edit_distance(s1, s2, rowbuf, max_row):
       y = y + 1
    return load64(rowbuf + n * 8)
 
-// Ported from Ninja src/json.cc (EncodeJSONString streaming to stdout)
+# Ported from Ninja src/json.cc (EncodeJSONString streaming to stdout)
 fun emit_hex_nib(buf, v):
    if v < 10:
       store8(buf, 48 + v)
@@ -178,7 +178,7 @@ fun print_json_escaped(s, tmp):
    say("")
    return 0
 
-// Streaming line-by-line build.ninja planner (flat RAM, zero graph heap)
+# Streaming line-by-line build.ninja planner (flat RAM, zero graph heap)
 fun plan_ninja_file(path, rbuf, lbuf, numbuf):
    fd = syscall(56, 0 - 100, path, 0, 0)
    if fd < 0:
