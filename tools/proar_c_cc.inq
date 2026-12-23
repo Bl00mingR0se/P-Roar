@@ -997,8 +997,11 @@ fun c_stmt(st):
    if c == 123:
       adv(st)
       cyc peek(st) != 125 and peek(st) != 0 and load64(st + 136) == 0:
+         pg_blk = load64(st + 16)
          c_stmt(st)
          skip_ws(st)
+         if load64(st + 16) == pg_blk and load64(st + 136) == 0:
+            dump_at(st, 32)
       if peek(st) == 125:
          adv(st)
       return 0
@@ -1143,6 +1146,8 @@ fun c_stmt(st):
                      else:
                         c_stmt(st)
                         skip_ws(st)
+                        if load64(st + 16) == sv and load64(st + 136) == 0:
+                           dump_at(st, 32)
                   if jc > 0:
                      patch_rel32(st, jc, load64(st + 32))
                else:
@@ -1152,12 +1157,17 @@ fun c_stmt(st):
                         adv(st)
                      skip_ws(st)
                      cyc peek(st) != 125 and peek(st) != 0 and load64(st + 136) == 0:
+                        pg_sd = load64(st + 16)
                         c_stmt(st)
                         skip_ws(st)
+                        if load64(st + 16) == pg_sd and load64(st + 136) == 0:
+                           dump_at(st, 32)
                   else:
                      store64(st + 16, ks)
                      c_stmt(st)
                skip_ws(st)
+               if load64(st + 16) == ks and load64(st + 136) == 0:
+                  dump_at(st, 32)
             if peek(st) == 125:
                adv(st)
          sw_end = load64(st + 32)
@@ -1463,7 +1473,8 @@ fun c_func(st):
          adv(st)
          eval_n = 0
          skip_ws(st)
-         cyc peek(st) != 125 and peek(st) != 0:
+         cyc peek(st) != 125 and peek(st) != 0 and load64(st + 136) == 0:
+            pg_en = load64(st + 16)
             es = load64(st + 16)
             cyc is_alnum(peek(st)):
                adv(st)
@@ -1482,6 +1493,8 @@ fun c_func(st):
             if peek(st) == 44:
                adv(st)
             skip_ws(st)
+            if load64(st + 16) == pg_en and load64(st + 136) == 0:
+               dump_at(st, 32)
          if peek(st) == 125:
             adv(st)
       skip_ws(st)
@@ -1663,8 +1676,11 @@ fd_txt = syscall(56, 0 - 100, "text.tmp", 577, 420)
 store64(st + 248, fd_txt)
 skip_ws(st)
 cyc peek(st) != 0 and load64(st + 136) == 0:
+   pg_main = load64(st + 16)
    c_func(st)
    skip_ws(st)
+   if load64(st + 16) == pg_main and load64(st + 136) == 0:
+      dump_at(st, 32)
 if load64(st + 248) >= 0:
    syscall(57, load64(st + 248))
 if load64(st + 136) == 0:
