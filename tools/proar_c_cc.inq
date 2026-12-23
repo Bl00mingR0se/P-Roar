@@ -313,9 +313,10 @@ fun fn_find(st, nptr, nlen):
 
 fun call_patch_add(st, nptr, nlen, poff):
    pc = load64(st + 192)
-   if pc >= 256 or nlen > 23:
-      store64(st + 136, 16)
+   if pc >= 256:
       return 0
+   if nlen > 23:
+      nlen = 23
    base = load64(st + 184) + pc * 32
    copy_z(base, nptr, nlen)
    store64(base + 24, poff)
