@@ -1,0 +1,324 @@
+// Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
+// Adapted in part from Ninja (Copyright Google Inc., Apache License 2.0)
+// tools/proar_ninja.inq - Zero-GC streaming Ninja runner & Tier-1 helpers (AArch64)
+// Commands:
+//   proar_ninja version
+//   proar_ninja vercheck <major.minor>
+//   proar_ninja dist <a> <b>
+//   proar_ninja json <text>
+//   proar_ninja plan <build.ninja>
+
+fun c_strlen(p):
+   n = 0
+   cyc load8(p + n) != 0:
+      n = n + 1
+   return n
+
+fun str_eq(a, b):
+   i = 0
+   cyc true:
+      ca = load8(a + i)
+      cb = load8(b + i)
+      if ca != cb:
+         return 0
+      if ca == 0:
+         return 1
+      i = i + 1
+   return 0
+
+fun starts_with(p, n, kw, kn):
+   if n < kn:
+      return 0
+   i = 0
+   cyc i < kn:
+      if load8(p + i) != load8(kw + i):
+         return 0
+      i = i + 1
+   return 1
+
+fun print_u64(buf, n):
+   if n == 0:
+      store8(buf, 48)
+      syscall(64, 1, buf, 1)
+      return 0
+   i = 0
+   v = n
+   cyc v > 0:
+      q = v / 10
+      r = v - q * 10
+      store8(buf + 31 - i, 48 + r)
+      v = q
+      i = i + 1
+   syscall(64, 1, buf + 32 - i, i)
+   return 0
+
+fun read_cmdline(cmdbuf, tbl):
+   fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
+   if fd < 0:
+      return 0
+   total = 0
+   cyc total < 4095:
+      n = syscall(63, fd, cmdbuf + total, 4095 - total)
+      if n <= 0:
+         stop
+      total = total + n
+   syscall(57, fd)
+   store8(cmdbuf + total, 0)
+   argc = 0
+   i = 0
+   cyc i < total and argc < 8:
+      if load8(cmdbuf + i) != 0:
+         store64(tbl + argc * 8, cmdbuf + i)
+         argc = argc + 1
+         cyc i < total and load8(cmdbuf + i) != 0:
+            i = i + 1
+      i = i + 1
+   return argc
+
+// Ported from Ninja src/version.cc (ParseVersion)
+fun parse_ver_pair(p, out_pair):
+   maj = 0
+   minv = 0
+   i = 0
+   cyc true:
+      c = load8(p + i)
+      if c < 48 or c > 57:
+         stop
+      maj = maj * 10 + (c - 48)
+      i = i + 1
+   if load8(p + i) == 46:
+      i = i + 1
+      cyc true:
+         c = load8(p + i)
+         if c < 48 or c > 57:
+            stop
+         minv = minv * 10 + (c - 48)
+         i = i + 1
+   store64(out_pair, maj)
+   store64(out_pair + 8, minv)
+   return 0
+
+// Ported from Ninja src/edit_distance.cc (single-row Levenshtein DP in flat arena)
+fun edit_distance(s1, s2, rowbuf, max_row):
+   m = c_strlen(s1)
+   n = c_strlen(s2)
+   if n + 1 > max_row:
+      return 0 - 1
+   i = 0
+   cyc i <= n:
+      store64(rowbuf + i * 8, i)
+      i = i + 1
+   y = 1
+   cyc y <= m:
+      prev = load64(rowbuf)
+      store64(rowbuf, y)
+      x = 1
+      cyc x <= n:
+         old_top = load64(rowbuf + x * 8)
+         cost = 1
+         if load8(s1 + y - 1) == load8(s2 + x - 1):
+            cost = 0
+         rep_c = prev + cost
+         del_c = old_top + 1
+         ins_c = load64(rowbuf + (x - 1) * 8) + 1
+         best = rep_c
+         if del_c < best:
+            best = del_c
+         if ins_c < best:
+            best = ins_c
+         store64(rowbuf + x * 8, best)
+         prev = old_top
+         x = x + 1
+      y = y + 1
+   return load64(rowbuf + n * 8)
+
+// Ported from Ninja src/json.cc (EncodeJSONString streaming to stdout)
+fun emit_hex_nib(buf, v):
+   if v < 10:
+      store8(buf, 48 + v)
+   else:
+      store8(buf, 87 + v)
+   return 0
+
+fun print_json_escaped(s, tmp):
+   n = c_strlen(s)
+   i = 0
+   cyc i < n:
+      c = load8(s + i)
+      if c == 8:
+         syscall(64, 1, "\\b", 2)
+      else:
+         if c == 12:
+            syscall(64, 1, "\\f", 2)
+         else:
+            if c == 10:
+               syscall(64, 1, "\\n", 2)
+            else:
+               if c == 13:
+                  syscall(64, 1, "\\r", 2)
+               else:
+                  if c == 9:
+                     syscall(64, 1, "\\t", 2)
+                  else:
+                     if c == 92:
+                        syscall(64, 1, "\\\\", 2)
+                     else:
+                        if c == 34:
+                           syscall(64, 1, "\\\"", 2)
+                        else:
+                           if c < 32:
+                              syscall(64, 1, "\\u00", 4)
+                              emit_hex_nib(tmp, c >> 4)
+                              emit_hex_nib(tmp + 1, c & 15)
+                              syscall(64, 1, tmp, 2)
+                           else:
+                              store8(tmp, c)
+                              syscall(64, 1, tmp, 1)
+      i = i + 1
+   say("")
+   return 0
+
+// Streaming line-by-line build.ninja planner (flat RAM, zero graph heap)
+fun plan_ninja_file(path, rbuf, lbuf, numbuf):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      say("proar_ninja: open failed")
+      return 2
+   rules = 0
+   builds = 0
+   defaults = 0
+   subninjas = 0
+   llen = 0
+   done = 0
+   cyc done == 0:
+      nr = syscall(63, fd, rbuf, 4096)
+      if nr <= 0:
+         done = 1
+      else:
+         i = 0
+         cyc i < nr:
+            ch = load8(rbuf + i)
+            if ch == 10:
+               store8(lbuf + llen, 0)
+               if starts_with(lbuf, llen, "rule ", 5) == 1:
+                  rules = rules + 1
+                  syscall(64, 1, "RULE: ", 6)
+                  syscall(64, 1, lbuf + 5, llen - 5)
+                  say("")
+               else:
+                  if starts_with(lbuf, llen, "build ", 6) == 1:
+                     builds = builds + 1
+                  else:
+                     if starts_with(lbuf, llen, "default ", 8) == 1:
+                        defaults = defaults + 1
+                     else:
+                        if starts_with(lbuf, llen, "subninja ", 9) == 1:
+                           subninjas = subninjas + 1
+               llen = 0
+            else:
+               if ch != 13 and llen < 4094:
+                  store8(lbuf + llen, ch)
+                  llen = llen + 1
+            i = i + 1
+   if llen > 0:
+      if starts_with(lbuf, llen, "rule ", 5) == 1:
+         rules = rules + 1
+      else:
+         if starts_with(lbuf, llen, "build ", 6) == 1:
+            builds = builds + 1
+         else:
+            if starts_with(lbuf, llen, "default ", 8) == 1:
+               defaults = defaults + 1
+            else:
+               if starts_with(lbuf, llen, "subninja ", 9) == 1:
+                  subninjas = subninjas + 1
+   syscall(57, fd)
+   say("PROAR_NINJA PLAN OK")
+   syscall(64, 1, "rules=", 6)
+   print_u64(numbuf, rules)
+   syscall(64, 1, " builds=", 8)
+   print_u64(numbuf, builds)
+   syscall(64, 1, " defaults=", 10)
+   print_u64(numbuf, defaults)
+   syscall(64, 1, " subninjas=", 11)
+   print_u64(numbuf, subninjas)
+   say("")
+   return 0
+
+arena = syscall(222, 0, 65536, 3, 34, 0 - 1, 0)
+if arena == 0:
+   return 1
+
+cmdbuf = arena
+tbl = arena + 4096
+rbuf = arena + 4224
+lbuf = arena + 8320
+rowbuf = arena + 12416
+numbuf = arena + 20608
+pairbuf = arena + 20736
+
+argc = read_cmdline(cmdbuf, tbl)
+if argc < 2:
+   say("usage: proar_ninja <version|vercheck|dist|json|plan> ...")
+   syscall(215, arena, 65536)
+   return 1
+
+cmd = load64(tbl + 8)
+
+if str_eq(cmd, "version") == 1:
+   say("proar_ninja 1.14.0-proar (Apache-2.0, zero-GC AArch64)")
+   syscall(215, arena, 65536)
+   return 0
+
+if str_eq(cmd, "vercheck") == 1:
+   if argc < 3:
+      say("usage: proar_ninja vercheck <major.minor>")
+      syscall(215, arena, 65536)
+      return 1
+   parse_ver_pair(load64(tbl + 16), pairbuf)
+   rmaj = load64(pairbuf)
+   rmin = load64(pairbuf + 8)
+   if rmaj > 1 or (rmaj == 1 and rmin > 14):
+      say("INCOMPATIBLE")
+      syscall(215, arena, 65536)
+      return 3
+   say("OK")
+   syscall(215, arena, 65536)
+   return 0
+
+if str_eq(cmd, "dist") == 1:
+   if argc < 4:
+      say("usage: proar_ninja dist <a> <b>")
+      syscall(215, arena, 65536)
+      return 1
+   d = edit_distance(load64(tbl + 16), load64(tbl + 24), rowbuf, 1024)
+   if d < 0:
+      say("proar_ninja: string too long")
+      syscall(215, arena, 65536)
+      return 4
+   print_u64(numbuf, d)
+   say("")
+   syscall(215, arena, 65536)
+   return 0
+
+if str_eq(cmd, "json") == 1:
+   if argc < 3:
+      say("usage: proar_ninja json <text>")
+      syscall(215, arena, 65536)
+      return 1
+   print_json_escaped(load64(tbl + 16), numbuf)
+   syscall(215, arena, 65536)
+   return 0
+
+if str_eq(cmd, "plan") == 1:
+   if argc < 3:
+      say("usage: proar_ninja plan <build.ninja>")
+      syscall(215, arena, 65536)
+      return 1
+   rc = plan_ninja_file(load64(tbl + 16), rbuf, lbuf, numbuf)
+   syscall(215, arena, 65536)
+   return rc
+
+say("proar_ninja: unknown command")
+syscall(215, arena, 65536)
+return 1
