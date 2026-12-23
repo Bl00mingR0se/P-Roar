@@ -2285,7 +2285,7 @@ fun c_func(st):
       syscall(64, fdt, load64(st + 24) + foff, fend - foff)
    return 0
 
-arena = syscall(222, 0, 262144, 3, 34, 0 - 1, 0)
+arena = syscall(222, 0, 327680, 3, 34, 0 - 1, 0)
 if arena == 0:
    return 1
 st = arena + 102656
@@ -2303,7 +2303,7 @@ store64(st + 152, arena + 102912)
 store64(st + 160, 0)
 store64(st + 168, arena + 107008)
 store64(st + 176, 0)
-store64(st + 184, arena + 131072)
+store64(st + 184, arena + 262144)
 store64(st + 192, 0)
 store64(st + 208, 0)
 store64(st + 216, arena + 119296)
@@ -2395,6 +2395,6 @@ if fd_dbg >= 0:
    syscall(64, fd_dbg, load64(st + 168), fc * 32)
    syscall(57, fd_dbg)
 dump_rels_tmp(st)
-syscall(215, arena, 262144)
-say("P-Roar Pillar 5C v19.1 AArch64 OK")
+syscall(215, arena, 327680)
+say("P-Roar Pillar 5C v19.2 AArch64 OK")
 return 0
