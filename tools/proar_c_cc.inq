@@ -313,7 +313,7 @@ fun fn_find(st, nptr, nlen):
 
 fun call_patch_add(st, nptr, nlen, poff):
    pc = load64(st + 192)
-   if pc >= 256:
+   if pc >= 2048:
       return 0
    if nlen > 23:
       nlen = 23
@@ -324,13 +324,20 @@ fun call_patch_add(st, nptr, nlen, poff):
    return 0
 
 fun emit_pop_arg(st, idx):
-   if idx >= 0 and idx < 6:
+   if idx >= 0 and idx < 8:
       emit_pop(st, idx)
    return 0
 
 fun emit_save_param(st, idx, slot):
    emit_lea_disp(st, 9, 0 - (slot * 8))
    emit_insn(st, 4177527072 | (idx & 31))
+   return 0
+
+fun emit_save_stack_param(st, idx, slot):
+   off_w = 2 + (idx - 8) * 2
+   emit_insn(st, 4181722016 | ((off_w & 4095) << 10) | 9)
+   emit_lea_disp(st, 10, 0 - (slot * 8))
+   emit_insn(st, 4177527104 | 9)
    return 0
 
 fun dump_rels_tmp(st):
@@ -341,7 +348,8 @@ fun dump_rels_tmp(st):
    fd_r = syscall(56, 0 - 100, "rel.tmp", 577, 420)
    if fd_r < 0:
       return 0
-   outp = load64(st + 120)
+   store64(st + 232, 0)
+   syscall(64, fd_r, st + 232, 8)
    uc = 0
    i = 0
    cyc i < pc:
@@ -360,16 +368,12 @@ fun dump_rels_tmp(st):
             f = 1
          j = j + 1
       if f == 0 and load64(b + 24) > 0:
-         k = 0
-         cyc k < 32:
-            store8(outp + uc * 32 + k, load8(b + k))
-            k = k + 1
+         syscall(64, fd_r, b, 32)
          uc = uc + 1
       i = i + 1
+   syscall(62, fd_r, 0, 0)
    store64(st + 232, uc)
    syscall(64, fd_r, st + 232, 8)
-   if uc > 0:
-      syscall(64, fd_r, outp, uc * 32)
    syscall(57, fd_r)
    return uc
 
@@ -914,15 +918,23 @@ fun c_atom(st):
          if match_kw(nptr, nlen, "fdiv"):
             emit_sse2_op(st, 94)
             return 0
-         pi = nargs
-         cyc pi > 0:
-            pi = pi - 1
-            if pi < 6:
+         sp_extra = 0
+         if nargs <= 8:
+            pi = nargs
+            cyc pi > 0:
+               pi = pi - 1
                emit_pop_arg(st, pi)
-            else:
-               emit_pop(st, 9)
+         else:
+            sp_extra = nargs * 16
+            pi = 0
+            cyc pi < 8:
+               off_w = (nargs - 1 - pi) * 2
+               emit_insn(st, 4181722080 | ((off_w & 4095) << 10) | pi)
+               pi = pi + 1
          poff = emit_insn(st, 2483027968)
          call_patch_add(st, nptr, nlen, poff)
+         if sp_extra > 0:
+            emit_insn(st, 2432697343 | ((sp_extra & 4095) << 10))
          emit_push(st, 0)
          return 0
       mptr = macro_find(st, nptr, nlen)
@@ -2262,8 +2274,11 @@ fun c_func(st):
    fn_add(st, nptr, nlen, foff)
    emit_prologue(st)
    pi = 0
-   cyc pi < pcount and pi < 6:
+   cyc pi < pcount and pi < 8:
       emit_save_param(st, pi, pi + 1)
+      pi = pi + 1
+   cyc pi < pcount:
+      emit_save_stack_param(st, pi, pi + 1)
       pi = pi + 1
    c_stmt(st)
    emit_mov_imm64(st, 0, 0)
@@ -2292,7 +2307,7 @@ store64(st + 152, arena + 102912)
 store64(st + 160, 0)
 store64(st + 168, arena + 107008)
 store64(st + 176, 0)
-store64(st + 184, arena + 111104)
+store64(st + 184, arena + 131072)
 store64(st + 192, 0)
 store64(st + 208, 0)
 store64(st + 216, arena + 119296)
@@ -2385,5 +2400,5 @@ if fd_dbg >= 0:
    syscall(57, fd_dbg)
 dump_rels_tmp(st)
 syscall(215, arena, 262144)
-say("P-Roar C-bridge V10 AArch64 OK")
+say("P-Roar Pillar 5C AArch64 OK")
 return 0
