@@ -1,0 +1,121 @@
+# Apache License 2.0 - ARM64 port of Inquisition-language/bootstrap/p_roar_c_part_c_opt.inq
+# P-Roar C-Bridge Part C: Streaming x86_64 Peephole Optimizer
+# Flat 64 KiB mmap arena | Zero Rust | Zero LLVM | Zero libc
+# Reads 'out.bin' -> atomic 'out_opt.bin.part' -> 'out_opt.bin' (0755)
+# Safe length-preserving x86_64 peephole passes (preserves all rel32 offsets):
+#   1. 50 58          (push rax; pop rax)  -> 90 90 (nop; nop)
+#   2. 48 89 C0       (mov rax, rax)       -> 90 90 90 (nop; nop; nop)
+#   3. 48 B8 00..00   (mov rax, 0, 10B)    -> 48 31 C0 + 7x 90 (xor rax, rax)
+#   4. 48 81 C0 00..  (add rax, 0, 7B)     -> 7x 90
+
+arena = syscall(222, 0, 65536, 3, 34, 0 - 1, 0)
+if arena == 0:
+   return 1
+
+fd_in = syscall(56, 0 - 100, "out.bin", 0, 0)
+if fd_in < 0:
+   return 2
+nread = syscall(63, fd_in, arena, 65535)
+syscall(57, fd_in)
+if nread <= 0:
+   return 3
+
+start = 0
+if nread >= 120 and load8(arena) == 127 and load8(arena + 1) == 69 and load8(arena + 2) == 76 and load8(arena + 3) == 70:
+   start = 120
+
+i = start
+hits = 0
+cyc i < nread:
+   b0 = load8(arena + i)
+   if i + 16 < nread and b0 == 72 and load8(arena + i + 1) == 184 and load8(arena + i + 10) == 80 and load8(arena + i + 11) == 89 and load8(arena + i + 12) == 88 and load8(arena + i + 13) == 72 and load8(arena + i + 14) == 15 and load8(arena + i + 15) == 175 and load8(arena + i + 16) == 193:
+      im = load64(arena + i + 2)
+      sh = 0
+      if im == 2:
+         sh = 1
+      else:
+         if im == 4:
+            sh = 2
+         else:
+            if im == 8:
+               sh = 3
+      if sh > 0:
+         store8(arena + i, 88)
+         store8(arena + i + 1, 72)
+         store8(arena + i + 2, 193)
+         store8(arena + i + 3, 224)
+         store8(arena + i + 4, sh)
+         k = 5
+         cyc k < 17:
+            store8(arena + i + k, 144)
+            k = k + 1
+         hits = hits + 1
+         i = i + 17
+      else:
+         i = i + 1
+   else:
+      if i + 1 < nread and b0 == 80 and load8(arena + i + 1) == 88:
+         store8(arena + i, 144)
+         store8(arena + i + 1, 144)
+         hits = hits + 1
+         i = i + 2
+      else:
+         if i + 2 < nread and b0 == 72 and (load8(arena + i + 1) == 137 or load8(arena + i + 1) == 9 or load8(arena + i + 1) == 33) and load8(arena + i + 2) == 192:
+            store8(arena + i, 144)
+            store8(arena + i + 1, 144)
+            store8(arena + i + 2, 144)
+            hits = hits + 1
+            i = i + 3
+         else:
+            if i + 9 < nread and b0 == 72 and load8(arena + i + 1) == 184:
+               allz = 1
+               k = 2
+               cyc k < 10 and allz == 1:
+                  if load8(arena + i + k) != 0:
+                     allz = 0
+                  k = k + 1
+               if allz == 1:
+                  store8(arena + i, 72)
+                  store8(arena + i + 1, 49)
+                  store8(arena + i + 2, 192)
+                  k = 3
+                  cyc k < 10:
+                     store8(arena + i + k, 144)
+                     k = k + 1
+                  hits = hits + 1
+                  i = i + 10
+               else:
+                  i = i + 1
+            else:
+               if i + 6 < nread and b0 == 72 and load8(arena + i + 1) == 129 and (load8(arena + i + 2) == 192 or load8(arena + i + 2) == 232) and load8(arena + i + 3) == 0 and load8(arena + i + 4) == 0 and load8(arena + i + 5) == 0 and load8(arena + i + 6) == 0:
+                  k = 0
+                  cyc k < 7:
+                     store8(arena + i + k, 144)
+                     k = k + 1
+                  hits = hits + 1
+                  i = i + 7
+               else:
+                  if i + 3 < nread and b0 == 72 and load8(arena + i + 1) == 131 and (load8(arena + i + 2) == 192 or load8(arena + i + 2) == 232) and load8(arena + i + 3) == 0:
+                     k = 0
+                     cyc k < 4:
+                        store8(arena + i + k, 144)
+                        k = k + 1
+                     hits = hits + 1
+                     i = i + 4
+                  else:
+                     i = i + 1
+
+fd_out = syscall(56, 0 - 100, "out_opt.bin.part", 577, 493)
+if fd_out < 0:
+   return 4
+nw = syscall(64, fd_out, arena, nread)
+syscall(57, fd_out)
+if nw != nread:
+   return 5
+rc = syscall(38, 0 - 100, "out_opt.bin.part", 0 - 100, "out_opt.bin")
+if rc < 0:
+   return 6
+
+syscall(215, arena, 65536)
+say("P-Roar Part C V5 opt OK")
+return 0
