@@ -245,12 +245,16 @@ fun cmd_manifest(argc, argv_tbl, arena):
       n = n + 1
       n = append_uint(linebuf, n, base_off)
       store8(linebuf + n, 32)
+      n = n + 1
       n = append_uint(linebuf, n, psz)
       store8(linebuf + n, 32)
+      n = n + 1
       n = append_uint(linebuf, n, tbytes)
       store8(linebuf + n, 32)
+      n = n + 1
       n = append_uint(linebuf, n, crc)
       store8(linebuf + n, 32)
+      n = n + 1
       n = append_cstr(linebuf, n, shard_path)
       store8(linebuf + n, 10)
       n = n + 1
