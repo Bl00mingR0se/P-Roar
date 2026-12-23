@@ -594,10 +594,77 @@ fun c_atom(st):
       if slot == 0:
          gidx = glob_find(st, nptr, nlen)
          if gidx > 0:
+            skip_ws(st)
+            if peek(st) == 91:
+               adv(st)
+               c_cmp(st)
+               skip_ws(st)
+               if peek(st) == 93:
+                  adv(st)
+               emit_pop(st, 0)
             emit_push_imm(st, 0)
             return 0
          say("SITE:c_atom:L602:RC13")
          dump_at(st, 13)
+         return 0
+      skip_ws(st)
+      if peek(st) == 45 and peek_at(st, 1) == 62:
+         emit_load_slot(st, slot)
+         emit_pop(st, 9)
+         mdone = 0
+         cyc mdone == 0:
+            skip_ws(st)
+            if peek(st) == 45 and peek_at(st, 1) == 62:
+               store64(st + 16, load64(st + 16) + 2)
+               skip_ws(st)
+               fs2 = load64(st + 16)
+               cyc is_alnum(peek(st)):
+                  adv(st)
+               foff2 = layout_find(st, load64(st + 0) + fs2, load64(st + 16) - fs2)
+               if foff2 > 0 and foff2 <= 4095:
+                  emit_insn(st, 2432696617 | ((foff2 & 4095) << 10))
+            else:
+               if peek(st) == 46:
+                  adv(st)
+                  skip_ws(st)
+                  fs2 = load64(st + 16)
+                  cyc is_alnum(peek(st)):
+                     adv(st)
+                  foff2 = layout_find(st, load64(st + 0) + fs2, load64(st + 16) - fs2)
+                  if foff2 > 0 and foff2 <= 4095:
+                     emit_insn(st, 2432696617 | ((foff2 & 4095) << 10))
+               else:
+                  mdone = 1
+         emit_push(st, 9)
+         return 0
+      if peek(st) == 46:
+         emit_lea_disp(st, 9, 0 - (slot * 8))
+         mdone = 0
+         cyc mdone == 0:
+            skip_ws(st)
+            if peek(st) == 46:
+               adv(st)
+               skip_ws(st)
+               fs2 = load64(st + 16)
+               cyc is_alnum(peek(st)):
+                  adv(st)
+               foff2 = layout_find(st, load64(st + 0) + fs2, load64(st + 16) - fs2)
+               if foff2 > 0 and foff2 <= 4095:
+                  emit_insn(st, 2432696617 | ((foff2 & 4095) << 10))
+            else:
+               mdone = 1
+         emit_push(st, 9)
+         return 0
+      if peek(st) == 91:
+         adv(st)
+         c_cmp(st)
+         skip_ws(st)
+         if peek(st) == 93:
+            adv(st)
+         emit_pop(st, 0)
+         emit_lea_disp(st, 1, 0 - (slot * 8))
+         emit_insn(st, 3405777953)
+         emit_push(st, 0)
          return 0
       emit_lea_disp(st, 0, 0 - (slot * 8))
       emit_push(st, 0)
@@ -715,6 +782,10 @@ fun c_atom(st):
          return 0
       slot = sym_find(st, nptr, nlen)
       if slot == 0:
+         gidx = glob_find(st, nptr, nlen)
+         if gidx > 0:
+            emit_push_imm(st, 0)
+            return 0
          say("SITE:c_atom:L718:RC13")
          dump_at(st, 13)
          return 0
