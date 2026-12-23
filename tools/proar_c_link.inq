@@ -1,17 +1,26 @@
-# Apache License 2.0 - ARM64 port of Inquisition-language/bootstrap/p_roar_c_part_e_link.inq
-# P-Roar C-Bridge Part E-Link: Streaming ELF64 Relocation Linker (64 KiB)
-# Reads 'out.o' (ET_REL) -> patches x86_64 & ARM64 relocations -> 'linked.bin'
+# Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
+# tools/proar_c_link.inq v2 - Pillar 5D 2-Pass Streaming Disk ELF64 Relocation Linker
+# Flat 64 KiB mmap arena | Zero Rust | Zero LLVM | Zero libc | Zero recursion
 # Supports:
 #   x86_64 : R_X86_64_64(1), PC32(2), PLT32(4), 32(10), 32S(11)
 #   ARM64  : ABS64(257), ADR_PREL_PG_HI21(275), ADD_ABS_LO12_NC(277),
 #            JUMP26(282), CALL26(283)
-# Zero Rust | Zero LLVM | Zero libc | Zero Python
+# Modes:
+#   proar_c_link         -> single-object out.o -> symtab.tmp + lseek-patched linked.bin
+#   proar_c_link stream  -> reads unit list 'units.txt' (one ET_REL .o per line),
+#                           Pass 1 streams .text to linked.bin.part + symbols to symtab.tmp
+#                           Pass 2 streams relocs & lseek-patches linked.bin.part in place
+#   proar_c_link dump    -> prints all symbols from symtab.tmp
 #
-# Arena layout (65536 bytes):
-#        0 .. 32768 : input ET_REL object buffer (32 KiB)
-#    32768 .. 49152 : output ET_EXEC buffer (16 KiB)
-#    49152 .. 57344 : global symbol table (128 * 64B: name[48], addr[8], sz[8])
-#    57344 .. 57600 : state struct st
+# symtab.tmp record (72 B flat on disk): name[56], addr[8], sz[8]
+#
+# Arena layout (65536 B = 64 KiB):
+#        0 .. 32767 : input ET_REL object buffer (32 KiB per unit, reused each unit)
+#    32768 .. 36863 : symtab.tmp streaming scan buffer (4 KiB)
+#    36864 .. 40959 : units.txt buffer (4 KiB)
+#    40960 .. 41983 : ELF64 header / patch scratch (1 KiB)
+#    41984 .. 42495 : path / cmdline / numbuf scratch
+#    42496 .. 43519 : state struct st
 
 fun rd16(p):
    return load8(p) + load8(p + 1) * 256
@@ -21,10 +30,6 @@ fun rd32(p):
 
 fun rd64(p):
    return rd32(p) + rd32(p + 4) * 4294967296
-
-fun wr8(p, v):
-   store8(p, v & 255)
-   return 0
 
 fun wr16(p, v):
    store8(p, v & 255)
@@ -43,9 +48,34 @@ fun wr64(p, v):
    wr32(p + 4, (v >> 32) & 4294967295)
    return 0
 
-fun zeq(a, b):
+fun c_strlen(p):
+   n = 0
+   cyc load8(p + n) != 0:
+      n = n + 1
+   return n
+
+fun write_str(fd, s):
+   syscall(64, fd, s, c_strlen(s))
+   return 0
+
+fun print_u64(buf, n):
+   if n == 0:
+      syscall(64, 1, "0", 1)
+      return 0
+   i = 30
+   store8(buf + 31, 0)
+   cyc n > 0 and i >= 0:
+      d = n % 10
+      store8(buf + i, 48 + d)
+      n = n / 10
+      i = i - 1
+   start = i + 1
+   syscall(64, 1, buf + start, 31 - start)
+   return 0
+
+fun zeq55(a, b):
    i = 0
-   cyc i < 47:
+   cyc i < 55:
       ca = load8(a + i)
       cb = load8(b + i)
       if ca != cb:
@@ -66,218 +96,445 @@ fun copy_z(dst, src, maxn):
    store8(dst + maxn, 0)
    return maxn
 
-fun gsym_add(st, name_p, addr):
-   base = load64(st + 16)
-   cnt = load64(st + 24)
-   if cnt >= 128:
-      return 0
-   ent = base + cnt * 64
-   copy_z(ent, name_p, 47)
-   store64(ent + 48, addr)
-   store64(st + 24, cnt + 1)
-   return 1
+fun set_proc_cmdline(p):
+   store8(p + 0, 47)
+   store8(p + 1, 112)
+   store8(p + 2, 114)
+   store8(p + 3, 111)
+   store8(p + 4, 99)
+   store8(p + 5, 47)
+   store8(p + 6, 115)
+   store8(p + 7, 101)
+   store8(p + 8, 108)
+   store8(p + 9, 102)
+   store8(p + 10, 47)
+   store8(p + 11, 99)
+   store8(p + 12, 109)
+   store8(p + 13, 100)
+   store8(p + 14, 108)
+   store8(p + 15, 105)
+   store8(p + 16, 110)
+   store8(p + 17, 101)
+   store8(p + 18, 0)
+   return 0
 
-fun gsym_find(st, name_p):
-   base = load64(st + 16)
-   cnt = load64(st + 24)
+# Returns: 0 = default out.o, 1 = stream (units.txt), 2 = dump (symtab.tmp)
+fun detect_mode(arena):
+   path = arena + 41984
+   buf = arena + 42016
+   set_proc_cmdline(path)
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      return 0
+   n = syscall(63, fd, buf, 255)
+   syscall(57, fd)
+   if n <= 0:
+      return 0
    i = 0
-   cyc i < cnt:
-      ent = base + i * 64
-      if zeq(ent, name_p) == 1:
-         return load64(ent + 48)
+   cyc i < n and load8(buf + i) != 0:
       i = i + 1
+   i = i + 1
+   if i >= n:
+      return 0
+   # "dump"
+   if i + 4 <= n and load8(buf + i) == 100 and load8(buf + i + 1) == 117 and load8(buf + i + 2) == 109 and load8(buf + i + 3) == 112 and (i + 4 == n or load8(buf + i + 4) == 0):
+      return 2
+   # "stream"
+   if i + 6 <= n and load8(buf + i) == 115 and load8(buf + i + 1) == 116 and load8(buf + i + 2) == 114 and load8(buf + i + 3) == 101 and load8(buf + i + 4) == 97 and load8(buf + i + 5) == 109 and (i + 6 == n or load8(buf + i + 6) == 0):
+      return 1
+   return 0
+
+fun symtab_append(fd_sym, rec_buf, name_p, addr, sz):
+   i = 0
+   cyc i < 72:
+      store8(rec_buf + i, 0)
+      i = i + 1
+   copy_z(rec_buf, name_p, 55)
+   wr64(rec_buf + 56, addr)
+   wr64(rec_buf + 64, sz)
+   syscall(64, fd_sym, rec_buf, 72)
+   return 0
+
+# Streaming disk lookup in symtab.tmp using constant 4 KiB buffer (no symbol cap!)
+fun symtab_find_disk(scan_buf, name_p):
+   fd = syscall(56, 0 - 100, "symtab.tmp", 0, 0)
+   if fd < 0:
+      return 0 - 1
+   done = 0
+   cyc done == 0:
+      nr = syscall(63, fd, scan_buf, 4032)
+      if nr < 72:
+         done = 1
+      else:
+         cnt = nr / 72
+         i = 0
+         cyc i < cnt:
+            ent = scan_buf + i * 72
+            if zeq55(ent, name_p) == 1:
+               addr = rd64(ent + 56)
+               syscall(57, fd)
+               return addr
+            i = i + 1
+   syscall(57, fd)
    return 0 - 1
 
-fun apply_reloc(buf, e_mach, r_off, r_type, SA, P):
-   # x86_64 relocations (e_machine == 62)
+fun apply_reloc_val(buf, e_mach, r_type, SA, P):
    if e_mach == 62:
       if r_type == 1:
-         wr64(buf + r_off, SA)
-         return 1
+         wr64(buf, SA)
+         return 8
       if r_type == 2 or r_type == 4:
-         wr32(buf + r_off, (SA) - P)
-         return 1
+         wr32(buf, (SA) - P)
+         return 4
       if r_type == 10 or r_type == 11:
-         wr32(buf + r_off, SA)
-         return 1
+         wr32(buf, SA)
+         return 4
       return 0
-   # AArch64 relocations (e_machine == 183)
    if e_mach == 183:
       if r_type == 257:
-         wr64(buf + r_off, SA)
-         return 1
+         wr64(buf, SA)
+         return 8
       if r_type == 282 or r_type == 283:
-         insn = rd32(buf + r_off)
+         insn = rd32(buf)
          imm26 = (((SA) - P) >> 2) & 67108863
-         wr32(buf + r_off, (insn & 4227858432) | imm26)
-         return 1
+         wr32(buf, (insn & 4227858432) | imm26)
+         return 4
       if r_type == 275:
-         insn = rd32(buf + r_off)
+         insn = rd32(buf)
          pg_s = (SA) & (0 - 4096)
          pg_p = P & (0 - 4096)
          imm21 = ((pg_s - pg_p) >> 12) & 2097151
          lo2 = imm21 & 3
          hi19 = (imm21 >> 2) & 524287
-         wr32(buf + r_off, (insn & 2667577375) | (lo2 << 29) | (hi19 << 5))
-         return 1
+         wr32(buf, (insn & 2667577375) | (lo2 << 29) | (hi19 << 5))
+         return 4
       if r_type == 277:
-         insn = rd32(buf + r_off)
+         insn = rd32(buf)
          lo12 = (SA) & 4095
-         wr32(buf + r_off, (insn & 4290774015) | (lo12 << 10))
-         return 1
+         wr32(buf, (insn & 4290774015) | (lo12 << 10))
+         return 4
       return 0
+   return 0
+
+fun patch_file_at(fd_out, file_off, patch_buf, e_mach, r_type, SA):
+   # P is stored by caller? Use state via wrapper
+   return 0
+
+fun load_obj_sections(obj, st):
+   if load8(obj) != 127 or load8(obj + 1) != 69 or load8(obj + 2) != 76 or load8(obj + 3) != 70:
+      return 0
+   e_type = rd16(obj + 16)
+   if e_type != 1:
+      return 0
+   e_mach = rd16(obj + 18)
+   e_shoff = rd64(obj + 40)
+   e_shentsz = rd16(obj + 58)
+   e_shnum = rd16(obj + 60)
+   e_shstrndx = rd16(obj + 62)
+   text_off = 0
+   text_sz = 0
+   sym_off = 0
+   sym_sz = 0
+   str_off = 0
+   rela_off = 0
+   rela_sz = 0
+   si = 0
+   cyc si < e_shnum:
+      sh = obj + e_shoff + si * e_shentsz
+      sh_type = rd32(sh + 4)
+      sh_flags = rd64(sh + 8)
+      sh_off = rd64(sh + 24)
+      sh_size = rd64(sh + 32)
+      if sh_type == 1 and (sh_flags & 4) != 0 and text_sz == 0:
+         text_off = sh_off
+         text_sz = sh_size
+      if sh_type == 2:
+         sym_off = sh_off
+         sym_sz = sh_size
+      if sh_type == 3 and str_off == 0 and si != e_shstrndx:
+         str_off = sh_off
+      if sh_type == 4:
+         rela_off = sh_off
+         rela_sz = sh_size
+      si = si + 1
+   store64(st + 0, e_mach)
+   store64(st + 8, text_off)
+   store64(st + 16, text_sz)
+   store64(st + 24, sym_off)
+   store64(st + 32, sym_sz)
+   store64(st + 40, str_off)
+   store64(st + 48, rela_off)
+   store64(st + 56, rela_sz)
+   return 1
+
+fun read_one_obj(path, obj):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      return 0 - 1
+   nr = syscall(63, fd, obj, 32768)
+   syscall(57, fd)
+   return nr
+
+fun pass1_unit(path, obj, st, fd_out, fd_sym):
+   nr = read_one_obj(path, obj)
+   if nr < 64:
+      return 0 - 1
+   if load_obj_sections(obj, st) == 0:
+      return 0 - 1
+   e_mach = load64(st + 0)
+   text_off = load64(st + 8)
+   text_sz = load64(st + 16)
+   sym_off = load64(st + 24)
+   sym_sz = load64(st + 32)
+   str_off = load64(st + 40)
+   if load64(st + 64) == 0:
+      store64(st + 64, e_mach)
+   unit_off = load64(st + 72)
+   unit_base = 4194424 + unit_off
+   if text_sz > 0:
+      syscall(64, fd_out, obj + text_off, text_sz)
+   if sym_sz > 0 and str_off > 0:
+      rec_buf = obj + 41472
+      n_sym = sym_sz / 24
+      k = 0
+      cyc k < n_sym:
+         sy = obj + sym_off + k * 24
+         st_name = rd32(sy + 0)
+         st_val = rd64(sy + 8)
+         st_size = rd64(sy + 16)
+         if st_name > 0:
+            symtab_append(fd_sym, rec_buf, obj + str_off + st_name, unit_base + st_val, st_size)
+            store64(st + 88, load64(st + 88) + 1)
+         k = k + 1
+   store64(st + 72, unit_off + text_sz)
+   return text_sz
+
+fun pass2_unit(path, obj, st, fd_out, unit_off):
+   nr = read_one_obj(path, obj)
+   if nr < 64:
+      return 0 - 1
+   if load_obj_sections(obj, st) == 0:
+      return 0 - 1
+   e_mach = load64(st + 0)
+   sym_off = load64(st + 24)
+   sym_sz = load64(st + 32)
+   str_off = load64(st + 40)
+   rela_off = load64(st + 48)
+   rela_sz = load64(st + 56)
+   if rela_sz == 0 or sym_sz == 0:
+      return 0
+   scan_buf = obj + 32768
+   pbuf = obj + 41568
+   unit_base = 4194424 + unit_off
+   n_rel = rela_sz / 24
+   ri = 0
+   cyc ri < n_rel:
+      re = obj + rela_off + ri * 24
+      r_off = rd64(re + 0)
+      r_info = rd64(re + 8)
+      r_add = rd64(re + 16)
+      r_sym = (r_info >> 32) & 4294967295
+      r_type = r_info & 4294967295
+      sy = obj + sym_off + r_sym * 24
+      st_name = rd32(sy + 0)
+      s_addr = unit_base + rd64(sy + 8)
+      if st_name > 0:
+         found = symtab_find_disk(scan_buf, obj + str_off + st_name)
+         if found >= 0:
+            s_addr = found
+      p_addr = unit_base + r_off
+      file_pos = 120 + unit_off + r_off
+      # lseek(62) to read -> patch in place -> lseek back -> write
+      syscall(62, fd_out, file_pos, 0)
+      syscall(63, fd_out, pbuf, 8)
+      wlen = apply_reloc_val(pbuf, e_mach, r_type, s_addr + r_add, p_addr)
+      if wlen > 0:
+         syscall(62, fd_out, file_pos, 0)
+         syscall(64, fd_out, pbuf, wlen)
+         store64(st + 80, load64(st + 80) + 1)
+      ri = ri + 1
+   return 0
+
+fun write_elf_header(fd_out, hdr, e_mach, total_sz):
+   i = 0
+   cyc i < 120:
+      store8(hdr + i, 0)
+      i = i + 1
+   vbase = 4194304
+   entry = vbase + 120
+   store8(hdr + 0, 127)
+   store8(hdr + 1, 69)
+   store8(hdr + 2, 76)
+   store8(hdr + 3, 70)
+   store8(hdr + 4, 2)
+   store8(hdr + 5, 1)
+   store8(hdr + 6, 1)
+   wr16(hdr + 16, 2)
+   wr16(hdr + 18, e_mach)
+   wr32(hdr + 20, 1)
+   wr64(hdr + 24, entry)
+   wr64(hdr + 32, 64)
+   wr16(hdr + 52, 64)
+   wr16(hdr + 54, 56)
+   wr16(hdr + 56, 1)
+   wr32(hdr + 64, 1)
+   wr32(hdr + 68, 5)
+   wr64(hdr + 72, 0)
+   wr64(hdr + 80, vbase)
+   wr64(hdr + 88, vbase)
+   wr64(hdr + 96, total_sz)
+   wr64(hdr + 104, total_sz)
+   wr64(hdr + 112, 4096)
+   syscall(62, fd_out, 0, 0)
+   syscall(64, fd_out, hdr, 120)
+   return 0
+
+fun dump_symtab(arena):
+   scan_buf = arena + 32768
+   nbuf = arena + 42272
+   fd = syscall(56, 0 - 100, "symtab.tmp", 0, 0)
+   if fd < 0:
+      say("proar_c_link: cannot open symtab.tmp")
+      return 2
+   total = 0
+   done = 0
+   cyc done == 0:
+      nr = syscall(63, fd, scan_buf, 4032)
+      if nr < 72:
+         done = 1
+      else:
+         cnt = nr / 72
+         i = 0
+         cyc i < cnt:
+            ent = scan_buf + i * 72
+            write_str(1, ent)
+            syscall(64, 1, " addr=", 6)
+            print_u64(nbuf, rd64(ent + 56))
+            syscall(64, 1, " sz=", 4)
+            print_u64(nbuf, rd64(ent + 64))
+            say("")
+            total = total + 1
+            i = i + 1
+   syscall(57, fd)
+   syscall(64, 1, "symbols=", 8)
+   print_u64(nbuf, total)
+   say("")
    return 0
 
 arena = syscall(222, 0, 65536, 3, 34, 0 - 1, 0)
 if arena == 0 or arena == 0 - 1:
    return 1
 
-out = arena + 32768
-gsym = arena + 49152
-st = arena + 57344
-store64(st + 0, arena)
-store64(st + 8, out)
-store64(st + 16, gsym)
-store64(st + 24, 0)
+mode = detect_mode(arena)
+if mode == 2:
+   rc = dump_symtab(arena)
+   syscall(215, arena, 65536)
+   return rc
 
-fd = syscall(56, 0 - 100, "out.o", 0, 0)
-if fd < 0:
-   return 2
-nr = syscall(63, fd, arena, 32768)
-syscall(57, fd)
-if nr < 64:
-   return 3
-
-# Verify ELF64 ET_REL header
-if load8(arena) != 127 or load8(arena + 1) != 69 or load8(arena + 2) != 76 or load8(arena + 3) != 70:
-   return 4
-e_type = rd16(arena + 16)
-e_mach = rd16(arena + 18)
-e_shoff = rd64(arena + 40)
-e_shentsz = rd16(arena + 58)
-e_shnum = rd16(arena + 60)
-if e_type != 1:
-   return 5
-
-# Locate .text (SHT_PROGBITS=1, SHF_EXECINSTR=4), .symtab (2), .strtab (3), .rela.text (4)
-text_off = 0
-text_sz = 0
-sym_off = 0
-sym_sz = 0
-str_off = 0
-rela_off = 0
-rela_sz = 0
-
-si = 0
-cyc si < e_shnum:
-   sh = arena + e_shoff + si * e_shentsz
-   sh_type = rd32(sh + 4)
-   sh_flags = rd64(sh + 8)
-   sh_off = rd64(sh + 24)
-   sh_size = rd64(sh + 32)
-   if sh_type == 1 and (sh_flags & 4) != 0 and text_sz == 0:
-      text_off = sh_off
-      text_sz = sh_size
-   if sh_type == 2:
-      sym_off = sh_off
-      sym_sz = sh_size
-   if sh_type == 3 and str_off == 0 and si != rd16(arena + 62):
-      str_off = sh_off
-   if sh_type == 4:
-      rela_off = sh_off
-      rela_sz = sh_size
-   si = si + 1
-
-if text_sz == 0:
-   return 6
-
-vbase = 4194304
-entry = vbase + 120
-
-# Copy .text into output ELF64 ET_EXEC image (header at 0..120)
+st = arena + 42496
 i = 0
-cyc i < 120:
-   store8(out + i, 0)
+cyc i < 128:
+   store8(st + i, 0)
    i = i + 1
-store8(out + 0, 127)
-store8(out + 1, 69)
-store8(out + 2, 76)
-store8(out + 3, 70)
-store8(out + 4, 2)
-store8(out + 5, 1)
-store8(out + 6, 1)
-wr16(out + 16, 2)
-wr16(out + 18, e_mach)
-wr32(out + 20, 1)
-wr64(out + 24, entry)
-wr64(out + 32, 64)
-wr16(out + 52, 64)
-wr16(out + 54, 56)
-wr16(out + 56, 1)
+hdr = arena + 40960
+nbuf = arena + 42272
 
-# PT_LOAD segment header at out + 64
-total_sz = 120 + text_sz
-wr32(out + 64, 1)
-wr32(out + 68, 5)
-wr64(out + 72, 0)
-wr64(out + 80, vbase)
-wr64(out + 88, vbase)
-wr64(out + 96, total_sz)
-wr64(out + 104, total_sz)
-wr64(out + 112, 4096)
-
-ti = 0
-cyc ti < text_sz:
-   store8(out + 120 + ti, load8(arena + text_off + ti))
-   ti = ti + 1
-
-# Pass 1: collect global symbol table from .symtab
-if sym_sz > 0 and str_off > 0:
-   n_sym = sym_sz / 24
-   k = 0
-   cyc k < n_sym:
-      sy = arena + sym_off + k * 24
-      st_name = rd32(sy + 0)
-      st_val = rd64(sy + 8)
-      if st_name > 0:
-         gsym_add(st, arena + str_off + st_name, entry + st_val)
-      k = k + 1
-
-# Pass 2: apply all .rela.text relocations
-applied = 0
-if rela_sz > 0 and sym_sz > 0:
-   n_rel = rela_sz / 24
-   ri = 0
-   cyc ri < n_rel:
-      re = arena + rela_off + ri * 24
-      r_off = rd64(re + 0)
-      r_info = rd64(re + 8)
-      r_add = rd64(re + 16)
-      r_sym = (r_info >> 32) & 4294967295
-      r_type = r_info & 4294967295
-      sy = arena + sym_off + r_sym * 24
-      st_name = rd32(sy + 0)
-      s_addr = entry + rd64(sy + 8)
-      if st_name > 0:
-         found = gsym_find(st, arena + str_off + st_name)
-         if found >= 0:
-            s_addr = found
-      p_addr = entry + r_off
-      if apply_reloc(out + 120, e_mach, r_off, r_type, s_addr + r_add, p_addr) == 1:
-         applied = applied + 1
-      ri = ri + 1
-
-fd_out = syscall(56, 0 - 100, "linked.bin.part", 577, 493)
+# Open linked.bin.part read/write (O_RDWR|O_CREAT|O_TRUNC = 578) + symtab.tmp
+fd_out = syscall(56, 0 - 100, "linked.bin.part", 578, 493)
 if fd_out < 0:
+   syscall(215, arena, 65536)
    return 7
-nw = syscall(64, fd_out, out, total_sz)
+fd_sym = syscall(56, 0 - 100, "symtab.tmp", 577, 420)
+if fd_sym < 0:
+   syscall(57, fd_out)
+   syscall(215, arena, 65536)
+   return 7
+
+# Reserve 120 B ELF64 ET_EXEC header
+write_elf_header(fd_out, hdr, 183, 120)
+
+if mode == 0:
+   # Single-object default mode: out.o
+   tsz = pass1_unit("out.o", arena, st, fd_out, fd_sym)
+   syscall(57, fd_sym)
+   if tsz < 0:
+      syscall(57, fd_out)
+      syscall(215, arena, 65536)
+      return 2
+   pass2_unit("out.o", arena, st, fd_out, 0)
+else:
+   # Multi-unit streaming mode: read unit paths from units.txt
+   ubuf = arena + 36864
+   path_buf = arena + 41984
+   fd_u = syscall(56, 0 - 100, "units.txt", 0, 0)
+   if fd_u < 0:
+      syscall(57, fd_sym)
+      syscall(57, fd_out)
+      syscall(215, arena, 65536)
+      return 2
+   ulen = syscall(63, fd_u, ubuf, 4095)
+   syscall(57, fd_u)
+   if ulen <= 0:
+      syscall(57, fd_sym)
+      syscall(57, fd_out)
+      syscall(215, arena, 65536)
+      return 3
+   store8(ubuf + ulen, 0)
+   # Pass 1: stream .text + append symtab.tmp
+   p = 0
+   cyc p < ulen:
+      cyc p < ulen and (load8(ubuf + p) == 10 or load8(ubuf + p) == 13 or load8(ubuf + p) == 32):
+         p = p + 1
+      if p < ulen:
+         k = 0
+         cyc p < ulen and load8(ubuf + p) != 10 and load8(ubuf + p) != 13 and k < 250:
+            store8(path_buf + k, load8(ubuf + p))
+            k = k + 1
+            p = p + 1
+         store8(path_buf + k, 0)
+         if k > 0:
+            pass1_unit(path_buf, arena, st, fd_out, fd_sym)
+   syscall(57, fd_sym)
+   # Pass 2: walk units again & lseek-patch relocations from symtab.tmp
+   p = 0
+   run_off = 0
+   cyc p < ulen:
+      cyc p < ulen and (load8(ubuf + p) == 10 or load8(ubuf + p) == 13 or load8(ubuf + p) == 32):
+         p = p + 1
+      if p < ulen:
+         k = 0
+         cyc p < ulen and load8(ubuf + p) != 10 and load8(ubuf + p) != 13 and k < 250:
+            store8(path_buf + k, load8(ubuf + p))
+            k = k + 1
+            p = p + 1
+         store8(path_buf + k, 0)
+         if k > 0:
+            nr2 = read_one_obj(path_buf, arena)
+            tsz2 = 0
+            if nr2 >= 64 and load_obj_sections(arena, st) == 1:
+               tsz2 = load64(st + 16)
+            pass2_unit(path_buf, arena, st, fd_out, run_off)
+            run_off = run_off + tsz2
+
+total_sz = 120 + load64(st + 72)
+e_mach_final = load64(st + 64)
+if e_mach_final == 0:
+   e_mach_final = 183
+write_elf_header(fd_out, hdr, e_mach_final, total_sz)
 syscall(57, fd_out)
-if nw != total_sz:
-   return 8
+
 rc = syscall(38, 0 - 100, "linked.bin.part", 0 - 100, "linked.bin")
 if rc < 0:
+   syscall(215, arena, 65536)
    return 9
 
+say("P-Roar Pillar 5D 2-pass link OK")
+syscall(64, 1, "syms=", 5)
+print_u64(nbuf, load64(st + 88))
+syscall(64, 1, " relocs=", 8)
+print_u64(nbuf, load64(st + 80))
+syscall(64, 1, " bytes=", 7)
+print_u64(nbuf, total_sz)
+say("")
 syscall(215, arena, 65536)
-say("P-Roar Part E-Link ELF64 reloc OK")
 return 0
