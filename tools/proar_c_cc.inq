@@ -218,51 +218,44 @@ fun parse_int_lit(st):
    return val
 
 fun macro_add(st, nptr, nlen, val):
-   if nlen <= 0:
-      return 0
-   if nlen > 23:
-      if nlen > 55:
-         return 0
-      ar = load64(st + 0)
-      lc = load64(ar + 128784)
-      if lc >= 32:
-         return 0
-      lbase = ar + 128792 + lc * 64
-      copy_z(lbase, nptr, nlen)
-      store64(lbase + 56, val)
-      store64(ar + 128784, lc + 1)
+   if nlen <= 0 or nlen > 55:
       return 0
    mc = load64(st + 160)
-   if mc >= 128:
+   if nlen <= 23 and mc < 128:
+      base = load64(st + 152) + mc * 32
+      copy_z(base, nptr, nlen)
+      store64(base + 24, val)
+      store64(st + 160, mc + 1)
       return 0
-   base = load64(st + 152) + mc * 32
-   copy_z(base, nptr, nlen)
-   store64(base + 24, val)
-   store64(st + 160, mc + 1)
+   ar = load64(st + 0)
+   lc = load64(ar + 131072)
+   if lc >= 512:
+      return 0
+   lbase = ar + 131080 + lc * 64
+   copy_z(lbase, nptr, nlen)
+   store64(lbase + 56, val)
+   store64(ar + 131072, lc + 1)
    return 0
 
 fun macro_find(st, nptr, nlen):
-   if nlen <= 0:
+   if nlen <= 0 or nlen > 55:
       return 0
-   if nlen > 23:
-      if nlen > 55:
-         return 0
-      ar = load64(st + 0)
-      lc = load64(ar + 128784)
+   if nlen <= 23:
+      mp = load64(st + 152)
+      mc = load64(st + 160)
       i = 0
-      cyc i < lc:
-         lbase = ar + 128792 + i * 64
-         if eq_z(lbase, nptr, nlen):
-            return lbase + 56
+      cyc i < mc:
+         base = mp + i * 32
+         if eq_z(base, nptr, nlen):
+            return base + 24
          i = i + 1
-      return 0
-   mp = load64(st + 152)
-   mc = load64(st + 160)
+   ar = load64(st + 0)
+   lc = load64(ar + 131072)
    i = 0
-   cyc i < mc:
-      base = mp + i * 32
-      if eq_z(base, nptr, nlen):
-         return base + 24
+   cyc i < lc:
+      lbase = ar + 131080 + i * 64
+      if eq_z(lbase, nptr, nlen):
+         return lbase + 56
       i = i + 1
    return 0
 
@@ -1657,14 +1650,30 @@ fun c_stmt(st):
          if foff < 0:
             foff = 0
          skip_ws(st)
-         if peek(st) == 61:
-            adv(st)
-         emit_load_slot(st, slot)
-         c_cmp(st)
-         emit_pop(st, 0)
-         emit_pop(st, 1)
-         emit_insn(st, 2432696361 | ((foff & 4095) << 10))
-         emit_insn(st, 4177527072)
+         a0 = peek(st)
+         a1 = peek_at(st, 1)
+         if (a0 == 43 or a0 == 45 or a0 == 38 or a0 == 124 or a0 == 94) and a1 == 61:
+            store64(st + 16, load64(st + 16) + 2)
+            emit_load_slot(st, slot)
+            emit_pop(st, 9)
+            emit_insn(st, 2432696361 | ((foff & 4095) << 10))
+            emit_push(st, 9)
+            emit_insn(st, 4181721376)
+            emit_push(st, 0)
+            c_cmp(st)
+            emit_bin_alu(st, a0)
+            emit_pop(st, 0)
+            emit_pop(st, 9)
+            emit_insn(st, 4177527072)
+         else:
+            if a0 == 61:
+               adv(st)
+            emit_load_slot(st, slot)
+            c_cmp(st)
+            emit_pop(st, 0)
+            emit_pop(st, 1)
+            emit_insn(st, 2432696361 | ((foff & 4095) << 10))
+            emit_insn(st, 4177527072)
          skip_ws(st)
          if peek(st) == 59:
             adv(st)
@@ -1681,12 +1690,26 @@ fun c_stmt(st):
          if foff < 0:
             foff = 0
          skip_ws(st)
-         if peek(st) == 61:
-            adv(st)
-         c_cmp(st)
-         emit_pop(st, 0)
-         emit_lea_disp(st, 9, 0 - (slot * 8) + foff)
-         emit_insn(st, 4177527072)
+         a0 = peek(st)
+         a1 = peek_at(st, 1)
+         if (a0 == 43 or a0 == 45 or a0 == 38 or a0 == 124 or a0 == 94) and a1 == 61:
+            store64(st + 16, load64(st + 16) + 2)
+            emit_lea_disp(st, 9, 0 - (slot * 8) + foff)
+            emit_push(st, 9)
+            emit_insn(st, 4181721376)
+            emit_push(st, 0)
+            c_cmp(st)
+            emit_bin_alu(st, a0)
+            emit_pop(st, 0)
+            emit_pop(st, 9)
+            emit_insn(st, 4177527072)
+         else:
+            if a0 == 61:
+               adv(st)
+            c_cmp(st)
+            emit_pop(st, 0)
+            emit_lea_disp(st, 9, 0 - (slot * 8) + foff)
+            emit_insn(st, 4177527072)
          skip_ws(st)
          if peek(st) == 59:
             adv(st)
@@ -2004,7 +2027,7 @@ fun c_func(st):
       syscall(64, fdt, load64(st + 24) + foff, fend - foff)
    return 0
 
-arena = syscall(222, 0, 131072, 3, 34, 0 - 1, 0)
+arena = syscall(222, 0, 262144, 3, 34, 0 - 1, 0)
 if arena == 0:
    return 1
 st = arena + 102656
@@ -2114,6 +2137,6 @@ if fd_dbg >= 0:
    syscall(64, fd_dbg, load64(st + 168), fc * 32)
    syscall(57, fd_dbg)
 dump_rels_tmp(st)
-syscall(215, arena, 131072)
+syscall(215, arena, 262144)
 say("P-Roar C-bridge V10 AArch64 OK")
 return 0
