@@ -30,7 +30,7 @@ jobs:
           INQ="${RUNNER_TEMP}/inquisition"
           chmod +x "$INQ"
           mkdir -p out
-          for tool in inq_imgbuild proar_pp proar_abi_a64 proar_cc proar_ld proar_sec proar_graph proar_mkparse proar_sepolicy_check proar_pcache; do
+          for tool in inq_imgbuild proar_pp proar_abi_a64 proar_cc proar_ld proar_sec proar_graph proar_mkparse proar_sepolicy_check proar_pcache proar_cxx; do
             echo "=== Emitting out/${tool}-arm64 ==="
             "$INQ" --emit-arm64 "tools/${tool}.inq" "out/${tool}-arm64"
             test -s "out/${tool}-arm64"
