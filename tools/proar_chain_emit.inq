@@ -1,0 +1,314 @@
+# Apache License 2.0 - copied from Inquisition-language/bootstrap/p_roar_chain_emit_arm64.inq
+# P-Roar Chain-Emit V4-ARM64 (pure Inquisition, 128 KiB flat arena, Termux/aarch64 syscalls)
+# Finalizes chain_state.bin + chain_{text,rodata,data,syms,rels}.bin into
+# a runnable ELF64 ET_EXEC binary 'chain_linked.bin' atomically (.part -> renameat).
+# Uses state struct st to stay far below the 64-local x86_64 codegen limit.
+
+fun rd32(p):
+   return load8(p) + load8(p + 1) * 256 + load8(p + 2) * 65536 + load8(p + 3) * 16777216
+
+fun rd64(p):
+   return rd32(p) + rd32(p + 4) * 4294967296
+
+fun wr16(p, v):
+   store8(p, v & 255)
+   store8(p + 1, (v >> 8) & 255)
+   return 0
+
+fun wr32(p, v):
+   store8(p, v & 255)
+   store8(p + 1, (v >> 8) & 255)
+   store8(p + 2, (v >> 16) & 255)
+   store8(p + 3, (v >> 24) & 255)
+   return 0
+
+fun wr64(p, v):
+   wr32(p, v & 4294967295)
+   wr32(p + 4, (v >> 32) & 4294967295)
+   return 0
+
+fun zero_mem(dst, n):
+   i = 0
+   cyc i < n:
+      store8(dst + i, 0)
+      i = i + 1
+   return 0
+
+fun zeq(a, b):
+   i = 0
+   cyc i < 47:
+      ca = load8(a + i)
+      cb = load8(b + i)
+      if ca != cb:
+         return 0
+      if ca == 0:
+         return 1
+      i = i + 1
+   return 1
+
+fun stream_append(fd_dst, path, expected_sz, cbuf):
+   if expected_sz <= 0:
+      return 0
+   fd_s = syscall(56, 0 - 100, path, 0, 0)
+   if fd_s < 0:
+      return 0 - 1
+   rem = expected_sz
+   cyc rem > 0:
+      want = 49152
+      if rem < want:
+         want = rem
+      nr = syscall(63, fd_s, cbuf, want)
+      if nr <= 0:
+         syscall(57, fd_s)
+         return 0 - 2
+      nw = syscall(64, fd_dst, cbuf, nr)
+      if nw != nr:
+         syscall(57, fd_s)
+         return 0 - 3
+      rem = rem - nr
+   syscall(57, fd_s)
+   return expected_sz
+
+fun find_sym(fd_sym, sym_sz, symbuf, target_name):
+   syscall(62, fd_sym, 0, 0)
+   n = sym_sz / 64
+   i = 0
+   cyc i < n:
+      if syscall(63, fd_sym, symbuf, 64) != 64:
+         return 0 - 1
+      if zeq(symbuf, target_name) == 1:
+         return i
+      i = i + 1
+   return 0 - 1
+
+fun apply_reloc(buf, e_mach, r_type, SA, P):
+   if e_mach == 62:
+      if r_type == 1:
+         wr64(buf, SA)
+         return 8
+      if r_type == 2 or r_type == 4:
+         wr32(buf, (SA) - P)
+         return 4
+      if r_type == 10 or r_type == 11:
+         wr32(buf, SA)
+         return 4
+      return 0
+   if e_mach == 183:
+      if r_type == 257:
+         wr64(buf, SA)
+         return 8
+      if r_type == 282 or r_type == 283:
+         insn = rd32(buf)
+         imm26 = (((SA) - P) >> 2) & 67108863
+         wr32(buf, (insn & 4227858432) | imm26)
+         return 4
+      if r_type == 275:
+         insn = rd32(buf)
+         pg_s = (SA) & (0 - 4096)
+         pg_p = P & (0 - 4096)
+         imm21 = ((pg_s - pg_p) >> 12) & 2097151
+         lo2 = imm21 & 3
+         hi19 = (imm21 >> 2) & 524287
+         wr32(buf, (insn & 2667577375) | (lo2 << 29) | (hi19 << 5))
+         return 4
+      if r_type == 277:
+         insn = rd32(buf)
+         lo12 = (SA) & 4095
+         wr32(buf, (insn & 4290774015) | (lo12 << 10))
+         return 4
+      return 0
+   return 0
+
+fun patch_all(st, fd_sym, fd_out):
+   lsz = load64(st + 104)
+   ssz = load64(st + 96)
+   if fd_sym < 0 or lsz <= 0:
+      return 0
+   fd_rel = syscall(56, 0 - 100, "chain_rels.bin", 0, 0)
+   if fd_rel < 0:
+      return 0
+   relbuf = load64(st + 24)
+   symbuf = load64(st + 16)
+   pbuf = load64(st + 40)
+   vbase = 4194304
+   open_rels = 0
+   n = lsz / 80
+   ri = 0
+   cyc ri < n:
+      if syscall(63, fd_rel, relbuf, 80) == 80:
+         rt = rd32(relbuf + 64)
+         if rt != 0:
+            if find_sym(fd_sym, ssz, symbuf, relbuf) >= 0:
+               ssec = rd64(symbuf + 56)
+               sva = load64(st + 120) + rd64(symbuf + 48)
+               if ssec == 2:
+                  sva = load64(st + 128) + rd64(symbuf + 48)
+               if ssec == 3:
+                  sva = load64(st + 136) + rd64(symbuf + 48)
+               if ssec == 4:
+                  sva = load64(st + 144) + rd64(symbuf + 48)
+               pfoff = 120 + rd64(relbuf + 48)
+               if rd32(relbuf + 72) == 3:
+                  pfoff = load64(st + 112) + rd64(relbuf + 48)
+               syscall(62, fd_out, pfoff, 0)
+               syscall(63, fd_out, pbuf, 8)
+               plen = apply_reloc(pbuf, rd32(relbuf + 68), rt, sva + rd64(relbuf + 56), vbase + pfoff)
+               if plen > 0:
+                  syscall(62, fd_out, pfoff, 0)
+                  syscall(64, fd_out, pbuf, plen)
+               else:
+                  open_rels = open_rels + 1
+            else:
+               open_rels = open_rels + 1
+      ri = ri + 1
+   syscall(57, fd_rel)
+   return open_rels
+
+fun write_hdr(st, entry, filesz, memsz, seg_flags):
+   hdr = load64(st + 0)
+   vbase = 4194304
+   zero_mem(hdr, 120)
+   store8(hdr + 0, 127)
+   store8(hdr + 1, 69)
+   store8(hdr + 2, 76)
+   store8(hdr + 3, 70)
+   store8(hdr + 4, 2)
+   store8(hdr + 5, 1)
+   store8(hdr + 6, 1)
+   wr16(hdr + 16, 2)
+   wr16(hdr + 18, load64(st + 56))
+   wr32(hdr + 20, 1)
+   wr64(hdr + 24, entry)
+   wr64(hdr + 32, 64)
+   wr16(hdr + 52, 64)
+   wr16(hdr + 54, 56)
+   wr16(hdr + 56, 1)
+   wr32(hdr + 64, 1)
+   wr32(hdr + 68, seg_flags)
+   wr64(hdr + 72, 0)
+   wr64(hdr + 80, vbase)
+   wr64(hdr + 88, vbase)
+   wr64(hdr + 96, filesz)
+   wr64(hdr + 104, memsz)
+   wr64(hdr + 112, 4096)
+   return 0
+
+fun run_emit(st):
+   sbuf = load64(st + 32)
+   fd_st = syscall(56, 0 - 100, "chain_state.bin", 0, 0)
+   if fd_st < 0:
+      say("ERR: missing chain_state.bin")
+      return 2
+   if syscall(63, fd_st, sbuf, 56) != 56 or rd32(sbuf + 0) != 1280197200:
+      syscall(57, fd_st)
+      say("ERR: bad chain_state.bin")
+      return 3
+   syscall(57, fd_st)
+
+   store64(st + 56, rd32(sbuf + 4))
+   store64(st + 64, rd64(sbuf + 8))
+   store64(st + 72, rd64(sbuf + 16))
+   store64(st + 80, rd64(sbuf + 24))
+   store64(st + 88, rd64(sbuf + 32))
+   store64(st + 96, rd64(sbuf + 40))
+   store64(st + 104, rd64(sbuf + 48))
+
+   vbase = 4194304
+   dat_foff = 120 + load64(st + 64) + load64(st + 72)
+   filesz = dat_foff + load64(st + 80)
+   memsz = filesz + load64(st + 88)
+   store64(st + 112, dat_foff)
+   store64(st + 120, vbase + 120)
+   store64(st + 128, vbase + 120 + load64(st + 64))
+   store64(st + 136, vbase + dat_foff)
+   store64(st + 144, vbase + filesz)
+
+   seg_flags = 5
+   if load64(st + 80) > 0 or load64(st + 88) > 0:
+      seg_flags = 7
+
+   use_stub = 0
+   main_va = load64(st + 120)
+   entry = load64(st + 120)
+   fd_sym = syscall(56, 0 - 100, "chain_syms.bin", 0, 0)
+   if fd_sym >= 0 and load64(st + 96) > 0:
+      idx = find_sym(fd_sym, load64(st + 96), load64(st + 16), "_start")
+      if idx >= 0:
+         entry = load64(st + 120) + rd64(load64(st + 16) + 48)
+      else:
+         idx = find_sym(fd_sym, load64(st + 96), load64(st + 16), "main")
+         if idx >= 0:
+            main_va = load64(st + 120) + rd64(load64(st + 16) + 48)
+            if load64(st + 56) == 62:
+               use_stub = 1
+               entry = vbase + filesz
+               filesz = filesz + 15
+               memsz = memsz + 15
+            else:
+               if load64(st + 56) == 183:
+                  use_stub = 2
+                  entry = vbase + filesz
+                  filesz = filesz + 12
+                  memsz = memsz + 12
+               else:
+                  entry = main_va
+
+   write_hdr(st, entry, filesz, memsz, seg_flags)
+
+   fd_out = syscall(56, 0 - 100, "chain_linked.bin.part", 578, 493)
+   if fd_out < 0:
+      if fd_sym >= 0:
+         syscall(57, fd_sym)
+      return 4
+   syscall(64, fd_out, load64(st + 0), 120)
+   cbuf = load64(st + 8)
+   if stream_append(fd_out, "chain_text.bin", load64(st + 64), cbuf) < 0 or stream_append(fd_out, "chain_rodata.bin", load64(st + 72), cbuf) < 0 or stream_append(fd_out, "chain_data.bin", load64(st + 80), cbuf) < 0:
+      syscall(57, fd_out)
+      if fd_sym >= 0:
+         syscall(57, fd_sym)
+      return 5
+
+   if use_stub == 1:
+      sb = load64(st + 40)
+      store8(sb + 0, 232)
+      wr32(sb + 1, main_va - (entry + 5))
+      store8(sb + 5, 72)
+      store8(sb + 6, 137)
+      store8(sb + 7, 199)
+      store8(sb + 8, 184)
+      wr32(sb + 9, 60)
+      store8(sb + 13, 15)
+      store8(sb + 14, 5)
+      syscall(64, fd_out, sb, 15)
+   if use_stub == 2:
+      sb = load64(st + 40)
+      imm26 = ((main_va - entry) >> 2) & 67108863
+      wr32(sb + 0, 2483027968 | imm26)
+      wr32(sb + 4, 3531606952)
+      wr32(sb + 8, 3556769793)
+      syscall(64, fd_out, sb, 12)
+   open_rels = patch_all(st, fd_sym, fd_out)
+   if fd_sym >= 0:
+      syscall(57, fd_sym)
+   syscall(57, fd_out)
+   syscall(38, 0 - 100, "chain_linked.bin.part", 0 - 100, "chain_linked.bin")
+   if open_rels > 0:
+      say("WARN: unresolved relocations remain")
+      return 20
+   say("P-Roar Chain-Emit V4-ARM64 OK")
+   return 0
+
+arena = syscall(222, 0, 131072, 3, 34, 0 - 1, 0)
+if arena == 0 or arena == 0 - 1:
+   return 1
+st = arena + 49824
+zero_mem(st, 256)
+store64(st + 0, arena)
+store64(st + 8, arena + 256)
+store64(st + 16, arena + 49408)
+store64(st + 24, arena + 49536)
+store64(st + 32, arena + 49664)
+store64(st + 40, arena + 49760)
+rc = run_emit(st)
+syscall(215, arena, 131072)
+return rc
