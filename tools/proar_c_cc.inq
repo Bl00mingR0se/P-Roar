@@ -689,6 +689,9 @@ fun c_atom(st):
    if c == 38:
       adv(st)
       skip_ws(st)
+      if peek(st) == 40:
+         c_atom(st)
+         return 0
       s = load64(st + 16)
       cyc is_alnum(peek(st)):
          adv(st)
@@ -1464,14 +1467,42 @@ fun c_stmt(st):
             if acnt > 1 and load64(st + 64) + acnt - 1 < 120:
                store64(st + 64, load64(st + 64) + acnt - 1)
             skip_ws(st)
+            if peek(st) == 61:
+               adv(st)
+               skip_ws(st)
+               if peek(st) == 123:
+                  adv(st)
+                  bd = 1
+                  cyc bd > 0 and peek(st) != 0:
+                     if peek(st) == 123:
+                        bd = bd + 1
+                     else:
+                        if peek(st) == 125:
+                           bd = bd - 1
+                     adv(st)
+               else:
+                  c_cmp(st)
+            skip_ws(st)
             if peek(st) == 59:
                adv(st)
             return 0
          if peek(st) == 61:
             adv(st)
-            c_cmp(st)
-            slot = sym_find(st, vptr, vlen)
-            emit_store_slot(st, slot)
+            skip_ws(st)
+            if peek(st) == 123:
+               adv(st)
+               bd = 1
+               cyc bd > 0 and peek(st) != 0:
+                  if peek(st) == 123:
+                     bd = bd + 1
+                  else:
+                     if peek(st) == 125:
+                        bd = bd - 1
+                  adv(st)
+            else:
+               c_cmp(st)
+               slot = sym_find(st, vptr, vlen)
+               emit_store_slot(st, slot)
          cyc peek(st) == 44:
             adv(st)
             skip_ws(st)
