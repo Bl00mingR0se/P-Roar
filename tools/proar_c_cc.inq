@@ -897,19 +897,21 @@ fun is_c_type(p, n):
 fun td_add(st, nptr, nlen):
    if nlen <= 0 or nlen > 31:
       return 0
-   cnt = load64(st + 264)
+   ar = load64(st + 0)
+   cnt = load64(ar + 124672)
    if cnt >= 64:
       return 0
-   base = load64(st + 256)
+   base = ar + 124680
    copy_z(base + cnt * 32, nptr, nlen)
-   store64(st + 264, cnt + 1)
+   store64(ar + 124672, cnt + 1)
    return 1
 
 fun td_find(st, nptr, nlen):
    if nlen <= 0 or nlen > 31:
       return 0
-   base = load64(st + 256)
-   cnt = load64(st + 264)
+   ar = load64(st + 0)
+   base = ar + 124680
+   cnt = load64(ar + 124672)
    i = 0
    cyc i < cnt:
       if eq_z(base + i * 32, nptr, nlen):
@@ -1740,8 +1742,7 @@ store64(st + 224, 0)
 store64(st + 232, arena + 119552)
 store64(st + 240, 0)
 store64(st + 248, 0 - 1)
-store64(st + 256, arena + 124672)
-store64(st + 264, 0)
+store64(arena + 124672, 0)
 fd_lay = syscall(56, 0 - 100, "layout.tmp", 0, 0)
 if fd_lay >= 0:
    ln = syscall(63, fd_lay, arena + 119552, 8)
