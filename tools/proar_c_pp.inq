@@ -119,14 +119,14 @@ fun mac_find(st, nptr, nlen):
    mc = load64(st + 40)
    i = 0
    cyc i < mc:
-      base = mp + i * 128
+      base = mp + i * 512
       if load8(base) != 0 and eq_z(base, nptr, nlen):
          return base
       i = i + 1
    return 0
 
 fun mac_set(st, nptr, nlen, vptr, vlen):
-   if nlen > 31 or vlen > 95:
+   if nlen > 31 or vlen > 479:
       return 0
    ex = mac_find(st, nptr, nlen)
    if ex > 0:
@@ -135,7 +135,7 @@ fun mac_set(st, nptr, nlen, vptr, vlen):
    mc = load64(st + 40)
    if mc >= 128:
       return 0
-   base = load64(st + 32) + mc * 128
+   base = load64(st + 32) + mc * 512
    copy_z(base, nptr, nlen)
    copy_z(base + 32, vptr, vlen)
    store64(st + 40, mc + 1)
@@ -298,7 +298,7 @@ fun handle_dir(st):
          nptr = src + load64(st + 80)
          if load64(st + 8) < n and load8(src + load64(st + 8)) == 40:
             store64(st + 8, load64(st + 8) + 1)
-            pbuf = load64(st + 48) + 256
+            pbuf = load64(st + 0) + 295424
             pl = 0
             store8(pbuf + pl, 1)
             pl = pl + 1
@@ -315,7 +315,7 @@ fun handle_dir(st):
             pl = pl + 1
             bs = load64(st + 8)
             bp = bs
-            cyc bp < n and load8(src + bp) != 10 and load8(src + bp) != 13 and pl < 94:
+            cyc bp < n and load8(src + bp) != 10 and load8(src + bp) != 13 and pl < 478:
                if load8(src + bp) == 92 and bp + 1 < n and (load8(src + bp + 1) == 10 or load8(src + bp + 1) == 13):
                   bp = bp + 2
                   if bp < n and load8(src + bp) == 10 and load8(src + bp - 1) == 13:
@@ -402,7 +402,7 @@ fun handle_dir(st):
    skip_eol(st)
    return 0
 
-arena = syscall(222, 0, 262144, 3, 34, 0 - 1, 0)
+arena = syscall(222, 0, 327680, 3, 34, 0 - 1, 0)
 if arena == 0:
    return 1
 st = arena + 213504
@@ -410,7 +410,7 @@ store64(st + 0, arena)
 store64(st + 8, 0)
 store64(st + 16, arena + 98304)
 store64(st + 24, 0)
-store64(st + 32, arena + 196608)
+store64(st + 32, arena + 229376)
 store64(st + 40, 0)
 store64(st + 48, arena + 212992)
 store64(st + 56, 0)
@@ -604,6 +604,6 @@ rc = syscall(38, 0 - 100, "stage_a.i.part", 0 - 100, "stage_a.i")
 if rc < 0:
    return 7
 
-syscall(215, arena, 262144)
+syscall(215, arena, 327680)
 say("P-Roar Part A V8 GNU-C+pp-inc OK")
 return 0
