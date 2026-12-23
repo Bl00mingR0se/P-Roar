@@ -1,5 +1,5 @@
 # Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
-# tools/proar_soong.inq v2.1 - Phoenix Soong (P-Soong)
+# tools/proar_soong.inq v2.2 - Phoenix Soong (P-Soong)
 # Zero-GC JSON-like Android.bp -> build.ninja compiler driver (AArch64)
 # Flat 1 MiB mmap arena | Zero libc | Zero heap | Zero GC | Zero recursion
 # Features:
@@ -234,6 +234,8 @@ fun read_cmdline(cmdbuf, tbl):
 #   9216   .. 271359 : srcbuf (262144 B, reads Android.bp up to 256 KiB)
 #   271360 .. 402431 : vtab (128 vars x 1024 B: name[64], vals[960])
 #   402432 .. 926719 : mtab (256 modules x 2048 B)
+#   926720 .. 959487 : ttab (256 modules x 128 B genrule tools)
+#   959488 .. 963583 : subdirs scratch (sub_list, sub_path, root_dir)
 #     module layout (2048 B stride):
 #       +0    type[48]
 #       +48   name[80]
@@ -504,6 +506,14 @@ fun bp_apply_field(src, slen, state, vtab, mp, key):
       store64(state + 40, 0)
       bp_read_list_or_val(src, slen, state, vtab, mp + 1600, 126)
       return 0
+   if str_eq(key, "tools") == 1:
+      tp = load64(state + 48)
+      if tp != 0:
+         store64(state + 40, 0)
+         bp_read_list_or_val(src, slen, state, vtab, tp, 126)
+      else:
+         bp_skip_value(src, slen, state, tok)
+      return 0
    if str_eq(key, "cmd") == 1:
       vt2 = bp_next_tok(src, slen, state, tok)
       if vt2 == 2:
@@ -659,21 +669,95 @@ fun resolve_overrides(mtab, mcnt, tmp, tmp2):
       i = i + 1
    return 0
 
-fun parse_bp_file(path, arena):
+fun extract_dir(path, dst, max_len):
+   last_slash = 0 - 1
+   i = 0
+   cyc load8(path + i) != 0:
+      if load8(path + i) == 47:
+         last_slash = i
+      i = i + 1
+   if last_slash < 0:
+      store8(dst, 0)
+      return 0
+   j = 0
+   cyc j <= last_slash and j < max_len:
+      store8(dst + j, load8(path + j))
+      j = j + 1
+   store8(dst + j, 0)
+   return j
+
+fun has_star(s):
+   i = 0
+   cyc load8(s + i) != 0:
+      if load8(s + i) == 42:
+         return 1
+      i = i + 1
+   return 0
+
+fun str_starts_at(s, pos, pat):
+   i = 0
+   cyc load8(pat + i) != 0:
+      if load8(s + pos + i) != load8(pat + i):
+         return 0
+      i = i + 1
+   return 1
+
+fun write_genrule_cmd(fd, cmd, tools):
+   i = 0
+   cyc load8(cmd + i) != 0:
+      if load8(cmd + i) == 36 and load8(cmd + i + 1) == 40:
+         if str_starts_at(cmd, i + 2, "in)") == 1:
+            syscall(64, fd, "$in", 3)
+            i = i + 5
+         else:
+            if str_starts_at(cmd, i + 2, "out)") == 1:
+               syscall(64, fd, "$out", 4)
+               i = i + 6
+            else:
+               if str_starts_at(cmd, i + 2, "location)") == 1:
+                  p = 0
+                  cyc load8(tools + p) == 32:
+                     p = p + 1
+                  n = 0
+                  cyc load8(tools + p + n) != 0 and load8(tools + p + n) != 32:
+                     n = n + 1
+                  if n > 0:
+                     syscall(64, fd, tools + p, n)
+                  i = i + 11
+               else:
+                  if str_starts_at(cmd, i + 2, "location ") == 1:
+                     k = i + 11
+                     cyc load8(cmd + k) == 32:
+                        k = k + 1
+                     start = k
+                     cyc load8(cmd + k) != 0 and load8(cmd + k) != 41:
+                        k = k + 1
+                     if k > start:
+                        syscall(64, fd, cmd + start, k - start)
+                     if load8(cmd + k) == 41:
+                        i = k + 1
+                     else:
+                        i = k
+                  else:
+                     syscall(64, fd, cmd + i, 1)
+                     i = i + 1
+      else:
+         syscall(64, fd, cmd + i, 1)
+         i = i + 1
+   return 0
+
+fun parse_one_bp(path, arena):
    state = arena + 4864
    src = arena + 9216
    vtab = arena + 271360
    mtab = arena + 402432
+   ttab = arena + 926720
    tok = state + 256
    tmp = state + 896
-   tmp2 = state + 1408
-   store64(state + 0, 0)
-   store64(state + 8, 0)
    store64(state + 16, 0)
    store64(state + 24, 0)
    fd = syscall(56, 0 - 100, path, 0, 0)
    if fd < 0:
-      say("proar_soong: open failed")
       return 2
    total = 0
    rd = 0
@@ -702,6 +786,9 @@ fun parse_bp_file(path, arena):
                mcnt = load64(state + 0)
                if mcnt < 256:
                   mp = mtab + mcnt * 2048
+                  tp = ttab + mcnt * 128
+                  store8(tp, 0)
+                  store64(state + 48, tp)
                   copy_cstr(mp + 0, tmp, 46)
                   store8(mp + 48, 0)
                   store8(mp + 128, 0)
@@ -710,10 +797,12 @@ fun parse_bp_file(path, arena):
                   store8(mp + 1344, 0)
                   store8(mp + 1600, 0)
                   store8(mp + 1728, 0)
+                  store8(mp + 1928, 0)
                   store64(mp + 1920, classify_mod_type(tmp))
                   bp_parse_props(src, total, state, vtab, mp)
                   store64(state + 0, mcnt + 1)
                else:
+                  store64(state + 48, 0)
                   bp_skip_value(src, total, state, tok)
             else:
                if (nt == 3 and load8(tok) == 61) or nt == 4:
@@ -723,6 +812,47 @@ fun parse_bp_file(path, arena):
                         store8(vp, 0)
                      store64(state + 40, 0)
                      bp_read_list_or_val(src, total, state, vtab, vp, 958)
+   return 0
+
+fun parse_bp_file(path, arena):
+   state = arena + 4864
+   vtab = arena + 271360
+   mtab = arena + 402432
+   tmp = state + 896
+   tmp2 = state + 1408
+   sub_list = arena + 959488
+   sub_path = arena + 960512
+   root_dir = arena + 961536
+   store64(state + 0, 0)
+   store64(state + 8, 0)
+   store64(state + 48, 0)
+   rc = parse_one_bp(path, arena)
+   if rc != 0:
+      say("proar_soong: open failed")
+      return rc
+   extract_dir(path, root_dir, 500)
+   sv = var_find(vtab, load64(state + 8), "subdirs")
+   if sv != 0 and load8(sv) != 0:
+      copy_cstr(sub_list, sv, 958)
+      p = 0
+      sd = 0
+      cyc sd == 0:
+         cyc load8(sub_list + p) == 32:
+            p = p + 1
+         if load8(sub_list + p) == 0:
+            sd = 1
+         else:
+            ti = 0
+            cyc load8(sub_list + p) != 0 and load8(sub_list + p) != 32 and ti < 240:
+               store8(tmp + ti, load8(sub_list + p))
+               ti = ti + 1
+               p = p + 1
+            store8(tmp + ti, 0)
+            if has_star(tmp) == 0:
+               copy_cstr(sub_path, root_dir, 500)
+               append_raw(sub_path, 900, tmp)
+               append_raw(sub_path, 900, "/Android.bp")
+               parse_one_bp(sub_path, arena)
    resolve_overrides(mtab, load64(state + 0), tmp, tmp2)
    return 0
 
@@ -740,7 +870,7 @@ fun emit_ninja_out(out_path, arena):
    qt = arena + 5001
    store8(nl, 10)
    store8(qt, 34)
-   write_str(fd, "# Generated by Phoenix Soong (P-Soong v2.1) -> proar_ninja v4.1")
+   write_str(fd, "# Generated by Phoenix Soong (P-Soong v2.2) -> proar_ninja v4.1")
    syscall(64, fd, nl, 1)
    write_str(fd, "cflags =")
    syscall(64, fd, nl, 1)
@@ -842,7 +972,7 @@ fun emit_ninja_out(out_path, arena):
             write_str(fd, mp + 48)
             syscall(64, fd, nl, 1)
             write_str(fd, "  command = ")
-            write_str(fd, mp + 1728)
+            write_genrule_cmd(fd, mp + 1728, arena + 926720 + i * 128)
             syscall(64, fd, nl, 1)
             write_str(fd, "build ")
             write_str(fd, mp + 1600)
@@ -889,7 +1019,7 @@ cmd = load64(tbl + 8)
 sp = arena + 5040
 
 if is_cmd_version(cmd, sp) == 1:
-   say("Phoenix Soong (P-Soong) 0.2.1 (Apache-2.0, zero-GC AArch64)")
+   say("Phoenix Soong (P-Soong) 0.2.2 (Apache-2.0, zero-GC AArch64)")
    syscall(215, arena, 1048576)
    return 0
 
