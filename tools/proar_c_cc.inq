@@ -59,6 +59,9 @@ fun emit_mov_imm64(st, rt, v):
    return 0
 
 fun emit_lea_disp(st, rt, disp):
+   if disp < (0 - 4095) or disp > 4095:
+      store64(st + 136, 17)
+      return 0
    r = rt & 31
    if disp < 0:
       pos_d = 0 - disp
@@ -68,13 +71,23 @@ fun emit_lea_disp(st, rt, disp):
    return 0
 
 fun patch_rel32(st, ppos, target):
+   delta = target - ppos
+   if (delta & 3) != 0:
+      store64(st + 136, 18)
+      return 0
    cp = load64(st + 24)
    b3 = load8(cp + ppos + 3)
-   off = (target - ppos) >> 2
+   off = delta >> 2
    top = b3 & 252
    if top == 20 or top == 148:
+      if off < (0 - 33554432) or off > 33554431:
+         store64(st + 136, 18)
+         return 0
       w = (top << 24) | (off & 67108863)
    else:
+      if off < (0 - 262144) or off > 262143:
+         store64(st + 136, 19)
+         return 0
       w = (b3 << 24) | ((off & 524287) << 5)
    store8(cp + ppos, w & 255)
    store8(cp + ppos + 1, (w >> 8) & 255)
