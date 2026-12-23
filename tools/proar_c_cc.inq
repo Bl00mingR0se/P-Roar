@@ -333,13 +333,6 @@ fun emit_save_param(st, idx, slot):
    emit_insn(st, 4177527072 | (idx & 31))
    return 0
 
-fun emit_save_stack_param(st, idx, slot):
-   off_w = 2 + (idx - 8) * 2
-   emit_insn(st, 4181722016 | ((off_w & 4095) << 10) | 9)
-   emit_lea_disp(st, 10, 0 - (slot * 8))
-   emit_insn(st, 4177527104 | 9)
-   return 0
-
 fun dump_rels_tmp(st):
    pp = load64(st + 184)
    pc = load64(st + 192)
@@ -2274,11 +2267,14 @@ fun c_func(st):
    fn_add(st, nptr, nlen, foff)
    emit_prologue(st)
    pi = 0
-   cyc pi < pcount and pi < 8:
-      emit_save_param(st, pi, pi + 1)
-      pi = pi + 1
    cyc pi < pcount:
-      emit_save_stack_param(st, pi, pi + 1)
+      if pi < 8:
+         emit_save_param(st, pi, pi + 1)
+      else:
+         off_w = 2 + (pi - 8) * 2
+         emit_insn(st, 4181722016 | ((off_w & 4095) << 10) | 9)
+         emit_lea_disp(st, 10, 0 - ((pi + 1) * 8))
+         emit_insn(st, 4177527104 | 9)
       pi = pi + 1
    c_stmt(st)
    emit_mov_imm64(st, 0, 0)
@@ -2400,5 +2396,5 @@ if fd_dbg >= 0:
    syscall(57, fd_dbg)
 dump_rels_tmp(st)
 syscall(215, arena, 262144)
-say("P-Roar Pillar 5C AArch64 OK")
+say("P-Roar Pillar 5C v19.1 AArch64 OK")
 return 0
