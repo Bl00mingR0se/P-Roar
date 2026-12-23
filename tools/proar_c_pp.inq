@@ -5,12 +5,12 @@
 # Supports: // and /* */ strip, #define NAME VAL (128 macros),
 #           #undef, #ifdef / #ifndef / #else / #endif (depth 16), #pragma skip
 #
-# Arena layout (131072 bytes):
-#        0 ..  49152 : input source buffer (48 KiB)
-#    49152 ..  98304 : output preprocessed buffer (48 KiB)
-#    98304 .. 114688 : macro table (128 * 128B: name[32], val[96])
-#   114688 .. 115200 : conditional stack (64 * 8B)
-#   115200 .. 115456 : state struct st
+# Arena layout (262144 bytes):
+#        0 ..  98304 : input source buffer (96 KiB)
+#    98304 .. 196608 : output preprocessed buffer (96 KiB)
+#   196608 .. 212992 : macro table (128 * 128B: name[32], val[96])
+#   212992 .. 213504 : conditional stack (64 * 8B)
+#   213504 .. 213760 : state struct st
 
 fun is_alpha(c):
    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
@@ -20,7 +20,7 @@ fun is_alnum(c):
 
 fun out_b(st, b):
    olen = load64(st + 24)
-   if olen >= 49150:
+   if olen >= 98300:
       store64(st + 64, 1)
       return 0
    store8(load64(st + 16) + olen, b & 255)
@@ -221,7 +221,7 @@ fun splice_include(st, hbuf, hn):
    p = load64(st + 8)
    n = load64(st + 72)
    add = hn + 1
-   if n + add >= 49150:
+   if n + add >= 98300:
       return 0
    j = n - 1
    cyc j >= p:
@@ -362,7 +362,7 @@ fun handle_dir(st):
                copy_z(fbuf, src + fs, flen)
                fd_inc = syscall(56, 0 - 100, fbuf, 0, 0)
                if fd_inc >= 0:
-                  hbuf = load64(st + 0) + 115712
+                  hbuf = load64(st + 0) + 214016
                   hn = syscall(63, fd_inc, hbuf, 15000)
                   syscall(57, fd_inc)
                   skip_eol(st)
@@ -391,7 +391,7 @@ fun handle_dir(st):
                      copy_z(fbuf, src + fs, flen)
                      fd_inc = syscall(56, 0 - 100, fbuf, 0, 0)
                   if fd_inc >= 0:
-                     hbuf = load64(st + 0) + 115712
+                     hbuf = load64(st + 0) + 214016
                      hn = syscall(63, fd_inc, hbuf, 15000)
                      syscall(57, fd_inc)
                      skip_eol(st)
@@ -402,17 +402,17 @@ fun handle_dir(st):
    skip_eol(st)
    return 0
 
-arena = syscall(222, 0, 131072, 3, 34, 0 - 1, 0)
+arena = syscall(222, 0, 262144, 3, 34, 0 - 1, 0)
 if arena == 0:
    return 1
-st = arena + 115200
+st = arena + 213504
 store64(st + 0, arena)
 store64(st + 8, 0)
-store64(st + 16, arena + 49152)
+store64(st + 16, arena + 98304)
 store64(st + 24, 0)
-store64(st + 32, arena + 98304)
+store64(st + 32, arena + 196608)
 store64(st + 40, 0)
-store64(st + 48, arena + 114688)
+store64(st + 48, arena + 212992)
 store64(st + 56, 0)
 store64(st + 64, 0)
 store64(st + 72, 0)
@@ -422,7 +422,7 @@ store64(st + 88, 0)
 fd_in = syscall(56, 0 - 100, "in.c", 0, 0)
 if fd_in < 0:
    return 2
-nread = syscall(63, fd_in, arena, 49151)
+nread = syscall(63, fd_in, arena, 98300)
 syscall(57, fd_in)
 if nread < 0:
    return 3
@@ -596,7 +596,7 @@ olen = load64(st + 24)
 fd_out = syscall(56, 0 - 100, "stage_a.i.part", 577, 420)
 if fd_out < 0:
    return 5
-nw = syscall(64, fd_out, arena + 49152, olen)
+nw = syscall(64, fd_out, arena + 98304, olen)
 syscall(57, fd_out)
 if nw != olen:
    return 6
@@ -604,6 +604,6 @@ rc = syscall(38, 0 - 100, "stage_a.i.part", 0 - 100, "stage_a.i")
 if rc < 0:
    return 7
 
-syscall(215, arena, 131072)
+syscall(215, arena, 262144)
 say("P-Roar Part A V8 GNU-C+pp-inc OK")
 return 0
