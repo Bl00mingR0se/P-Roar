@@ -1,0 +1,408 @@
+# Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
+# tools/proar_chunk.inq - Vite-style chunk manifest emitter & two-stage (size + hash) validator
+# Pure Inquisition, single 64 KiB static mmap arena, zero Node.js / zero heap.
+# Pairs directly with proar_pcache (PCACHE01 / PCTAIL01).
+#
+# Arena layout (65536 bytes):
+#       0 .. 16384 : streaming I/O copy buffer (16 KiB)
+#   16384 .. 20480 : cmdline buffer (4 KiB)
+#   20480 .. 20608 : argv ptr table (16 * 8B)
+#   20608 .. 20736 : head/tail scratch buffer (128 B)
+#   20736 .. 20992 : temp number/text buffer (256 B)
+#   20992 .. 25088 : manifest line buffer (4 KiB)
+#   25088 .. 29184 : parsed path buffer (4 KiB)
+#   29184 .. 37376 : manifest read buffer (8 KiB)
+
+fun write_all(fd, buf, len):
+   sent = 0
+   cyc sent < len:
+      n = syscall(64, fd, buf + sent, len - sent)
+      if n <= 0:
+         return sent
+      sent = sent + n
+   return sent
+
+fun pread_all(fd, buf, len, off):
+   got = 0
+   cyc got < len:
+      n = syscall(67, fd, buf + got, len - got, off + got)
+      if n <= 0:
+         return got
+      got = got + n
+   return got
+
+fun cstr_len(p):
+   i = 0
+   cyc load8(p + i) != 0:
+      i = i + 1
+   return i
+
+fun puts_cstr(p):
+   return write_all(1, p, cstr_len(p))
+
+fun put_nl(tmp):
+   store8(tmp, 10)
+   return write_all(1, tmp, 1)
+
+fun str_eq(a, b):
+   i = 0
+   cyc 1 == 1:
+      ca = load8(a + i)
+      cb = load8(b + i)
+      if ca != cb:
+         return 0
+      if ca == 0:
+         return 1
+      i = i + 1
+   return 0
+
+fun parse_uint(p):
+   val = 0
+   i = 0
+   cyc 1 == 1:
+      c = load8(p + i)
+      if c < 48:
+         return val
+      if c > 57:
+         return val
+      val = val * 10 + (c - 48)
+      i = i + 1
+   return val
+
+fun append_bytes(dst, idx, src, len):
+   i = 0
+   cyc i < len:
+      store8(dst + idx + i, load8(src + i))
+      i = i + 1
+   return idx + len
+
+fun append_cstr(dst, idx, s):
+   return append_bytes(dst, idx, s, cstr_len(s))
+
+fun append_uint(dst, idx, val):
+   if val < 0:
+      store8(dst + idx, 45)
+      idx = idx + 1
+      val = 0 - val
+   if val == 0:
+      store8(dst + idx, 48)
+      return idx + 1
+   digits = dst + 2048
+   cnt = 0
+   cyc val > 0:
+      d = val % 10
+      store8(digits + cnt, 48 + d)
+      val = val / 10
+      cnt = cnt + 1
+   cyc cnt > 0:
+      cnt = cnt - 1
+      store8(dst + idx, load8(digits + cnt))
+      idx = idx + 1
+   return idx
+
+fun put_uint(tmp, val):
+   n = append_uint(tmp, 0, val)
+   return write_all(1, tmp, n)
+
+fun rd_u32_le(p):
+   b0 = load8(p)
+   b1 = load8(p + 1)
+   b2 = load8(p + 2)
+   b3 = load8(p + 3)
+   return b0 + (b1 << 8) + (b2 << 16) + (b3 << 24)
+
+fun rd_u64_le(p):
+   lo = rd_u32_le(p)
+   hi = rd_u32_le(p + 4)
+   return lo + (hi << 32)
+
+fun hash_update_buf(acc, buf, len):
+   i = 0
+   cyc i < len:
+      b = load8(buf + i)
+      acc = (acc * 131 + b) % 4294967291
+      i = i + 1
+   return acc
+
+fun magic_eq(buf, expected):
+   i = 0
+   cyc i < 8:
+      if load8(buf + i) != load8(expected + i):
+         return 0
+      i = i + 1
+   return 1
+
+fun read_cmdline(buf, argv_tbl):
+   fd = syscall(56, (0 - 100), "/proc/self/cmdline", 0, 0)
+   if fd < 0:
+      return 0
+   n = syscall(63, fd, buf, 4095)
+   syscall(57, fd)
+   if n <= 0:
+      return 0
+   store8(buf + n, 0)
+   argc = 0
+   i = 0
+   cyc i < n:
+      if argc < 16:
+         store64(argv_tbl + argc * 8, buf + i)
+         argc = argc + 1
+      cyc i < n and load8(buf + i) != 0:
+         i = i + 1
+      i = i + 1
+   return argc
+
+fun open_ro(path):
+   return syscall(56, (0 - 100), path, 0, 0)
+
+fun open_rw_create(path):
+   return syscall(56, (0 - 100), path, 578, 420)
+
+fun file_size(fd):
+   return syscall(62, fd, 0, 2)
+
+fun compute_stream_hash(fd, byte_len, iobuf):
+   acc = 17
+   pos = 0
+   cyc pos < byte_len:
+      want = byte_len - pos
+      if want > 16384:
+         want = 16384
+      got = pread_all(fd, iobuf, want, pos)
+      if got <= 0:
+         return (0 - 1)
+      acc = hash_update_buf(acc, iobuf, got)
+      pos = pos + got
+   return acc
+
+fun inspect_pcache_fd(fd, hdr, iobuf):
+   fsz = file_size(fd)
+   if fsz < 96:
+      return (0 - 1)
+   if pread_all(fd, hdr, 64, 0) != 64:
+      return (0 - 2)
+   if magic_eq(hdr, "PCACHE01") == 0:
+      return (0 - 3)
+   if rd_u32_le(hdr + 8) != 1:
+      return (0 - 4)
+   psz = rd_u64_le(hdr + 16)
+   ecnt = rd_u64_le(hdr + 24)
+   icnt = rd_u64_le(hdr + 32)
+   expected = 64 + psz + ecnt * 16 + icnt * 32 + 32
+   if expected != fsz:
+      return (0 - 5)
+   tail_off = fsz - 32
+   if pread_all(fd, hdr + 64, 32, tail_off) != 32:
+      return (0 - 6)
+   if magic_eq(hdr + 64, "PCTAIL01") == 0:
+      return (0 - 7)
+   if rd_u64_le(hdr + 72) != fsz:
+      return (0 - 8)
+   want_crc = rd_u64_le(hdr + 80)
+   got_crc = compute_stream_hash(fd, tail_off, iobuf)
+   if got_crc < 0 or got_crc != want_crc:
+      return (0 - 9)
+   return 0
+
+fun cmd_manifest(argc, argv_tbl, arena):
+   iobuf = arena
+   hdr = arena + 20608
+   tmp = arena + 20736
+   linebuf = arena + 20992
+   if argc < 4:
+      puts_cstr("usage: proar_chunk manifest <out.pmanifest> <shard1.pcache> [shard2.pcache ...]\n")
+      return 1
+   out_fd = open_rw_create(load64(argv_tbl + 16))
+   if out_fd < 0:
+      puts_cstr("error: cannot create manifest\n")
+      return 2
+   base_off = 0
+   total_bytes = 0
+   idx = 3
+   chunks = 0
+   cyc idx < argc:
+      shard_path = load64(argv_tbl + idx * 8)
+      fd = open_ro(shard_path)
+      if fd < 0:
+         syscall(57, out_fd)
+         puts_cstr("proar_chunk manifest: cannot open shard\n")
+         return 3
+      rc = inspect_pcache_fd(fd, hdr, iobuf)
+      syscall(57, fd)
+      if rc != 0:
+         syscall(57, out_fd)
+         puts_cstr("proar_chunk manifest: BAD SHARD code=")
+         put_uint(tmp, 0 - rc)
+         put_nl(tmp)
+         return 4
+      psz = rd_u64_le(hdr + 16)
+      tbytes = rd_u64_le(hdr + 72)
+      crc = rd_u64_le(hdr + 80)
+      n = 0
+      n = append_cstr(linebuf, n, "chunk ")
+      n = append_uint(linebuf, n, chunks)
+      store8(linebuf + n, 32)
+      n = n + 1
+      n = append_uint(linebuf, n, base_off)
+      store8(linebuf + n, 32)
+      n = append_uint(linebuf, n, psz)
+      store8(linebuf + n, 32)
+      n = append_uint(linebuf, n, tbytes)
+      store8(linebuf + n, 32)
+      n = append_uint(linebuf, n, crc)
+      store8(linebuf + n, 32)
+      n = append_cstr(linebuf, n, shard_path)
+      store8(linebuf + n, 10)
+      n = n + 1
+      write_all(out_fd, linebuf, n)
+      base_off = base_off + psz
+      total_bytes = total_bytes + tbytes
+      chunks = chunks + 1
+      idx = idx + 1
+   syscall(57, out_fd)
+   puts_cstr("proar_chunk manifest: OK chunks=")
+   put_uint(tmp, chunks)
+   puts_cstr(" total_payload=")
+   put_uint(tmp, base_off)
+   puts_cstr(" total_bytes=")
+   put_uint(tmp, total_bytes)
+   put_nl(tmp)
+   return 0
+
+fun advance_ws(buf, pos, end):
+   cyc pos < end and load8(buf + pos) == 32:
+      pos = pos + 1
+   return pos
+
+fun advance_tok_end(buf, pos, end):
+   cyc pos < end and load8(buf + pos) != 32:
+      pos = pos + 1
+   return pos
+
+fun verify_one_line(buf, start, end, arena):
+   iobuf = arena
+   hdr = arena + 20608
+   tmp = arena + 20736
+   pathbuf = arena + 25088
+   if end - start < 10:
+      return 0
+   if load8(buf + start) != 99:
+      return 0
+   # Skip "chunk <idx> <base_off> <payload_size> "
+   p = start
+   k = 0
+   cyc k < 4:
+      p = advance_ws(buf, p, end)
+      p = advance_tok_end(buf, p, end)
+      k = k + 1
+   # Field 4: expected total_bytes (size fast check!)
+   p = advance_ws(buf, p, end)
+   want_size = parse_uint(buf + p)
+   p = advance_tok_end(buf, p, end)
+   # Field 5: expected checksum
+   p = advance_ws(buf, p, end)
+   want_crc = parse_uint(buf + p)
+   p = advance_tok_end(buf, p, end)
+   # Field 6: path
+   p = advance_ws(buf, p, end)
+   plen = end - p
+   if plen <= 0 or plen > 4000:
+      return (0 - 1)
+   append_bytes(pathbuf, 0, buf + p, plen)
+   store8(pathbuf + plen, 0)
+   fd = open_ro(pathbuf)
+   if fd < 0:
+      puts_cstr("MISS_OPEN ")
+      puts_cstr(pathbuf)
+      put_nl(tmp)
+      return (0 - 1)
+   # Stage 1: instant size check via lseek
+   fsz = file_size(fd)
+   if fsz != want_size:
+      syscall(57, fd)
+      puts_cstr("MISS_SIZE ")
+      puts_cstr(pathbuf)
+      put_nl(tmp)
+      return (0 - 2)
+   # Stage 2: streaming checksum validation
+   if fsz < 96 or pread_all(fd, hdr, 32, fsz - 32) != 32:
+      syscall(57, fd)
+      puts_cstr("MISS_HASH ")
+      puts_cstr(pathbuf)
+      put_nl(tmp)
+      return (0 - 3)
+   got_crc = compute_stream_hash(fd, fsz - 32, iobuf)
+   syscall(57, fd)
+   if got_crc < 0 or got_crc != want_crc:
+      puts_cstr("MISS_HASH ")
+      puts_cstr(pathbuf)
+      put_nl(tmp)
+      return (0 - 3)
+   puts_cstr("HIT ")
+   puts_cstr(pathbuf)
+   put_nl(tmp)
+   return 1
+
+fun cmd_verify(argc, argv_tbl, arena):
+   tmp = arena + 20736
+   mbuf = arena + 29184
+   if argc < 3:
+      puts_cstr("usage: proar_chunk verify <manifest.pmanifest>\n")
+      return 1
+   fd = open_ro(load64(argv_tbl + 16))
+   if fd < 0:
+      puts_cstr("error: cannot open manifest\n")
+      return 2
+   mlen = syscall(63, fd, mbuf, 8191)
+   syscall(57, fd)
+   if mlen <= 0:
+      puts_cstr("error: empty manifest\n")
+      return 2
+   hits = 0
+   misses = 0
+   pos = 0
+   cyc pos < mlen:
+      lend = pos
+      cyc lend < mlen and load8(mbuf + lend) != 10:
+         lend = lend + 1
+      rc = verify_one_line(mbuf, pos, lend, arena)
+      if rc == 1:
+         hits = hits + 1
+      else:
+         if rc < 0:
+            misses = misses + 1
+      pos = lend + 1
+   puts_cstr("proar_chunk verify: hits=")
+   put_uint(tmp, hits)
+   puts_cstr(" misses=")
+   put_uint(tmp, misses)
+   put_nl(tmp)
+   if misses > 0:
+      return 3
+   return 0
+
+fun main():
+   arena = syscall(222, 0, 65536, 3, 34, (0 - 1), 0)
+   if arena <= 0:
+      return 9
+   cmdbuf = arena + 16384
+   argv_tbl = arena + 20480
+   argc = read_cmdline(cmdbuf, argv_tbl)
+   if argc < 2:
+      puts_cstr("usage: proar_chunk <manifest|verify> ...\n")
+      syscall(215, arena, 65536)
+      return 1
+   cmd = load64(argv_tbl + 8)
+   rc = 1
+   if str_eq(cmd, "manifest") == 1:
+      rc = cmd_manifest(argc, argv_tbl, arena)
+   else:
+      if str_eq(cmd, "verify") == 1:
+         rc = cmd_verify(argc, argv_tbl, arena)
+      else:
+         puts_cstr("error: unknown subcommand\n")
+   syscall(215, arena, 65536)
+   return rc
+
+exit_code = main()
+syscall(94, exit_code)
