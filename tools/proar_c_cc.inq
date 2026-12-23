@@ -1,5 +1,4 @@
-# Apache License 2.0 - ARM64 port of Inquisition-language/bootstrap/p_roar_c_part_b_cc.inq
-# P-Roar C-bridge V9 (64-bit freestanding C subset)
+# Apache License 2.0 - P-Roar C-bridge V10 (native AArch64 EM_AARCH64=183 freestanding C subset)
 fun adv(st):
    store64(st + 16, load64(st + 16) + 1)
    return 0
@@ -39,13 +38,48 @@ fun emit_u64(st, v):
    emit_u32(st, (v >> 32) & 4294967295)
    return 0
 
+fun emit_insn(st, w):
+   pos = load64(st + 32)
+   emit_u32(st, w)
+   return pos
+
+fun emit_push(st, rt):
+   return emit_insn(st, 4162785248 | (rt & 31))
+
+fun emit_pop(st, rt):
+   return emit_insn(st, 4165011424 | (rt & 31))
+
+fun emit_mov_imm64(st, rt, v):
+   r = rt & 31
+   emit_insn(st, 3531603968 | ((v & 65535) << 5) | r)
+   if v < 0 or v > 65535:
+      emit_insn(st, 4070572032 | (((v >> 16) & 65535) << 5) | r)
+      emit_insn(st, 4072669184 | (((v >> 32) & 65535) << 5) | r)
+      emit_insn(st, 4074766336 | (((v >> 48) & 65535) << 5) | r)
+   return 0
+
+fun emit_lea_disp(st, rt, disp):
+   r = rt & 31
+   if disp < 0:
+      pos_d = 0 - disp
+      emit_insn(st, 3506439072 | ((pos_d & 4095) << 10) | r)
+   else:
+      emit_insn(st, 2432697248 | ((disp & 4095) << 10) | r)
+   return 0
+
 fun patch_rel32(st, ppos, target):
    cp = load64(st + 24)
-   rel = target - (ppos + 4)
-   store8(cp + ppos, rel & 255)
-   store8(cp + ppos + 1, (rel >> 8) & 255)
-   store8(cp + ppos + 2, (rel >> 16) & 255)
-   store8(cp + ppos + 3, (rel >> 24) & 255)
+   b3 = load8(cp + ppos + 3)
+   off = (target - ppos) >> 2
+   top = b3 & 252
+   if top == 20 or top == 148:
+      w = (top << 24) | (off & 67108863)
+   else:
+      w = (b3 << 24) | ((off & 524287) << 5)
+   store8(cp + ppos, w & 255)
+   store8(cp + ppos + 1, (w >> 8) & 255)
+   store8(cp + ppos + 2, (w >> 16) & 255)
+   store8(cp + ppos + 3, (w >> 24) & 255)
    return 0
 
 fun hdr_u8(hp, pos, v):
@@ -79,7 +113,7 @@ fun build_elf64_hdr(st, total_size):
       p = hdr_u8(hp, p, 0)
       i = i + 1
    p = hdr_u16(hp, p, 2)
-   p = hdr_u16(hp, p, 62)
+   p = hdr_u16(hp, p, 183)
    p = hdr_u32(hp, p, 1)
    p = hdr_u64(hp, p, 4194424)
    p = hdr_u64(hp, p, 64)
@@ -98,7 +132,7 @@ fun build_elf64_hdr(st, total_size):
    p = hdr_u64(hp, p, 4194304)
    p = hdr_u64(hp, p, total_size)
    p = hdr_u64(hp, p, total_size)
-   p = hdr_u64(hp, p, 4096)
+   p = hdr_u64(hp, p, 65536)
    return p
 
 fun is_alpha(c):
@@ -202,28 +236,22 @@ fun layout_find(st, nptr, nlen):
    return 0 - 1
 
 fun emit_sse2_op(st, op):
-   emit_u8(st, 89)
-   emit_u8(st, 88)
-   emit_u8(st, 242)
-   emit_u8(st, 72)
-   emit_u8(st, 15)
-   emit_u8(st, 42)
-   emit_u8(st, 192)
-   emit_u8(st, 242)
-   emit_u8(st, 72)
-   emit_u8(st, 15)
-   emit_u8(st, 42)
-   emit_u8(st, 201)
-   emit_u8(st, 242)
-   emit_u8(st, 15)
-   emit_u8(st, op)
-   emit_u8(st, 193)
-   emit_u8(st, 242)
-   emit_u8(st, 72)
-   emit_u8(st, 15)
-   emit_u8(st, 44)
-   emit_u8(st, 192)
-   emit_u8(st, 80)
+   emit_pop(st, 1)
+   emit_pop(st, 0)
+   emit_insn(st, 2657550336)
+   emit_insn(st, 2657550369)
+   if op == 88:
+      emit_insn(st, 509683712)
+   else:
+      if op == 92:
+         emit_insn(st, 509687808)
+      else:
+         if op == 89:
+            emit_insn(st, 509675520)
+         else:
+            emit_insn(st, 509679616)
+   emit_insn(st, 2657484800)
+   emit_push(st, 0)
    return 0
 
 fun fn_add(st, nptr, nlen, off):
@@ -260,51 +288,13 @@ fun call_patch_add(st, nptr, nlen, poff):
    return 0
 
 fun emit_pop_arg(st, idx):
-   if idx == 0:
-      emit_u8(st, 95)
-   else:
-      if idx == 1:
-         emit_u8(st, 94)
-      else:
-         if idx == 2:
-            emit_u8(st, 90)
-         else:
-            if idx == 3:
-               emit_u8(st, 89)
-            else:
-               if idx == 4:
-                  emit_u8(st, 65)
-                  emit_u8(st, 88)
-               else:
-                  if idx == 5:
-                     emit_u8(st, 65)
-                     emit_u8(st, 89)
+   if idx >= 0 and idx < 6:
+      emit_pop(st, idx)
    return 0
 
 fun emit_save_param(st, idx, slot):
-   disp = 0 - (slot * 8)
-   if idx < 4:
-      emit_u8(st, 72)
-   else:
-      emit_u8(st, 76)
-   emit_u8(st, 137)
-   if idx == 0:
-      emit_u8(st, 189)
-   else:
-      if idx == 1:
-         emit_u8(st, 181)
-      else:
-         if idx == 2:
-            emit_u8(st, 149)
-         else:
-            if idx == 3:
-               emit_u8(st, 141)
-            else:
-               if idx == 4:
-                  emit_u8(st, 133)
-               else:
-                  emit_u8(st, 141)
-   emit_u32(st, disp)
+   emit_lea_disp(st, 9, 0 - (slot * 8))
+   emit_insn(st, 4177527072 | (idx & 31))
    return 0
 
 fun dump_rels_tmp(st):
@@ -333,7 +323,7 @@ fun dump_rels_tmp(st):
          if eq == 1:
             f = 1
          j = j + 1
-      if f == 0 and load64(b + 24) > 1:
+      if f == 0 and load64(b + 24) > 0:
          k = 0
          cyc k < 32:
             store8(outp + uc * 32 + k, load8(b + k))
@@ -457,68 +447,51 @@ fun sym_add(st, nptr, nlen):
    return slot
 
 fun emit_prologue(st):
-   emit_u8(st, 85)
-   emit_u8(st, 72)
-   emit_u8(st, 137)
-   emit_u8(st, 229)
-   emit_u8(st, 72)
-   emit_u8(st, 129)
-   emit_u8(st, 236)
-   emit_u32(st, 1024)
+   emit_insn(st, 2847898621)
+   emit_insn(st, 2432697341)
+   emit_insn(st, 3507487743)
    return 0
 
 fun emit_ret_rax(st):
-   emit_u8(st, 72)
-   emit_u8(st, 137)
-   emit_u8(st, 236)
-   emit_u8(st, 93)
-   emit_u8(st, 195)
+   emit_insn(st, 2432697279)
+   emit_insn(st, 2831252477)
+   emit_insn(st, 3596551104)
    return 0
 
 fun emit_push_imm(st, v):
-   emit_u8(st, 72)
-   emit_u8(st, 184)
-   emit_u64(st, v)
-   emit_u8(st, 80)
+   emit_mov_imm64(st, 0, v)
+   emit_push(st, 0)
    return 0
 
 fun emit_load_slot(st, slot):
-   disp = 0 - (slot * 8)
-   emit_u8(st, 72)
-   emit_u8(st, 139)
-   emit_u8(st, 133)
-   emit_u32(st, disp)
-   emit_u8(st, 80)
+   emit_lea_disp(st, 9, 0 - (slot * 8))
+   emit_insn(st, 4181721376)
+   emit_push(st, 0)
    return 0
 
 fun emit_store_slot(st, slot):
-   disp = 0 - (slot * 8)
-   emit_u8(st, 88)
-   emit_u8(st, 72)
-   emit_u8(st, 137)
-   emit_u8(st, 133)
-   emit_u32(st, disp)
+   emit_pop(st, 0)
+   emit_lea_disp(st, 9, 0 - (slot * 8))
+   emit_insn(st, 4177527072)
    return 0
 
 fun emit_bin_alu(st, op):
-   emit_u8(st, 89)
-   emit_u8(st, 88)
-   emit_u8(st, 72)
+   emit_pop(st, 1)
+   emit_pop(st, 0)
    if op == 43:
-      emit_u8(st, 1)
+      emit_insn(st, 2332098560)
    else:
       if op == 45:
-         emit_u8(st, 41)
+         emit_insn(st, 3405840384)
       else:
          if op == 38:
-            emit_u8(st, 33)
+            emit_insn(st, 2315321344)
          else:
             if op == 124:
-               emit_u8(st, 9)
+               emit_insn(st, 2852192256)
             else:
-               emit_u8(st, 49)
-   emit_u8(st, 200)
-   emit_u8(st, 80)
+               emit_insn(st, 3389063168)
+   emit_push(st, 0)
    return 0
 
 fun c_atom(st):
@@ -554,36 +527,24 @@ fun c_atom(st):
    if c == 45:
       adv(st)
       c_atom(st)
-      emit_u8(st, 88)
-      emit_u8(st, 72)
-      emit_u8(st, 247)
-      emit_u8(st, 216)
-      emit_u8(st, 80)
+      emit_pop(st, 0)
+      emit_insn(st, 3405775840)
+      emit_push(st, 0)
       return 0
    if c == 33:
       adv(st)
       c_atom(st)
-      emit_u8(st, 88)
-      emit_u8(st, 72)
-      emit_u8(st, 133)
-      emit_u8(st, 192)
-      emit_u8(st, 15)
-      emit_u8(st, 148)
-      emit_u8(st, 192)
-      emit_u8(st, 72)
-      emit_u8(st, 15)
-      emit_u8(st, 182)
-      emit_u8(st, 192)
-      emit_u8(st, 80)
+      emit_pop(st, 0)
+      emit_insn(st, 4043309087)
+      emit_insn(st, 2594117600)
+      emit_push(st, 0)
       return 0
    if c == 126:
       adv(st)
       c_atom(st)
-      emit_u8(st, 88)
-      emit_u8(st, 72)
-      emit_u8(st, 247)
-      emit_u8(st, 208)
-      emit_u8(st, 80)
+      emit_pop(st, 0)
+      emit_insn(st, 2854224864)
+      emit_push(st, 0)
       return 0
    if c == 39:
       adv(st)
@@ -618,12 +579,8 @@ fun c_atom(st):
       if slot == 0:
          store64(st + 136, 13)
          return 0
-      disp = 0 - (slot * 8)
-      emit_u8(st, 72)
-      emit_u8(st, 141)
-      emit_u8(st, 133)
-      emit_u32(st, disp)
-      emit_u8(st, 80)
+      emit_lea_disp(st, 0, 0 - (slot * 8))
+      emit_push(st, 0)
       return 0
    if c == 42:
       adv(st)
@@ -632,18 +589,14 @@ fun c_atom(st):
       if peek(st) == 61 and peek_at(st, 1) != 61:
          adv(st)
          c_cmp(st)
-         emit_u8(st, 88)
-         emit_u8(st, 89)
-         emit_u8(st, 72)
-         emit_u8(st, 137)
-         emit_u8(st, 1)
-         emit_u8(st, 80)
+         emit_pop(st, 0)
+         emit_pop(st, 1)
+         emit_insn(st, 4177526816)
+         emit_push(st, 0)
          return 0
-      emit_u8(st, 88)
-      emit_u8(st, 72)
-      emit_u8(st, 139)
-      emit_u8(st, 0)
-      emit_u8(st, 80)
+      emit_pop(st, 0)
+      emit_insn(st, 4181721088)
+      emit_push(st, 0)
       return 0
    if is_digit(c):
       emit_push_imm(st, parse_int_lit(st))
@@ -693,34 +646,26 @@ fun c_atom(st):
          else:
             dump_at(st, 12)
          if match_kw(nptr, nlen, "load8"):
-            emit_u8(st, 88)
-            emit_u8(st, 72)
-            emit_u8(st, 15)
-            emit_u8(st, 182)
-            emit_u8(st, 0)
-            emit_u8(st, 80)
+            emit_pop(st, 0)
+            emit_insn(st, 960495616)
+            emit_push(st, 0)
             return 0
          if match_kw(nptr, nlen, "store8"):
-            emit_u8(st, 89)
-            emit_u8(st, 88)
-            emit_u8(st, 136)
-            emit_u8(st, 8)
-            emit_u8(st, 81)
+            emit_pop(st, 1)
+            emit_pop(st, 0)
+            emit_insn(st, 956301313)
+            emit_push(st, 1)
             return 0
          if match_kw(nptr, nlen, "load64"):
-            emit_u8(st, 88)
-            emit_u8(st, 72)
-            emit_u8(st, 139)
-            emit_u8(st, 0)
-            emit_u8(st, 80)
+            emit_pop(st, 0)
+            emit_insn(st, 4181721088)
+            emit_push(st, 0)
             return 0
          if match_kw(nptr, nlen, "store64"):
-            emit_u8(st, 89)
-            emit_u8(st, 88)
-            emit_u8(st, 72)
-            emit_u8(st, 137)
-            emit_u8(st, 8)
-            emit_u8(st, 81)
+            emit_pop(st, 1)
+            emit_pop(st, 0)
+            emit_insn(st, 4177526785)
+            emit_push(st, 1)
             return 0
          if match_kw(nptr, nlen, "fadd"):
             emit_sse2_op(st, 88)
@@ -738,13 +683,9 @@ fun c_atom(st):
          cyc pi > 0:
             pi = pi - 1
             emit_pop_arg(st, pi)
-         emit_u8(st, 232)
-         poff = emit_u8(st, 0)
-         emit_u8(st, 0)
-         emit_u8(st, 0)
-         emit_u8(st, 0)
+         poff = emit_insn(st, 2483027968)
          call_patch_add(st, nptr, nlen, poff)
-         emit_u8(st, 80)
+         emit_push(st, 0)
          return 0
       mptr = macro_find(st, nptr, nlen)
       if mptr > 0:
@@ -760,22 +701,11 @@ fun c_atom(st):
          skip_ws(st)
          if peek(st) == 93:
             adv(st)
-         emit_u8(st, 88)
-         emit_u8(st, 72)
-         emit_u8(st, 193)
-         emit_u8(st, 224)
-         emit_u8(st, 3)
-         emit_u8(st, 72)
-         emit_u8(st, 141)
-         emit_u8(st, 141)
-         emit_u32(st, 0 - (slot * 8))
-         emit_u8(st, 72)
-         emit_u8(st, 41)
-         emit_u8(st, 193)
-         emit_u8(st, 72)
-         emit_u8(st, 139)
-         emit_u8(st, 1)
-         emit_u8(st, 80)
+         emit_pop(st, 0)
+         emit_lea_disp(st, 1, 0 - (slot * 8))
+         emit_insn(st, 3405777953)
+         emit_insn(st, 4181721120)
+         emit_push(st, 0)
          return 0
       if peek(st) == 46:
          adv(st)
@@ -785,11 +715,9 @@ fun c_atom(st):
          foff = layout_find(st, load64(st + 0) + fs, load64(st + 16) - fs)
          if foff < 0:
             foff = 0
-         emit_u8(st, 72)
-         emit_u8(st, 139)
-         emit_u8(st, 133)
-         emit_u32(st, 0 - (slot * 8) + foff)
-         emit_u8(st, 80)
+         emit_lea_disp(st, 9, 0 - (slot * 8) + foff)
+         emit_insn(st, 4181721376)
+         emit_push(st, 0)
          return 0
       emit_load_slot(st, slot)
       if peek(st) == 43 and peek_at(st, 1) == 43:
@@ -818,24 +746,17 @@ fun c_mul(st):
       if op == 42 or op == 47 or op == 37:
          adv(st)
          c_atom(st)
-         emit_u8(st, 89)
-         emit_u8(st, 88)
+         emit_pop(st, 1)
+         emit_pop(st, 0)
          if op == 42:
-            emit_u8(st, 72)
-            emit_u8(st, 15)
-            emit_u8(st, 175)
-            emit_u8(st, 193)
+            emit_insn(st, 2600565760)
          else:
-            emit_u8(st, 72)
-            emit_u8(st, 153)
-            emit_u8(st, 72)
-            emit_u8(st, 247)
-            emit_u8(st, 249)
-            if op == 37:
-               emit_u8(st, 72)
-               emit_u8(st, 137)
-               emit_u8(st, 208)
-         emit_u8(st, 80)
+            if op == 47:
+               emit_insn(st, 2596342784)
+            else:
+               emit_insn(st, 2596342786)
+               emit_insn(st, 2600566848)
+         emit_push(st, 0)
       else:
          done = 1
    return 0
@@ -850,15 +771,13 @@ fun c_add(st):
       if (op == 60 and op1 == 60) or (op == 62 and op1 == 62):
          store64(st + 16, load64(st + 16) + 2)
          c_mul(st)
-         emit_u8(st, 89)
-         emit_u8(st, 88)
-         emit_u8(st, 72)
-         emit_u8(st, 211)
+         emit_pop(st, 1)
+         emit_pop(st, 0)
          if op == 60:
-            emit_u8(st, 224)
+            emit_insn(st, 2596347904)
          else:
-            emit_u8(st, 248)
-         emit_u8(st, 80)
+            emit_insn(st, 2596350976)
+         emit_push(st, 0)
       else:
          if (op == 43 or op == 45 or op == 38 or op == 124 or op == 94) and op1 != op and op1 != 61:
             adv(st)
@@ -903,19 +822,26 @@ fun c_rel(st):
       if adv > 0:
          store64(st + 16, load64(st + 16) + adv)
          c_add(st)
-         emit_u8(st, 89)
-         emit_u8(st, 88)
-         emit_u8(st, 72)
-         emit_u8(st, 57)
-         emit_u8(st, 200)
-         emit_u8(st, 15)
-         emit_u8(st, setcc)
-         emit_u8(st, 192)
-         emit_u8(st, 72)
-         emit_u8(st, 15)
-         emit_u8(st, 182)
-         emit_u8(st, 192)
-         emit_u8(st, 80)
+         emit_pop(st, 1)
+         emit_pop(st, 0)
+         emit_insn(st, 3942711327)
+         if setcc == 148:
+            emit_insn(st, 2594117600)
+         else:
+            if setcc == 149:
+               emit_insn(st, 2594113504)
+            else:
+               if setcc == 158:
+                  emit_insn(st, 2594162656)
+               else:
+                  if setcc == 157:
+                     emit_insn(st, 2594158560)
+                  else:
+                     if setcc == 156:
+                        emit_insn(st, 2594154464)
+                     else:
+                        emit_insn(st, 2594166752)
+         emit_push(st, 0)
       else:
          done = 1
    return 0
@@ -930,47 +856,24 @@ fun c_cmp(st):
       if c0 == 38 and c1 == 38:
          store64(st + 16, load64(st + 16) + 2)
          c_rel(st)
-         emit_u8(st, 89)
-         emit_u8(st, 88)
-         emit_u8(st, 72)
-         emit_u8(st, 133)
-         emit_u8(st, 192)
-         emit_u8(st, 15)
-         emit_u8(st, 149)
-         emit_u8(st, 192)
-         emit_u8(st, 72)
-         emit_u8(st, 133)
-         emit_u8(st, 201)
-         emit_u8(st, 15)
-         emit_u8(st, 149)
-         emit_u8(st, 193)
-         emit_u8(st, 32)
-         emit_u8(st, 200)
-         emit_u8(st, 72)
-         emit_u8(st, 15)
-         emit_u8(st, 182)
-         emit_u8(st, 192)
-         emit_u8(st, 80)
+         emit_pop(st, 1)
+         emit_pop(st, 0)
+         emit_insn(st, 4043309087)
+         emit_insn(st, 2594113504)
+         emit_insn(st, 4043309119)
+         emit_insn(st, 2594113505)
+         emit_insn(st, 2315321344)
+         emit_push(st, 0)
       else:
          if c0 == 124 and c1 == 124:
             store64(st + 16, load64(st + 16) + 2)
             c_rel(st)
-            emit_u8(st, 89)
-            emit_u8(st, 88)
-            emit_u8(st, 72)
-            emit_u8(st, 9)
-            emit_u8(st, 200)
-            emit_u8(st, 72)
-            emit_u8(st, 133)
-            emit_u8(st, 192)
-            emit_u8(st, 15)
-            emit_u8(st, 149)
-            emit_u8(st, 192)
-            emit_u8(st, 72)
-            emit_u8(st, 15)
-            emit_u8(st, 182)
-            emit_u8(st, 192)
-            emit_u8(st, 80)
+            emit_pop(st, 1)
+            emit_pop(st, 0)
+            emit_insn(st, 2852192256)
+            emit_insn(st, 4043309087)
+            emit_insn(st, 2594113504)
+            emit_push(st, 0)
          else:
             done = 1
    return 0
@@ -1025,13 +928,11 @@ fun c_stmt(st):
       if peek(st) == 61:
          adv(st)
          c_cmp(st)
-         emit_u8(st, 88)
-         emit_u8(st, 89)
-         emit_u8(st, 72)
-         emit_u8(st, 137)
-         emit_u8(st, 1)
+         emit_pop(st, 0)
+         emit_pop(st, 1)
+         emit_insn(st, 4177526816)
       else:
-         emit_u8(st, 88)
+         emit_pop(st, 0)
       skip_ws(st)
       if peek(st) == 59:
          adv(st)
@@ -1054,13 +955,11 @@ fun c_stmt(st):
       if peek(st) == 61:
          adv(st)
          c_cmp(st)
-         emit_u8(st, 88)
-         emit_u8(st, 89)
-         emit_u8(st, 72)
-         emit_u8(st, 137)
-         emit_u8(st, 1)
+         emit_pop(st, 0)
+         emit_pop(st, 1)
+         emit_insn(st, 4177526816)
       else:
-         emit_u8(st, 88)
+         emit_pop(st, 0)
       skip_ws(st)
       if peek(st) == 59:
          adv(st)
@@ -1167,11 +1066,7 @@ fun c_stmt(st):
             adv(st)
          return 0
       if match_kw(nptr, nlen, "break"):
-         emit_u8(st, 233)
-         bp = emit_u8(st, 0)
-         emit_u8(st, 0)
-         emit_u8(st, 0)
-         emit_u8(st, 0)
+         bp = emit_insn(st, 335544320)
          bc = load64(st + 224)
          if bc < 32:
             store64(load64(st + 216) + bc * 8, bp)
@@ -1181,11 +1076,7 @@ fun c_stmt(st):
             adv(st)
          return 0
       if match_kw(nptr, nlen, "continue"):
-         emit_u8(st, 233)
-         cp = emit_u8(st, 0)
-         emit_u8(st, 0)
-         emit_u8(st, 0)
-         emit_u8(st, 0)
+         cp = emit_insn(st, 335544320)
          patch_rel32(st, cp, load64(st + 208))
          skip_ws(st)
          if peek(st) == 59:
@@ -1199,12 +1090,8 @@ fun c_stmt(st):
          skip_ws(st)
          if peek(st) == 41:
             adv(st)
-         emit_u8(st, 88)
          sw_slot = 120
-         emit_u8(st, 72)
-         emit_u8(st, 137)
-         emit_u8(st, 133)
-         emit_u32(st, 0 - (sw_slot * 8))
+         emit_store_slot(st, sw_slot)
          prev_bc = load64(st + 224)
          skip_ws(st)
          if peek(st) == 123:
@@ -1221,17 +1108,12 @@ fun c_stmt(st):
                   skip_ws(st)
                   if peek(st) == 58:
                      adv(st)
-                  emit_u8(st, 88)
-                  emit_u8(st, 72)
-                  emit_u8(st, 59)
-                  emit_u8(st, 133)
-                  emit_u32(st, 0 - (sw_slot * 8))
-                  emit_u8(st, 15)
-                  emit_u8(st, 133)
-                  jc = emit_u8(st, 0)
-                  emit_u8(st, 0)
-                  emit_u8(st, 0)
-                  emit_u8(st, 0)
+                  emit_pop(st, 0)
+                  emit_lea_disp(st, 9, 0 - (sw_slot * 8))
+                  emit_insn(st, 4181721377)
+                  emit_insn(st, 3942711327)
+                  emit_insn(st, 2594117600)
+                  jc = emit_insn(st, 3019898880)
                   skip_ws(st)
                   cdone = 0
                   cyc cdone == 0 and peek(st) != 125 and peek(st) != 0 and load64(st + 136) == 0:
@@ -1290,7 +1172,7 @@ fun c_stmt(st):
             skip_ws(st)
             if peek(st) == 59:
                adv(st)
-         emit_u8(st, 88)
+         emit_pop(st, 0)
          emit_ret_rax(st)
          return 0
       if match_kw(nptr, nlen, "if"):
@@ -1301,22 +1183,10 @@ fun c_stmt(st):
          skip_ws(st)
          if peek(st) == 41:
             adv(st)
-         emit_u8(st, 88)
-         emit_u8(st, 72)
-         emit_u8(st, 133)
-         emit_u8(st, 192)
-         emit_u8(st, 15)
-         emit_u8(st, 132)
-         je = emit_u8(st, 0)
-         emit_u8(st, 0)
-         emit_u8(st, 0)
-         emit_u8(st, 0)
+         emit_pop(st, 0)
+         je = emit_insn(st, 3019898880)
          c_stmt(st)
-         emit_u8(st, 233)
-         jend = emit_u8(st, 0)
-         emit_u8(st, 0)
-         emit_u8(st, 0)
-         emit_u8(st, 0)
+         jend = emit_insn(st, 335544320)
          patch_rel32(st, je, load64(st + 32))
          skip_ws(st)
          save = load64(st + 16)
@@ -1346,16 +1216,8 @@ fun c_stmt(st):
          skip_ws(st)
          if peek(st) == 59:
             adv(st)
-         emit_u8(st, 88)
-         emit_u8(st, 72)
-         emit_u8(st, 133)
-         emit_u8(st, 192)
-         emit_u8(st, 15)
-         emit_u8(st, 132)
-         je = emit_u8(st, 0)
-         emit_u8(st, 0)
-         emit_u8(st, 0)
-         emit_u8(st, 0)
+         emit_pop(st, 0)
+         je = emit_insn(st, 3019898880)
          skip_ws(st)
          step_pos = load64(st + 16)
          depth = 1
@@ -1377,11 +1239,7 @@ fun c_stmt(st):
          if peek(st) != 41:
             c_stmt(st)
          store64(st + 16, after_body)
-         emit_u8(st, 233)
-         jb = emit_u8(st, 0)
-         emit_u8(st, 0)
-         emit_u8(st, 0)
-         emit_u8(st, 0)
+         jb = emit_insn(st, 335544320)
          patch_rel32(st, jb, ls)
          lend = load64(st + 32)
          patch_rel32(st, je, lend)
@@ -1409,16 +1267,8 @@ fun c_stmt(st):
          skip_ws(st)
          if peek(st) == 59:
             adv(st)
-         emit_u8(st, 88)
-         emit_u8(st, 72)
-         emit_u8(st, 133)
-         emit_u8(st, 192)
-         emit_u8(st, 15)
-         emit_u8(st, 133)
-         jb = emit_u8(st, 0)
-         emit_u8(st, 0)
-         emit_u8(st, 0)
-         emit_u8(st, 0)
+         emit_pop(st, 0)
+         jb = emit_insn(st, 3036676096)
          patch_rel32(st, jb, ls)
          return 0
       if match_kw(nptr, nlen, "while"):
@@ -1433,22 +1283,10 @@ fun c_stmt(st):
          skip_ws(st)
          if peek(st) == 41:
             adv(st)
-         emit_u8(st, 88)
-         emit_u8(st, 72)
-         emit_u8(st, 133)
-         emit_u8(st, 192)
-         emit_u8(st, 15)
-         emit_u8(st, 132)
-         je = emit_u8(st, 0)
-         emit_u8(st, 0)
-         emit_u8(st, 0)
-         emit_u8(st, 0)
+         emit_pop(st, 0)
+         je = emit_insn(st, 3019898880)
          c_stmt(st)
-         emit_u8(st, 233)
-         jb = emit_u8(st, 0)
-         emit_u8(st, 0)
-         emit_u8(st, 0)
-         emit_u8(st, 0)
+         jb = emit_insn(st, 335544320)
          patch_rel32(st, jb, ls)
          lend = load64(st + 32)
          patch_rel32(st, je, lend)
@@ -1509,12 +1347,10 @@ fun c_stmt(st):
             adv(st)
          emit_load_slot(st, slot)
          c_cmp(st)
-         emit_u8(st, 88)
-         emit_u8(st, 89)
-         emit_u8(st, 72)
-         emit_u8(st, 137)
-         emit_u8(st, 129)
-         emit_u32(st, foff)
+         emit_pop(st, 0)
+         emit_pop(st, 1)
+         emit_insn(st, 2432696361 | ((foff & 4095) << 10))
+         emit_insn(st, 4177527072)
          skip_ws(st)
          if peek(st) == 59:
             adv(st)
@@ -1534,11 +1370,9 @@ fun c_stmt(st):
          if peek(st) == 61:
             adv(st)
          c_cmp(st)
-         emit_u8(st, 88)
-         emit_u8(st, 72)
-         emit_u8(st, 137)
-         emit_u8(st, 133)
-         emit_u32(st, 0 - (slot * 8) + foff)
+         emit_pop(st, 0)
+         emit_lea_disp(st, 9, 0 - (slot * 8) + foff)
+         emit_insn(st, 4177527072)
          skip_ws(st)
          if peek(st) == 59:
             adv(st)
@@ -1557,22 +1391,11 @@ fun c_stmt(st):
          if peek(st) == 61:
             adv(st)
          c_cmp(st)
-         emit_u8(st, 90)
-         emit_u8(st, 88)
-         emit_u8(st, 72)
-         emit_u8(st, 193)
-         emit_u8(st, 224)
-         emit_u8(st, 3)
-         emit_u8(st, 72)
-         emit_u8(st, 141)
-         emit_u8(st, 141)
-         emit_u32(st, 0 - (slot * 8))
-         emit_u8(st, 72)
-         emit_u8(st, 41)
-         emit_u8(st, 193)
-         emit_u8(st, 72)
-         emit_u8(st, 137)
-         emit_u8(st, 17)
+         emit_pop(st, 2)
+         emit_pop(st, 0)
+         emit_lea_disp(st, 1, 0 - (slot * 8))
+         emit_insn(st, 3405777953)
+         emit_insn(st, 4177526818)
          skip_ws(st)
          if peek(st) == 59:
             adv(st)
@@ -1589,7 +1412,7 @@ fun c_stmt(st):
       if c0 == 40:
          store64(st + 16, s)
          c_atom(st)
-         emit_u8(st, 88)
+         emit_pop(st, 0)
          skip_ws(st)
          if peek(st) == 59:
             adv(st)
@@ -1754,9 +1577,7 @@ fun c_func(st):
       emit_save_param(st, pi, pi + 1)
       pi = pi + 1
    c_stmt(st)
-   emit_u8(st, 72)
-   emit_u8(st, 49)
-   emit_u8(st, 192)
+   emit_mov_imm64(st, 0, 0)
    emit_ret_rax(st)
    fdt = load64(st + 248)
    if fdt >= 0:
@@ -1814,22 +1635,16 @@ store64(st + 8, nread)
 if nread >= 15 and match_kw(arena, 15, "// freestanding"):
    store64(st + 144, 1)
 
-emit_u8(st, 232)
-main_patch = emit_u8(st, 0)
-emit_u8(st, 0)
-emit_u8(st, 0)
-emit_u8(st, 0)
+main_patch = emit_insn(st, 2483027968)
 call_patch_add(st, "main", 4, main_patch)
 if load64(st + 144) == 1:
-   emit_u8(st, 195)
+   emit_insn(st, 3596551104)
+   emit_insn(st, 3573751839)
+   emit_insn(st, 3573751839)
 else:
-   emit_u8(st, 72)
-   emit_u8(st, 137)
-   emit_u8(st, 199)
-   emit_u8(st, 184)
-   emit_u32(st, 60)
-   emit_u8(st, 15)
-   emit_u8(st, 5)
+   emit_insn(st, 3531606984)
+   emit_insn(st, 3556769793)
+   emit_insn(st, 3573751839)
 
 fd_txt = syscall(56, 0 - 100, "text.tmp", 577, 420)
 store64(st + 248, fd_txt)
@@ -1875,5 +1690,5 @@ if fd_dbg >= 0:
    syscall(57, fd_dbg)
 dump_rels_tmp(st)
 syscall(215, arena, 131072)
-say("P-Roar C-bridge V9 OK")
+say("P-Roar C-bridge V10 AArch64 OK")
 return 0
