@@ -23,14 +23,14 @@ jobs:
           manifest: build.manifest
           version: latest
 
-      - name: Emit all 9 P-Roar ARM64 ELF64 binaries
+      - name: Emit all 23 P-Roar ARM64 ELF64 binaries
         shell: bash
         run: |
           set -euo pipefail
           INQ="${RUNNER_TEMP}/inquisition"
           chmod +x "$INQ"
           mkdir -p out
-          for tool in inq_imgbuild proar_pp proar_abi_a64 proar_cc proar_ld proar_sec proar_graph proar_mkparse proar_sepolicy_check proar_pcache proar_cxx proar_chunk; do
+          for tool in inq_imgbuild proar_pp proar_abi_a64 proar_cc proar_ld proar_sec proar_graph proar_mkparse proar_sepolicy_check proar_pcache proar_cxx proar_chunk proar_c_pp proar_c_types proar_c_data proar_c_cc proar_c_opt proar_c_sym proar_c_libc proar_c_obj proar_c_link proar_chain_link proar_chain_emit; do
             echo "=== Emitting out/${tool}-arm64 ==="
             "$INQ" --emit-arm64 "tools/${tool}.inq" "out/${tool}-arm64"
             test -s "out/${tool}-arm64"
