@@ -1,0 +1,439 @@
+# Apache License 2.0 - ARM64 port of Inquisition-language/bootstrap/p_roar_c_part_b_data.inq
+# P-Roar C-Bridge Part B-Data V2 (pure Inquisition, 128 KiB flat arena, x86_64 syscalls)
+# Kernel-grade companion monkey to pr_b (keeps pr_b untouched at 35 B headroom).
+# Upgrades over V1:
+#   - Qualifiers: static (STB_LOCAL=1), extern (skip), const (.rodata), unsigned/signed
+#   - Widths: char/u8/i8 (1B), short/u16/i16 (2B), int/u32/i32 (4B), long/u64/i64/size_t/* (8B)
+#   - Brace initializer lists: {1, 0x7f, 'A', -3} (decimal, hex, char literal, negative)
+#   - Natural alignment (1/2/4/8 B) for .rodata, .data, and .bss (ARM64 safe)
+#   - Function-body string literal pooling into .rodata (null-terminated, dedup skipped if huge)
+# Emits: rodata.tmp, data.tmp, dsym.tmp (16 B hdr + dc * 56 B: name[24], sec[8], off[8], sz[8], bind[8])
+# Arena layout (131072 bytes):
+#        0 .. 49152 : input in.c buffer
+#    49152 .. 65536 : rodata output buffer (16 KiB)
+#    65536 .. 81920 : data output buffer (16 KiB)
+#    81920 .. 94208 : dsym table (16 + 200 * 56 B)
+#    94208 .. 94720 : state struct st
+
+fun wr32(p, v):
+   store8(p, v & 255)
+   store8(p + 1, (v >> 8) & 255)
+   store8(p + 2, (v >> 16) & 255)
+   store8(p + 3, (v >> 24) & 255)
+   return 0
+
+fun wr64(p, v):
+   wr32(p, v & 4294967295)
+   wr32(p + 4, (v >> 32) & 4294967295)
+   return 0
+
+fun zero_mem(dst, n):
+   i = 0
+   cyc i < n:
+      store8(dst + i, 0)
+      i = i + 1
+   return 0
+
+fun align_up(v, a):
+   if a <= 1:
+      return v
+   m = a - 1
+   return (v + m) & (0 - a)
+
+fun is_ws(c):
+   return c == 32 or c == 9 or c == 10 or c == 13
+
+fun is_alpha(c):
+   if c >= 65 and c <= 90:
+      return 1
+   if c >= 97 and c <= 122:
+      return 1
+   if c == 95:
+      return 1
+   return 0
+
+fun is_digit(c):
+   return c >= 48 and c <= 57
+
+fun hex_val(c):
+   if c >= 48 and c <= 57:
+      return c - 48
+   if c >= 65 and c <= 70:
+      return c - 55
+   if c >= 97 and c <= 102:
+      return c - 87
+   return 0 - 1
+
+fun is_alnum(c):
+   return is_alpha(c) == 1 or is_digit(c) == 1
+
+fun peek(st):
+   pos = load64(st + 40)
+   if pos >= load64(st + 32):
+      return 0
+   return load8(load64(st + 0) + pos)
+
+fun adv(st):
+   store64(st + 40, load64(st + 40) + 1)
+   return 0
+
+fun skip_ws(st):
+   cyc is_ws(peek(st)):
+      adv(st)
+   return 0
+
+fun skip_to_eol(st):
+   cyc peek(st) != 0 and peek(st) != 10:
+      adv(st)
+   if peek(st) == 10:
+      adv(st)
+   return 0
+
+fun skip_block_comment(st):
+   buf = load64(st + 0)
+   adv(st)
+   adv(st)
+   cyc peek(st) != 0:
+      if peek(st) == 42 and load8(buf + load64(st + 40) + 1) == 47:
+         adv(st)
+         adv(st)
+         return 0
+      adv(st)
+   return 0
+
+fun match_kw(p, plen, s):
+   i = 0
+   cyc i < plen:
+      if load8(s + i) == 0:
+         return 0
+      if load8(p + i) != load8(s + i):
+         return 0
+      i = i + 1
+   if load8(s + plen) != 0:
+      return 0
+   return 1
+
+fun parse_scalar(st):
+   skip_ws(st)
+   neg = 0
+   if peek(st) == 45:
+      neg = 1
+      adv(st)
+      skip_ws(st)
+   if peek(st) == 39:
+      adv(st)
+      v = peek(st)
+      if v == 92:
+         adv(st)
+         e = peek(st)
+         v = e
+         if e == 110:
+            v = 10
+         if e == 116:
+            v = 9
+         if e == 48:
+            v = 0
+      adv(st)
+      if peek(st) == 39:
+         adv(st)
+      if neg == 1:
+         return 0 - v
+      return v
+   v = 0
+   buf = load64(st + 0)
+   if peek(st) == 48 and (load8(buf + load64(st + 40) + 1) == 120 or load8(buf + load64(st + 40) + 1) == 88):
+      adv(st)
+      adv(st)
+      hv = hex_val(peek(st))
+      cyc hv >= 0:
+         v = v * 16 + hv
+         adv(st)
+         hv = hex_val(peek(st))
+   else:
+      cyc is_digit(peek(st)):
+         v = v * 10 + (peek(st) - 48)
+         adv(st)
+   cyc peek(st) == 117 or peek(st) == 85 or peek(st) == 108 or peek(st) == 76:
+      adv(st)
+   if neg == 1:
+      return 0 - v
+   return v
+
+fun write_elem(out, off, elem_sz, v):
+   if elem_sz == 1:
+      store8(out + off, v & 255)
+      return 0
+   if elem_sz == 2:
+      store8(out + off, v & 255)
+      store8(out + off + 1, (v >> 8) & 255)
+      return 0
+   if elem_sz == 4:
+      wr32(out + off, v)
+      return 0
+   wr64(out + off, v)
+   return 0
+
+fun add_dsym(st, name_p, nlen, sec_id, off, sz):
+   dc = load64(st + 64)
+   if dc >= 200:
+      return 0
+   if nlen > 23:
+      nlen = 23
+   ent = load64(st + 24) + 16 + dc * 56
+   zero_mem(ent, 56)
+   i = 0
+   cyc i < nlen:
+      store8(ent + i, load8(name_p + i))
+      i = i + 1
+   wr64(ent + 24, sec_id)
+   wr64(ent + 32, off)
+   wr64(ent + 40, sz)
+   wr64(ent + 48, load64(st + 80))
+   store64(st + 64, dc + 1)
+   return 1
+
+fun emit_str_bytes(st, sec_id):
+   out = load64(st + 8)
+   off_slot = st + 48
+   if sec_id == 3:
+      out = load64(st + 16)
+      off_slot = st + 56
+   start_off = load64(off_slot)
+   pos = start_off
+   adv(st)
+   cyc peek(st) != 0 and peek(st) != 34:
+      c = peek(st)
+      if c == 92:
+         adv(st)
+         e = peek(st)
+         c = e
+         if e == 110:
+            c = 10
+         if e == 116:
+            c = 9
+         if e == 114:
+            c = 13
+         if e == 48:
+            c = 0
+      if pos < 16380:
+         store8(out + pos, c)
+         pos = pos + 1
+      adv(st)
+   if peek(st) == 34:
+      adv(st)
+   if pos < 16384:
+      store8(out + pos, 0)
+      pos = pos + 1
+   store64(off_slot, pos)
+   return pos - start_off
+
+fun type_width(wp, wl, cur):
+   if match_kw(wp, wl, "char") == 1 or match_kw(wp, wl, "uint8_t") == 1 or match_kw(wp, wl, "int8_t") == 1 or match_kw(wp, wl, "u8") == 1 or match_kw(wp, wl, "s8") == 1:
+      return 1
+   if match_kw(wp, wl, "short") == 1 or match_kw(wp, wl, "uint16_t") == 1 or match_kw(wp, wl, "int16_t") == 1 or match_kw(wp, wl, "u16") == 1 or match_kw(wp, wl, "s16") == 1:
+      return 2
+   if match_kw(wp, wl, "int") == 1 or match_kw(wp, wl, "uint32_t") == 1 or match_kw(wp, wl, "int32_t") == 1 or match_kw(wp, wl, "u32") == 1 or match_kw(wp, wl, "s32") == 1:
+      return 4
+   if match_kw(wp, wl, "long") == 1 or match_kw(wp, wl, "uint64_t") == 1 or match_kw(wp, wl, "int64_t") == 1 or match_kw(wp, wl, "size_t") == 1 or match_kw(wp, wl, "uintptr_t") == 1 or match_kw(wp, wl, "u64") == 1 or match_kw(wp, wl, "s64") == 1:
+      return 8
+   return cur
+
+fun is_qual(wp, wl):
+   if match_kw(wp, wl, "const") == 1 or match_kw(wp, wl, "static") == 1 or match_kw(wp, wl, "extern") == 1:
+      return 1
+   if match_kw(wp, wl, "unsigned") == 1 or match_kw(wp, wl, "signed") == 1 or match_kw(wp, wl, "volatile") == 1:
+      return 1
+   return 0
+
+fun emit_init_value(st, last_p, last_l, sec_id, elem_sz):
+   off_slot = st + 56
+   out = load64(st + 16)
+   if sec_id == 2:
+      off_slot = st + 48
+      out = load64(st + 8)
+   if peek(st) == 34:
+      soff = load64(off_slot)
+      slen = emit_str_bytes(st, sec_id)
+      add_dsym(st, last_p, last_l, sec_id, soff, slen)
+      return 0
+   soff = align_up(load64(off_slot), elem_sz)
+   store64(off_slot, soff)
+   if peek(st) == 123:
+      adv(st)
+      total = 0
+      cyc peek(st) != 0 and peek(st) != 125:
+         skip_ws(st)
+         if peek(st) != 125:
+            v = parse_scalar(st)
+            if soff + total + elem_sz <= 16384:
+               write_elem(out, soff + total, elem_sz, v)
+            total = total + elem_sz
+         skip_ws(st)
+         if peek(st) == 44:
+            adv(st)
+      if peek(st) == 125:
+         adv(st)
+      add_dsym(st, last_p, last_l, sec_id, soff, total)
+      store64(off_slot, soff + total)
+      return 0
+   v = parse_scalar(st)
+   if soff + elem_sz <= 16384:
+      write_elem(out, soff, elem_sz, v)
+   add_dsym(st, last_p, last_l, sec_id, soff, elem_sz)
+   store64(off_slot, soff + elem_sz)
+   return 0
+
+fun scan_globals(st):
+   buf = load64(st + 0)
+   depth = 0
+   cyc peek(st) != 0:
+      skip_ws(st)
+      c = peek(st)
+      if c == 0:
+         return 0
+      if c == 35:
+         skip_to_eol(st)
+      else:
+         if c == 47 and load8(buf + load64(st + 40) + 1) == 47:
+            skip_to_eol(st)
+         else:
+            if c == 47 and load8(buf + load64(st + 40) + 1) == 42:
+               skip_block_comment(st)
+            else:
+               if c == 34 and depth > 0:
+                  # Pool function-body string literal straight into .rodata
+                  emit_str_bytes(st, 2)
+               else:
+                  if c == 123:
+                     depth = depth + 1
+                     adv(st)
+                  else:
+                     if c == 125:
+                        if depth > 0:
+                           depth = depth - 1
+                        adv(st)
+                     else:
+                        if depth == 0 and is_alpha(c) == 1:
+                           is_const = 0
+                           is_extern = 0
+                           is_static = 0
+                           elem_sz = 8
+                           last_p = buf + load64(st + 40)
+                           last_l = 0
+                           done = 0
+                           cyc done == 0 and peek(st) != 0:
+                              skip_ws(st)
+                              if peek(st) == 42:
+                                 elem_sz = 8
+                                 adv(st)
+                              else:
+                                 if is_alpha(peek(st)) == 1:
+                                    wp = buf + load64(st + 40)
+                                    ws = load64(st + 40)
+                                    cyc is_alnum(peek(st)):
+                                       adv(st)
+                                    wl = load64(st + 40) - ws
+                                    if match_kw(wp, wl, "const") == 1:
+                                       is_const = 1
+                                    if match_kw(wp, wl, "static") == 1:
+                                       is_static = 1
+                                    if match_kw(wp, wl, "extern") == 1:
+                                       is_extern = 1
+                                    if is_qual(wp, wl) == 0:
+                                       elem_sz = type_width(wp, wl, elem_sz)
+                                       last_p = wp
+                                       last_l = wl
+                                 else:
+                                    done = 1
+                           skip_ws(st)
+                           nc = peek(st)
+                           if is_extern == 0 and last_l > 0 and (nc == 61 or nc == 59 or nc == 91):
+                              bind = 17
+                              if is_static == 1:
+                                 bind = 1
+                              store64(st + 80, bind)
+                              arr_len = 1
+                              if nc == 91:
+                                 adv(st)
+                                 skip_ws(st)
+                                 if is_digit(peek(st)) == 1:
+                                    arr_len = parse_scalar(st)
+                                 cyc peek(st) != 0 and peek(st) != 93:
+                                    adv(st)
+                                 if peek(st) == 93:
+                                    adv(st)
+                                 skip_ws(st)
+                                 nc = peek(st)
+                              if nc == 59:
+                                 sz = elem_sz * arr_len
+                                 boff = align_up(load64(st + 72), elem_sz)
+                                 add_dsym(st, last_p, last_l, 4, boff, sz)
+                                 store64(st + 72, boff + sz)
+                                 adv(st)
+                              else:
+                                 if nc == 61:
+                                    adv(st)
+                                    skip_ws(st)
+                                    sec_id = 3
+                                    if is_const == 1:
+                                       sec_id = 2
+                                    emit_init_value(st, last_p, last_l, sec_id, elem_sz)
+                                    cyc peek(st) != 0 and peek(st) != 59:
+                                       adv(st)
+                                    if peek(st) == 59:
+                                       adv(st)
+                        else:
+                           adv(st)
+   return 0
+
+fun run_data(st):
+   fd_in = syscall(56, 0 - 100, "in.c", 0, 0)
+   if fd_in < 0:
+      return 2
+   nr = syscall(63, fd_in, load64(st + 0), 49151)
+   syscall(57, fd_in)
+   if nr < 0:
+      return 3
+   store8(load64(st + 0) + nr, 0)
+   store64(st + 32, nr)
+
+   scan_globals(st)
+
+   rsz = load64(st + 48)
+   fd_r = syscall(56, 0 - 100, "rodata.tmp", 577, 420)
+   if fd_r >= 0:
+      if rsz > 0:
+         syscall(64, fd_r, load64(st + 8), rsz)
+      syscall(57, fd_r)
+
+   dsz = load64(st + 56)
+   fd_d = syscall(56, 0 - 100, "data.tmp", 577, 420)
+   if fd_d >= 0:
+      if dsz > 0:
+         syscall(64, fd_d, load64(st + 16), dsz)
+      syscall(57, fd_d)
+
+   dc = load64(st + 64)
+   dbuf = load64(st + 24)
+   wr64(dbuf + 0, dc)
+   wr64(dbuf + 8, load64(st + 72))
+   fd_s = syscall(56, 0 - 100, "dsym.tmp", 577, 420)
+   if fd_s >= 0:
+      syscall(64, fd_s, dbuf, 16 + dc * 56)
+      syscall(57, fd_s)
+
+   say("P-Roar Part B-Data V2 OK")
+   return 0
+
+arena = syscall(222, 0, 131072, 3, 34, 0 - 1, 0)
+if arena == 0 or arena == 0 - 1:
+   return 1
+st = arena + 94208
+zero_mem(st, 256)
+store64(st + 0, arena)
+store64(st + 8, arena + 49152)
+store64(st + 16, arena + 65536)
+store64(st + 24, arena + 81920)
+rc = run_data(st)
+syscall(215, arena, 131072)
+return rc
