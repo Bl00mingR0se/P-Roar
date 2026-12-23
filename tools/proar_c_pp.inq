@@ -316,9 +316,14 @@ fun handle_dir(st):
             bs = load64(st + 8)
             bp = bs
             cyc bp < n and load8(src + bp) != 10 and load8(src + bp) != 13 and pl < 94:
-               store8(pbuf + pl, load8(src + bp))
-               pl = pl + 1
-               bp = bp + 1
+               if load8(src + bp) == 92 and bp + 1 < n and (load8(src + bp + 1) == 10 or load8(src + bp + 1) == 13):
+                  bp = bp + 2
+                  if bp < n and load8(src + bp) == 10 and load8(src + bp - 1) == 13:
+                     bp = bp + 1
+               else:
+                  store8(pbuf + pl, load8(src + bp))
+                  pl = pl + 1
+                  bp = bp + 1
             mac_set(st, nptr, nlen, pbuf, pl)
             skip_eol(st)
             return 0
@@ -326,7 +331,12 @@ fun handle_dir(st):
          vs = load64(st + 8)
          p = vs
          cyc p < n and load8(src + p) != 10 and load8(src + p) != 13:
-            p = p + 1
+            if load8(src + p) == 92 and p + 1 < n and (load8(src + p + 1) == 10 or load8(src + p + 1) == 13):
+               p = p + 2
+               if p < n and load8(src + p) == 10 and load8(src + p - 1) == 13:
+                  p = p + 1
+            else:
+               p = p + 1
          vlen = p - vs
          cyc vlen > 0 and (load8(src + vs + vlen - 1) == 32 or load8(src + vs + vlen - 1) == 9):
             vlen = vlen - 1
@@ -567,8 +577,14 @@ cyc load64(st + 8) < load64(st + 72) and load64(st + 64) == 0:
                         np = np + 1
                      store64(st + 8, np)
                   else:
-                     out_b(st, c)
-                     store64(st + 8, p + 1)
+                     if c == 92 and (c1 == 10 or c1 == 13):
+                        np2 = p + 2
+                        if np2 < nread and load8(arena + np2) == 10 and c1 == 13:
+                           np2 = np2 + 1
+                        store64(st + 8, np2)
+                     else:
+                        out_b(st, c)
+                        store64(st + 8, p + 1)
 
 if load64(st + 64) != 0:
    return 4
