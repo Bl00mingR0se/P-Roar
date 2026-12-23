@@ -160,7 +160,7 @@ fun magic_eq(buf, expected):
    return 1
 
 fun read_cmdline(buf, argv_tbl):
-   fd = syscall(56, -100, "/proc/self/cmdline", 0, 0)
+   fd = syscall(56, (0 - 100), "/proc/self/cmdline", 0, 0)
    if fd < 0:
       return 0
    n = syscall(63, fd, buf, 4095)
@@ -180,11 +180,11 @@ fun read_cmdline(buf, argv_tbl):
    return argc
 
 fun open_ro(path):
-   return syscall(56, -100, path, 0, 0)
+   return syscall(56, (0 - 100), path, 0, 0)
 
 fun open_rw_create(path):
    # O_RDWR | O_CREAT | O_TRUNC = 2 | 64 | 512 = 578, mode 0644 = 420
-   return syscall(56, -100, path, 578, 420)
+   return syscall(56, (0 - 100), path, 578, 420)
 
 fun file_size(fd):
    # SEEK_END = 2
@@ -199,7 +199,7 @@ fun compute_body_hash(fd, start_off, byte_len, iobuf):
          want = 16384
       got = pread_all(fd, iobuf, want, start_off + pos)
       if got <= 0:
-         return -1
+         return (0 - 1)
       acc = hash_update_buf(acc, iobuf, got)
       pos = pos + got
    return acc
@@ -207,32 +207,32 @@ fun compute_body_hash(fd, start_off, byte_len, iobuf):
 fun check_shard_fd(fd, hdr, iobuf):
    fsz = file_size(fd)
    if fsz < 96:
-      return -1
+      return (0 - 1)
    if pread_all(fd, hdr, 64, 0) != 64:
-      return -2
+      return (0 - 2)
    if magic_eq(hdr, "PCACHE01") == 0:
-      return -3
+      return (0 - 3)
    ver = rd_u32_le(hdr + 8)
    if ver != 1:
-      return -4
+      return (0 - 4)
    psz = rd_u64_le(hdr + 16)
    ecnt = rd_u64_le(hdr + 24)
    icnt = rd_u64_le(hdr + 32)
    expected = 64 + psz + ecnt * 16 + icnt * 32 + 32
    if expected != fsz:
-      return -5
+      return (0 - 5)
    tail_off = fsz - 32
    if pread_all(fd, hdr + 64, 32, tail_off) != 32:
-      return -6
+      return (0 - 6)
    if magic_eq(hdr + 64, "PCTAIL01") == 0:
-      return -7
+      return (0 - 7)
    tbytes = rd_u64_le(hdr + 72)
    if tbytes != fsz:
-      return -8
+      return (0 - 8)
    want_crc = rd_u64_le(hdr + 80)
    got_crc = compute_body_hash(fd, 0, tail_off, iobuf)
    if got_crc < 0 or got_crc != want_crc:
-      return -9
+      return (0 - 9)
    return 0
 
 fun cmd_pack(argc, argv_tbl, arena):
@@ -386,7 +386,7 @@ fun lookup_export(exp_tbl, exp_used, sym_h):
       if load64(slot) == sym_h:
          return load64(slot + 8)
       i = i + 1
-   return -1
+   return (0 - 1)
 
 fun patch_reloc(out_fd, tmp, patch_off, rtype, target_addr):
    # Supports core ARM64 relocations: ABS64(257), ADR_PREL_PG_HI21(275),
@@ -431,9 +431,9 @@ fun load_shard_tables(fd, hdr, base_off, exp_tbl, imp_tbl, st):
    i = 0
    cyc i < ecnt:
       if exp_used >= 256:
-         return -1
+         return (0 - 1)
       if pread_all(fd, hdr, 16, exp_off + i * 16) != 16:
-         return -2
+         return (0 - 2)
       slot = exp_tbl + exp_used * 16
       store64(slot, rd_u64_le(hdr))
       store64(slot + 8, base_off + rd_u64_le(hdr + 8))
@@ -443,9 +443,9 @@ fun load_shard_tables(fd, hdr, base_off, exp_tbl, imp_tbl, st):
    i = 0
    cyc i < icnt:
       if imp_used >= 256:
-         return -3
+         return (0 - 3)
       if pread_all(fd, hdr, 32, imp_off + i * 32) != 32:
-         return -4
+         return (0 - 4)
       slot = imp_tbl + imp_used * 32
       store64(slot, base_off + rd_u64_le(hdr))
       store64(slot + 8, rd_u64_le(hdr + 8))
@@ -551,7 +551,7 @@ fun cmd_merge(argc, argv_tbl, arena):
 
 fun main():
    # mmap(NULL, 65536, PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANONYMOUS=34, -1, 0)
-   arena = syscall(222, 0, 65536, 3, 34, -1, 0)
+   arena = syscall(222, 0, 65536, 3, 34, (0 - 1), 0)
    if arena <= 0:
       return 9
    cmdbuf = arena + 16384
