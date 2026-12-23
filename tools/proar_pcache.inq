@@ -1,0 +1,577 @@
+# Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
+# tools/proar_pcache.inq - Framed .pcache shard packer, verifier & ARM64 cross-shard merger
+# Format: PCACHE01 (.head, 64B) + payload + exports(16B) + imports(32B) + PCTAIL01 (.tail, 32B)
+# Single 64 KiB static mmap arena; streams shards and patches cross-shard relocs in-place.
+#
+# Arena layout (65536 bytes):
+#       0 .. 16384 : streaming I/O copy buffer (16 KiB)
+#   16384 .. 20480 : cmdline buffer (4 KiB)
+#   20480 .. 20608 : argv ptr table (16 * 8B)
+#   20608 .. 20736 : head/tail scratch buffer (128 B)
+#   20736 .. 20992 : temp text/num buffer (256 B)
+#   20992 .. 25088 : export table (256 * 16B: sym_hash[8], abs_off[8])
+#   25088 .. 33280 : import table (256 * 32B: abs_patch[8], sym_hash[8], rtype[8], addend[8])
+#   33280 .. 33408 : state struct (128 B)
+
+fun write_all(fd, buf, len):
+   sent = 0
+   cyc sent < len:
+      n = syscall(64, fd, buf + sent, len - sent)
+      if n <= 0:
+         return sent
+      sent = sent + n
+   return sent
+
+fun pread_all(fd, buf, len, off):
+   got = 0
+   cyc got < len:
+      n = syscall(67, fd, buf + got, len - got, off + got)
+      if n <= 0:
+         return got
+      got = got + n
+   return got
+
+fun pwrite_all(fd, buf, len, off):
+   sent = 0
+   cyc sent < len:
+      n = syscall(68, fd, buf + sent, len - sent, off + sent)
+      if n <= 0:
+         return sent
+      sent = sent + n
+   return sent
+
+fun cstr_len(p):
+   i = 0
+   cyc load8(p + i) != 0:
+      i = i + 1
+   return i
+
+fun puts_cstr(p):
+   return write_all(1, p, cstr_len(p))
+
+fun put_nl(tmp):
+   store8(tmp, 10)
+   return write_all(1, tmp, 1)
+
+fun str_eq(a, b):
+   i = 0
+   cyc 1 == 1:
+      ca = load8(a + i)
+      cb = load8(b + i)
+      if ca != cb:
+         return 0
+      if ca == 0:
+         return 1
+      i = i + 1
+   return 0
+
+fun parse_uint(p):
+   val = 0
+   i = 0
+   cyc 1 == 1:
+      c = load8(p + i)
+      if c < 48:
+         return val
+      if c > 57:
+         return val
+      val = val * 10 + (c - 48)
+      i = i + 1
+   return val
+
+fun write_uint_buf(p, idx, val):
+   if val < 0:
+      store8(p + idx, 45)
+      idx = idx + 1
+      val = 0 - val
+   if val == 0:
+      store8(p + idx, 48)
+      return idx + 1
+   digits = p + 64
+   cnt = 0
+   cyc val > 0:
+      d = val % 10
+      store8(digits + cnt, 48 + d)
+      val = val / 10
+      cnt = cnt + 1
+   cyc cnt > 0:
+      cnt = cnt - 1
+      store8(p + idx, load8(digits + cnt))
+      idx = idx + 1
+   return idx
+
+fun put_uint(tmp, val):
+   n = write_uint_buf(tmp, 0, val)
+   return write_all(1, tmp, n)
+
+fun wr_u32_le(p, v):
+   store8(p, v & 255)
+   store8(p + 1, (v >> 8) & 255)
+   store8(p + 2, (v >> 16) & 255)
+   store8(p + 3, (v >> 24) & 255)
+   return 0
+
+fun wr_u64_le(p, v):
+   i = 0
+   cyc i < 8:
+      store8(p + i, (v >> (i * 8)) & 255)
+      i = i + 1
+   return 0
+
+fun rd_u32_le(p):
+   b0 = load8(p)
+   b1 = load8(p + 1)
+   b2 = load8(p + 2)
+   b3 = load8(p + 3)
+   return b0 + (b1 << 8) + (b2 << 16) + (b3 << 24)
+
+fun rd_u64_le(p):
+   lo = rd_u32_le(p)
+   hi = rd_u32_le(p + 4)
+   return lo + (hi << 32)
+
+fun hash_update_buf(acc, buf, len):
+   i = 0
+   cyc i < len:
+      b = load8(buf + i)
+      acc = (acc * 131 + b) % 4294967291
+      i = i + 1
+   return acc
+
+fun zero_buf(p, len):
+   i = 0
+   cyc i < len:
+      store8(p + i, 0)
+      i = i + 1
+   return 0
+
+fun copy_magic(dst, src):
+   i = 0
+   cyc i < 8:
+      store8(dst + i, load8(src + i))
+      i = i + 1
+   return 0
+
+fun magic_eq(buf, expected):
+   i = 0
+   cyc i < 8:
+      if load8(buf + i) != load8(expected + i):
+         return 0
+      i = i + 1
+   return 1
+
+fun read_cmdline(buf, argv_tbl):
+   fd = syscall(56, -100, "/proc/self/cmdline", 0, 0)
+   if fd < 0:
+      return 0
+   n = syscall(63, fd, buf, 4095)
+   syscall(57, fd)
+   if n <= 0:
+      return 0
+   store8(buf + n, 0)
+   argc = 0
+   i = 0
+   cyc i < n:
+      if argc < 16:
+         store64(argv_tbl + argc * 8, buf + i)
+         argc = argc + 1
+      cyc i < n and load8(buf + i) != 0:
+         i = i + 1
+      i = i + 1
+   return argc
+
+fun open_ro(path):
+   return syscall(56, -100, path, 0, 0)
+
+fun open_rw_create(path):
+   # O_RDWR | O_CREAT | O_TRUNC = 2 | 64 | 512 = 578, mode 0644 = 420
+   return syscall(56, -100, path, 578, 420)
+
+fun file_size(fd):
+   # SEEK_END = 2
+   return syscall(62, fd, 0, 2)
+
+fun compute_body_hash(fd, start_off, byte_len, iobuf):
+   acc = 17
+   pos = 0
+   cyc pos < byte_len:
+      want = byte_len - pos
+      if want > 16384:
+         want = 16384
+      got = pread_all(fd, iobuf, want, start_off + pos)
+      if got <= 0:
+         return -1
+      acc = hash_update_buf(acc, iobuf, got)
+      pos = pos + got
+   return acc
+
+fun check_shard_fd(fd, hdr, iobuf):
+   fsz = file_size(fd)
+   if fsz < 96:
+      return -1
+   if pread_all(fd, hdr, 64, 0) != 64:
+      return -2
+   if magic_eq(hdr, "PCACHE01") == 0:
+      return -3
+   ver = rd_u32_le(hdr + 8)
+   if ver != 1:
+      return -4
+   psz = rd_u64_le(hdr + 16)
+   ecnt = rd_u64_le(hdr + 24)
+   icnt = rd_u64_le(hdr + 32)
+   expected = 64 + psz + ecnt * 16 + icnt * 32 + 32
+   if expected != fsz:
+      return -5
+   tail_off = fsz - 32
+   if pread_all(fd, hdr + 64, 32, tail_off) != 32:
+      return -6
+   if magic_eq(hdr + 64, "PCTAIL01") == 0:
+      return -7
+   tbytes = rd_u64_le(hdr + 72)
+   if tbytes != fsz:
+      return -8
+   want_crc = rd_u64_le(hdr + 80)
+   got_crc = compute_body_hash(fd, 0, tail_off, iobuf)
+   if got_crc < 0 or got_crc != want_crc:
+      return -9
+   return 0
+
+fun cmd_pack(argc, argv_tbl, arena):
+   iobuf = arena
+   hdr = arena + 20608
+   tmp = arena + 20736
+   if argc < 4:
+      puts_cstr("usage: proar_pcache pack <payload.bin> <out.pcache> [exp_hash exp_off] [imp_off imp_hash rtype]\n")
+      return 1
+   in_path = load64(argv_tbl + 16)
+   out_path = load64(argv_tbl + 24)
+   ecnt = 0
+   icnt = 0
+   exp_h = 0
+   exp_o = 0
+   imp_o = 0
+   imp_h = 0
+   imp_t = 0
+   if argc >= 6:
+      ecnt = 1
+      exp_h = parse_uint(load64(argv_tbl + 32))
+      exp_o = parse_uint(load64(argv_tbl + 40))
+   if argc >= 9:
+      icnt = 1
+      imp_o = parse_uint(load64(argv_tbl + 48))
+      imp_h = parse_uint(load64(argv_tbl + 56))
+      imp_t = parse_uint(load64(argv_tbl + 64))
+
+   in_fd = open_ro(in_path)
+   if in_fd < 0:
+      puts_cstr("error: cannot open payload\n")
+      return 2
+   psz = file_size(in_fd)
+   if psz < 0:
+      syscall(57, in_fd)
+      return 2
+   out_fd = open_rw_create(out_path)
+   if out_fd < 0:
+      syscall(57, in_fd)
+      puts_cstr("error: cannot create output shard\n")
+      return 3
+
+   # Write .head (64 bytes)
+   zero_buf(hdr, 64)
+   copy_magic(hdr, "PCACHE01")
+   wr_u32_le(hdr + 8, 1)
+   wr_u32_le(hdr + 12, 0)
+   wr_u64_le(hdr + 16, psz)
+   wr_u64_le(hdr + 24, ecnt)
+   wr_u64_le(hdr + 32, icnt)
+   write_all(out_fd, hdr, 64)
+   acc = hash_update_buf(17, hdr, 64)
+
+   # Stream payload bytes
+   pos = 0
+   cyc pos < psz:
+      want = psz - pos
+      if want > 16384:
+         want = 16384
+      got = pread_all(in_fd, iobuf, want, pos)
+      if got <= 0:
+         syscall(57, in_fd)
+         syscall(57, out_fd)
+         return 4
+      write_all(out_fd, iobuf, got)
+      acc = hash_update_buf(acc, iobuf, got)
+      pos = pos + got
+   syscall(57, in_fd)
+
+   # Write optional export record (16 bytes)
+   if ecnt == 1:
+      zero_buf(hdr, 16)
+      wr_u64_le(hdr, exp_h)
+      wr_u64_le(hdr + 8, exp_o)
+      write_all(out_fd, hdr, 16)
+      acc = hash_update_buf(acc, hdr, 16)
+
+   # Write optional import record (32 bytes)
+   if icnt == 1:
+      zero_buf(hdr, 32)
+      wr_u64_le(hdr, imp_o)
+      wr_u64_le(hdr + 8, imp_h)
+      wr_u64_le(hdr + 16, imp_t)
+      wr_u64_le(hdr + 24, 0)
+      write_all(out_fd, hdr, 32)
+      acc = hash_update_buf(acc, hdr, 32)
+
+   # Write .tail (32 bytes)
+   total_bytes = 64 + psz + ecnt * 16 + icnt * 32 + 32
+   zero_buf(hdr + 64, 32)
+   copy_magic(hdr + 64, "PCTAIL01")
+   wr_u64_le(hdr + 72, total_bytes)
+   wr_u64_le(hdr + 80, acc)
+   write_all(out_fd, hdr + 64, 32)
+   syscall(57, out_fd)
+
+   puts_cstr("pcache pack: OK bytes=")
+   put_uint(tmp, total_bytes)
+   puts_cstr(" payload=")
+   put_uint(tmp, psz)
+   puts_cstr(" exports=")
+   put_uint(tmp, ecnt)
+   puts_cstr(" imports=")
+   put_uint(tmp, icnt)
+   puts_cstr(" checksum=")
+   put_uint(tmp, acc)
+   put_nl(tmp)
+   return 0
+
+fun cmd_check(argc, argv_tbl, arena):
+   iobuf = arena
+   hdr = arena + 20608
+   tmp = arena + 20736
+   if argc < 3:
+      puts_cstr("usage: proar_pcache check <shard.pcache>\n")
+      return 1
+   fd = open_ro(load64(argv_tbl + 16))
+   if fd < 0:
+      puts_cstr("error: cannot open shard\n")
+      return 2
+   rc = check_shard_fd(fd, hdr, iobuf)
+   if rc != 0:
+      syscall(57, fd)
+      puts_cstr("pcache check: FAIL code=")
+      put_uint(tmp, 0 - rc)
+      put_nl(tmp)
+      return 3
+   psz = rd_u64_le(hdr + 16)
+   ecnt = rd_u64_le(hdr + 24)
+   icnt = rd_u64_le(hdr + 32)
+   tbytes = rd_u64_le(hdr + 72)
+   crc = rd_u64_le(hdr + 80)
+   syscall(57, fd)
+   puts_cstr("pcache check: PASS bytes=")
+   put_uint(tmp, tbytes)
+   puts_cstr(" payload=")
+   put_uint(tmp, psz)
+   puts_cstr(" exports=")
+   put_uint(tmp, ecnt)
+   puts_cstr(" imports=")
+   put_uint(tmp, icnt)
+   puts_cstr(" checksum=")
+   put_uint(tmp, crc)
+   put_nl(tmp)
+   return 0
+
+fun lookup_export(exp_tbl, exp_used, sym_h):
+   i = 0
+   cyc i < exp_used:
+      slot = exp_tbl + i * 16
+      if load64(slot) == sym_h:
+         return load64(slot + 8)
+      i = i + 1
+   return -1
+
+fun patch_reloc(out_fd, tmp, patch_off, rtype, target_addr):
+   # Supports core ARM64 relocations: ABS64(257), ADR_PREL_PG_HI21(275),
+   # ADD_ABS_LO12_NC(277), JUMP26(282), CALL26(283)
+   if rtype == 257:
+      wr_u64_le(tmp, target_addr)
+      return pwrite_all(out_fd, tmp, 8, patch_off) == 8
+   if pread_all(out_fd, tmp, 4, patch_off) != 4:
+      return 0
+   insn = rd_u32_le(tmp)
+   if rtype == 282 or rtype == 283:
+      # BL / B: imm26 = ((S + A - P) >> 2) & 0x03ffffff
+      disp = (target_addr - patch_off) >> 2
+      patched = (insn & 4227858432) | (disp & 67108863)
+      wr_u32_le(tmp, patched)
+      return pwrite_all(out_fd, tmp, 4, patch_off) == 4
+   if rtype == 277:
+      # ADD imm12: ((S + A) & 0xfff) << 10
+      imm12 = target_addr & 4095
+      patched = (insn & 4290774015) | (imm12 << 10)
+      wr_u32_le(tmp, patched)
+      return pwrite_all(out_fd, tmp, 4, patch_off) == 4
+   if rtype == 275:
+      # ADRP: page delta = ((S & ~0xfff) - (P & ~0xfff)) >> 12
+      s_pg = target_addr & (0 - 4096)
+      p_pg = patch_off & (0 - 4096)
+      pg_delta = (s_pg - p_pg) >> 12
+      immlo = (pg_delta & 3) << 29
+      immhi = ((pg_delta >> 2) & 524287) << 5
+      patched = (insn & 2667577375) | immlo | immhi
+      wr_u32_le(tmp, patched)
+      return pwrite_all(out_fd, tmp, 4, patch_off) == 4
+   return 0
+
+fun load_shard_tables(fd, hdr, base_off, exp_tbl, imp_tbl, st):
+   psz = rd_u64_le(hdr + 16)
+   ecnt = rd_u64_le(hdr + 24)
+   icnt = rd_u64_le(hdr + 32)
+   exp_off = 64 + psz
+   exp_used = load64(st)
+   imp_used = load64(st + 8)
+   i = 0
+   cyc i < ecnt:
+      if exp_used >= 256:
+         return -1
+      if pread_all(fd, hdr, 16, exp_off + i * 16) != 16:
+         return -2
+      slot = exp_tbl + exp_used * 16
+      store64(slot, rd_u64_le(hdr))
+      store64(slot + 8, base_off + rd_u64_le(hdr + 8))
+      exp_used = exp_used + 1
+      i = i + 1
+   imp_off = exp_off + ecnt * 16
+   i = 0
+   cyc i < icnt:
+      if imp_used >= 256:
+         return -3
+      if pread_all(fd, hdr, 32, imp_off + i * 32) != 32:
+         return -4
+      slot = imp_tbl + imp_used * 32
+      store64(slot, base_off + rd_u64_le(hdr))
+      store64(slot + 8, rd_u64_le(hdr + 8))
+      store64(slot + 16, rd_u64_le(hdr + 16))
+      store64(slot + 24, rd_u64_le(hdr + 24))
+      imp_used = imp_used + 1
+      i = i + 1
+   store64(st, exp_used)
+   store64(st + 8, imp_used)
+   return 0
+
+fun cmd_merge(argc, argv_tbl, arena):
+   iobuf = arena
+   hdr = arena + 20608
+   tmp = arena + 20736
+   exp_tbl = arena + 20992
+   imp_tbl = arena + 25088
+   st = arena + 33280
+   if argc < 4:
+      puts_cstr("usage: proar_pcache merge <out.bin> <shard1.pcache> [shard2.pcache ...]\n")
+      return 1
+   out_fd = open_rw_create(load64(argv_tbl + 16))
+   if out_fd < 0:
+      puts_cstr("error: cannot create output image\n")
+      return 2
+   store64(st, 0)
+   store64(st + 8, 0)
+   base_off = 0
+   idx = 3
+   shards = 0
+   cyc idx < argc:
+      fd = open_ro(load64(argv_tbl + idx * 8))
+      if fd < 0:
+         syscall(57, out_fd)
+         puts_cstr("error: cannot open shard\n")
+         return 3
+      rc = check_shard_fd(fd, hdr, iobuf)
+      if rc != 0:
+         syscall(57, fd)
+         syscall(57, out_fd)
+         puts_cstr("pcache merge: BAD SHARD code=")
+         put_uint(tmp, 0 - rc)
+         put_nl(tmp)
+         return 4
+      psz = rd_u64_le(hdr + 16)
+      pos = 0
+      cyc pos < psz:
+         want = psz - pos
+         if want > 16384:
+            want = 16384
+         got = pread_all(fd, iobuf, want, 64 + pos)
+         if got <= 0:
+            syscall(57, fd)
+            syscall(57, out_fd)
+            return 5
+         write_all(out_fd, iobuf, got)
+         pos = pos + got
+      if load_shard_tables(fd, hdr, base_off, exp_tbl, imp_tbl, st) != 0:
+         syscall(57, fd)
+         syscall(57, out_fd)
+         puts_cstr("pcache merge: table overflow or read error\n")
+         return 6
+      syscall(57, fd)
+      base_off = base_off + psz
+      shards = shards + 1
+      idx = idx + 1
+
+   # Patch ONLY unresolved cross-shard imports in-place
+   exp_used = load64(st)
+   imp_used = load64(st + 8)
+   patched = 0
+   unresolved = 0
+   i = 0
+   cyc i < imp_used:
+      slot = imp_tbl + i * 32
+      p_off = load64(slot)
+      sym_h = load64(slot + 8)
+      rtype = load64(slot + 16)
+      addend = load64(slot + 24)
+      addr = lookup_export(exp_tbl, exp_used, sym_h)
+      if addr < 0:
+         unresolved = unresolved + 1
+      else:
+         if patch_reloc(out_fd, tmp, p_off, rtype, addr + addend) == 1:
+            patched = patched + 1
+         else:
+            unresolved = unresolved + 1
+      i = i + 1
+   syscall(57, out_fd)
+
+   puts_cstr("pcache merge: OK shards=")
+   put_uint(tmp, shards)
+   puts_cstr(" bytes=")
+   put_uint(tmp, base_off)
+   puts_cstr(" exports=")
+   put_uint(tmp, exp_used)
+   puts_cstr(" patched=")
+   put_uint(tmp, patched)
+   puts_cstr(" unresolved=")
+   put_uint(tmp, unresolved)
+   put_nl(tmp)
+   return 0
+
+fun main():
+   # mmap(NULL, 65536, PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANONYMOUS=34, -1, 0)
+   arena = syscall(222, 0, 65536, 3, 34, -1, 0)
+   if arena <= 0:
+      return 9
+   cmdbuf = arena + 16384
+   argv_tbl = arena + 20480
+   argc = read_cmdline(cmdbuf, argv_tbl)
+   if argc < 2:
+      puts_cstr("usage: proar_pcache <pack|check|merge> ...\n")
+      syscall(215, arena, 65536)
+      return 1
+   cmd = load64(argv_tbl + 8)
+   rc = 1
+   if str_eq(cmd, "pack") == 1:
+      rc = cmd_pack(argc, argv_tbl, arena)
+   else:
+      if str_eq(cmd, "check") == 1:
+         rc = cmd_check(argc, argv_tbl, arena)
+      else:
+         if str_eq(cmd, "merge") == 1:
+            rc = cmd_merge(argc, argv_tbl, arena)
+         else:
+            puts_cstr("error: unknown subcommand\n")
+   syscall(215, arena, 65536)
+   return rc
