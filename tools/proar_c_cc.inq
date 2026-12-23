@@ -1007,6 +1007,22 @@ fun c_atom(st):
          emit_push(st, 0)
          return 0
       emit_load_slot(st, slot)
+      skip_ws(st)
+      if (peek(st) == 43 or peek(st) == 45 or peek(st) == 38 or peek(st) == 124 or peek(st) == 94) and peek_at(st, 1) == 61:
+         aop = peek(st)
+         store64(st + 16, load64(st + 16) + 2)
+         c_cmp(st)
+         emit_bin_alu(st, aop)
+         emit_store_slot(st, slot)
+         emit_load_slot(st, slot)
+         return 0
+      if peek(st) == 61 and peek_at(st, 1) != 61:
+         adv(st)
+         emit_pop(st, 0)
+         c_cmp(st)
+         emit_store_slot(st, slot)
+         emit_load_slot(st, slot)
+         return 0
       if peek(st) == 43 and peek_at(st, 1) == 43:
          store64(st + 16, load64(st + 16) + 2)
          emit_load_slot(st, slot)
