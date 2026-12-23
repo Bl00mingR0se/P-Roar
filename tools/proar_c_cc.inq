@@ -786,6 +786,9 @@ fun c_atom(st):
          if gidx > 0:
             emit_push_imm(st, 0)
             return 0
+         say("MISS:")
+         syscall(64, 1, nptr, nlen)
+         say("")
          say("SITE:c_atom:L718:RC13")
          dump_at(st, 13)
          return 0
