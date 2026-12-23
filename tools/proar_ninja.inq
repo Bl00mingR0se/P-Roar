@@ -146,31 +146,48 @@ fun print_json_escaped(s, tmp):
    cyc i < n:
       c = load8(s + i)
       if c == 8:
-         syscall(64, 1, "\\b", 2)
+         store8(tmp, 92)
+         store8(tmp + 1, 98)
+         syscall(64, 1, tmp, 2)
       else:
          if c == 12:
-            syscall(64, 1, "\\f", 2)
+            store8(tmp, 92)
+            store8(tmp + 1, 102)
+            syscall(64, 1, tmp, 2)
          else:
             if c == 10:
-               syscall(64, 1, "\\n", 2)
+               store8(tmp, 92)
+               store8(tmp + 1, 110)
+               syscall(64, 1, tmp, 2)
             else:
                if c == 13:
-                  syscall(64, 1, "\\r", 2)
+                  store8(tmp, 92)
+                  store8(tmp + 1, 114)
+                  syscall(64, 1, tmp, 2)
                else:
                   if c == 9:
-                     syscall(64, 1, "\\t", 2)
+                     store8(tmp, 92)
+                     store8(tmp + 1, 116)
+                     syscall(64, 1, tmp, 2)
                   else:
                      if c == 92:
-                        syscall(64, 1, "\\\\", 2)
+                        store8(tmp, 92)
+                        store8(tmp + 1, 92)
+                        syscall(64, 1, tmp, 2)
                      else:
                         if c == 34:
-                           syscall(64, 1, "\\\"", 2)
+                           store8(tmp, 92)
+                           store8(tmp + 1, 34)
+                           syscall(64, 1, tmp, 2)
                         else:
                            if c < 32:
-                              syscall(64, 1, "\\u00", 4)
-                              emit_hex_nib(tmp, c >> 4)
-                              emit_hex_nib(tmp + 1, c & 15)
-                              syscall(64, 1, tmp, 2)
+                              store8(tmp, 92)
+                              store8(tmp + 1, 117)
+                              store8(tmp + 2, 48)
+                              store8(tmp + 3, 48)
+                              emit_hex_nib(tmp + 4, c >> 4)
+                              emit_hex_nib(tmp + 5, c & 15)
+                              syscall(64, 1, tmp, 6)
                            else:
                               store8(tmp, c)
                               syscall(64, 1, tmp, 1)
