@@ -2236,7 +2236,7 @@ fun c_func(st):
                   skip_ws(st)
                   if peek(st) == 44 or peek(st) == 41 or peek(st) == 91 or peek(st) == 0:
                      pd = 1
-      if pnlen > 0 and pcount < 6:
+      if pnlen > 0 and pcount < 16:
          sym_add(st, pnptr, pnlen)
          pcount = pcount + 1
       skip_ws(st)
@@ -2259,7 +2259,7 @@ fun c_func(st):
    fn_add(st, nptr, nlen, foff)
    emit_prologue(st)
    pi = 0
-   cyc pi < pcount:
+   cyc pi < pcount and pi < 6:
       emit_save_param(st, pi, pi + 1)
       pi = pi + 1
    c_stmt(st)
