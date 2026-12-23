@@ -1,0 +1,283 @@
+# Apache License 2.0 - ARM64 port of Inquisition-language/bootstrap/p_roar_c_part_e_link.inq
+# P-Roar C-Bridge Part E-Link: Streaming ELF64 Relocation Linker (64 KiB)
+# Reads 'out.o' (ET_REL) -> patches x86_64 & ARM64 relocations -> 'linked.bin'
+# Supports:
+#   x86_64 : R_X86_64_64(1), PC32(2), PLT32(4), 32(10), 32S(11)
+#   ARM64  : ABS64(257), ADR_PREL_PG_HI21(275), ADD_ABS_LO12_NC(277),
+#            JUMP26(282), CALL26(283)
+# Zero Rust | Zero LLVM | Zero libc | Zero Python
+#
+# Arena layout (65536 bytes):
+#        0 .. 32768 : input ET_REL object buffer (32 KiB)
+#    32768 .. 49152 : output ET_EXEC buffer (16 KiB)
+#    49152 .. 57344 : global symbol table (128 * 64B: name[48], addr[8], sz[8])
+#    57344 .. 57600 : state struct st
+
+fun rd16(p):
+   return load8(p) + load8(p + 1) * 256
+
+fun rd32(p):
+   return load8(p) + load8(p + 1) * 256 + load8(p + 2) * 65536 + load8(p + 3) * 16777216
+
+fun rd64(p):
+   return rd32(p) + rd32(p + 4) * 4294967296
+
+fun wr8(p, v):
+   store8(p, v & 255)
+   return 0
+
+fun wr16(p, v):
+   store8(p, v & 255)
+   store8(p + 1, (v >> 8) & 255)
+   return 0
+
+fun wr32(p, v):
+   store8(p, v & 255)
+   store8(p + 1, (v >> 8) & 255)
+   store8(p + 2, (v >> 16) & 255)
+   store8(p + 3, (v >> 24) & 255)
+   return 0
+
+fun wr64(p, v):
+   wr32(p, v & 4294967295)
+   wr32(p + 4, (v >> 32) & 4294967295)
+   return 0
+
+fun zeq(a, b):
+   i = 0
+   cyc i < 47:
+      ca = load8(a + i)
+      cb = load8(b + i)
+      if ca != cb:
+         return 0
+      if ca == 0:
+         return 1
+      i = i + 1
+   return 1
+
+fun copy_z(dst, src, maxn):
+   i = 0
+   cyc i < maxn:
+      b = load8(src + i)
+      store8(dst + i, b)
+      if b == 0:
+         return i
+      i = i + 1
+   store8(dst + maxn, 0)
+   return maxn
+
+fun gsym_add(st, name_p, addr):
+   base = load64(st + 16)
+   cnt = load64(st + 24)
+   if cnt >= 128:
+      return 0
+   ent = base + cnt * 64
+   copy_z(ent, name_p, 47)
+   store64(ent + 48, addr)
+   store64(st + 24, cnt + 1)
+   return 1
+
+fun gsym_find(st, name_p):
+   base = load64(st + 16)
+   cnt = load64(st + 24)
+   i = 0
+   cyc i < cnt:
+      ent = base + i * 64
+      if zeq(ent, name_p) == 1:
+         return load64(ent + 48)
+      i = i + 1
+   return 0 - 1
+
+fun apply_reloc(buf, e_mach, r_off, r_type, SA, P):
+   # x86_64 relocations (e_machine == 62)
+   if e_mach == 62:
+      if r_type == 1:
+         wr64(buf + r_off, SA)
+         return 1
+      if r_type == 2 or r_type == 4:
+         wr32(buf + r_off, (SA) - P)
+         return 1
+      if r_type == 10 or r_type == 11:
+         wr32(buf + r_off, SA)
+         return 1
+      return 0
+   # AArch64 relocations (e_machine == 183)
+   if e_mach == 183:
+      if r_type == 257:
+         wr64(buf + r_off, SA)
+         return 1
+      if r_type == 282 or r_type == 283:
+         insn = rd32(buf + r_off)
+         imm26 = (((SA) - P) >> 2) & 67108863
+         wr32(buf + r_off, (insn & 4227858432) | imm26)
+         return 1
+      if r_type == 275:
+         insn = rd32(buf + r_off)
+         pg_s = (SA) & (0 - 4096)
+         pg_p = P & (0 - 4096)
+         imm21 = ((pg_s - pg_p) >> 12) & 2097151
+         lo2 = imm21 & 3
+         hi19 = (imm21 >> 2) & 524287
+         wr32(buf + r_off, (insn & 2667577375) | (lo2 << 29) | (hi19 << 5))
+         return 1
+      if r_type == 277:
+         insn = rd32(buf + r_off)
+         lo12 = (SA) & 4095
+         wr32(buf + r_off, (insn & 4290774015) | (lo12 << 10))
+         return 1
+      return 0
+   return 0
+
+arena = syscall(222, 0, 65536, 3, 34, 0 - 1, 0)
+if arena == 0 or arena == 0 - 1:
+   return 1
+
+out = arena + 32768
+gsym = arena + 49152
+st = arena + 57344
+store64(st + 0, arena)
+store64(st + 8, out)
+store64(st + 16, gsym)
+store64(st + 24, 0)
+
+fd = syscall(56, 0 - 100, "out.o", 0, 0)
+if fd < 0:
+   return 2
+nr = syscall(63, fd, arena, 32768)
+syscall(57, fd)
+if nr < 64:
+   return 3
+
+# Verify ELF64 ET_REL header
+if load8(arena) != 127 or load8(arena + 1) != 69 or load8(arena + 2) != 76 or load8(arena + 3) != 70:
+   return 4
+e_type = rd16(arena + 16)
+e_mach = rd16(arena + 18)
+e_shoff = rd64(arena + 40)
+e_shentsz = rd16(arena + 58)
+e_shnum = rd16(arena + 60)
+if e_type != 1:
+   return 5
+
+# Locate .text (SHT_PROGBITS=1, SHF_EXECINSTR=4), .symtab (2), .strtab (3), .rela.text (4)
+text_off = 0
+text_sz = 0
+sym_off = 0
+sym_sz = 0
+str_off = 0
+rela_off = 0
+rela_sz = 0
+
+si = 0
+cyc si < e_shnum:
+   sh = arena + e_shoff + si * e_shentsz
+   sh_type = rd32(sh + 4)
+   sh_flags = rd64(sh + 8)
+   sh_off = rd64(sh + 24)
+   sh_size = rd64(sh + 32)
+   if sh_type == 1 and (sh_flags & 4) != 0 and text_sz == 0:
+      text_off = sh_off
+      text_sz = sh_size
+   if sh_type == 2:
+      sym_off = sh_off
+      sym_sz = sh_size
+   if sh_type == 3 and str_off == 0 and si != rd16(arena + 62):
+      str_off = sh_off
+   if sh_type == 4:
+      rela_off = sh_off
+      rela_sz = sh_size
+   si = si + 1
+
+if text_sz == 0:
+   return 6
+
+vbase = 4194304
+entry = vbase + 120
+
+# Copy .text into output ELF64 ET_EXEC image (header at 0..120)
+i = 0
+cyc i < 120:
+   store8(out + i, 0)
+   i = i + 1
+store8(out + 0, 127)
+store8(out + 1, 69)
+store8(out + 2, 76)
+store8(out + 3, 70)
+store8(out + 4, 2)
+store8(out + 5, 1)
+store8(out + 6, 1)
+wr16(out + 16, 2)
+wr16(out + 18, e_mach)
+wr32(out + 20, 1)
+wr64(out + 24, entry)
+wr64(out + 32, 64)
+wr16(out + 52, 64)
+wr16(out + 54, 56)
+wr16(out + 56, 1)
+
+# PT_LOAD segment header at out + 64
+total_sz = 120 + text_sz
+wr32(out + 64, 1)
+wr32(out + 68, 5)
+wr64(out + 72, 0)
+wr64(out + 80, vbase)
+wr64(out + 88, vbase)
+wr64(out + 96, total_sz)
+wr64(out + 104, total_sz)
+wr64(out + 112, 4096)
+
+ti = 0
+cyc ti < text_sz:
+   store8(out + 120 + ti, load8(arena + text_off + ti))
+   ti = ti + 1
+
+# Pass 1: collect global symbol table from .symtab
+if sym_sz > 0 and str_off > 0:
+   n_sym = sym_sz / 24
+   k = 0
+   cyc k < n_sym:
+      sy = arena + sym_off + k * 24
+      st_name = rd32(sy + 0)
+      st_val = rd64(sy + 8)
+      if st_name > 0:
+         gsym_add(st, arena + str_off + st_name, entry + st_val)
+      k = k + 1
+
+# Pass 2: apply all .rela.text relocations
+applied = 0
+if rela_sz > 0 and sym_sz > 0:
+   n_rel = rela_sz / 24
+   ri = 0
+   cyc ri < n_rel:
+      re = arena + rela_off + ri * 24
+      r_off = rd64(re + 0)
+      r_info = rd64(re + 8)
+      r_add = rd64(re + 16)
+      r_sym = (r_info >> 32) & 4294967295
+      r_type = r_info & 4294967295
+      sy = arena + sym_off + r_sym * 24
+      st_name = rd32(sy + 0)
+      s_addr = entry + rd64(sy + 8)
+      if st_name > 0:
+         found = gsym_find(st, arena + str_off + st_name)
+         if found >= 0:
+            s_addr = found
+      p_addr = entry + r_off
+      if apply_reloc(out + 120, e_mach, r_off, r_type, s_addr + r_add, p_addr) == 1:
+         applied = applied + 1
+      ri = ri + 1
+
+fd_out = syscall(56, 0 - 100, "linked.bin.part", 577, 493)
+if fd_out < 0:
+   return 7
+nw = syscall(64, fd_out, out, total_sz)
+syscall(57, fd_out)
+if nw != total_sz:
+   return 8
+rc = syscall(38, 0 - 100, "linked.bin.part", 0 - 100, "linked.bin")
+if rc < 0:
+   return 9
+
+syscall(215, arena, 65536)
+say("P-Roar Part E-Link ELF64 reloc OK")
+return 0
