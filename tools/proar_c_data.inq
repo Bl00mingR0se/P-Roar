@@ -404,6 +404,7 @@ fun emit_init_value(st, last_p, last_l, sec_id, elem_sz):
 fun scan_globals(st):
    buf = load64(st + 0)
    depth = 0
+   skip_typedef = 0
    cyc peek(st) != 0:
       skip_ws(st)
       c = peek(st)
@@ -430,78 +431,90 @@ fun scan_globals(st):
                            depth = depth - 1
                         adv(st)
                      else:
-                        if depth == 0 and is_alpha(c) == 1:
-                           is_const = 0
-                           is_extern = 0
-                           is_static = 0
-                           elem_sz = 8
-                           last_p = buf + load64(st + 40)
-                           last_l = 0
-                           done = 0
-                           cyc done == 0 and peek(st) != 0:
-                              skip_ws(st)
-                              if peek(st) == 42:
-                                 elem_sz = 8
-                                 adv(st)
-                              else:
-                                 if is_alpha(peek(st)) == 1:
-                                    wp = buf + load64(st + 40)
-                                    ws = load64(st + 40)
-                                    cyc is_alnum(peek(st)):
-                                       adv(st)
-                                    wl = load64(st + 40) - ws
-                                    if match_kw(wp, wl, "const") == 1:
-                                       is_const = 1
-                                    if match_kw(wp, wl, "static") == 1:
-                                       is_static = 1
-                                    if match_kw(wp, wl, "extern") == 1:
-                                       is_extern = 1
-                                    if is_qual(wp, wl) == 0:
-                                       elem_sz = type_width(st, wp, wl, elem_sz)
-                                       last_p = wp
-                                       last_l = wl
+                        if depth == 0 and skip_typedef == 1:
+                           cyc peek(st) != 0 and peek(st) != 59:
+                              adv(st)
+                           if peek(st) == 59:
+                              adv(st)
+                           skip_typedef = 0
+                        else:
+                           if depth == 0 and is_alpha(c) == 1:
+                              is_const = 0
+                              is_extern = 0
+                              is_static = 0
+                              is_typedef = 0
+                              elem_sz = 8
+                              last_p = buf + load64(st + 40)
+                              last_l = 0
+                              done = 0
+                              cyc done == 0 and peek(st) != 0:
+                                 skip_ws(st)
+                                 if peek(st) == 42:
+                                    elem_sz = 8
+                                    adv(st)
                                  else:
-                                    done = 1
-                           skip_ws(st)
-                           nc = peek(st)
-                           if is_extern == 0 and last_l > 0 and (nc == 61 or nc == 59 or nc == 91):
-                              bind = 17
-                              if is_static == 1:
-                                 bind = 1
-                              store64(st + 80, bind)
-                              arr_len = 1
-                              if nc == 91:
-                                 adv(st)
-                                 skip_ws(st)
-                                 if is_digit(peek(st)) == 1:
-                                    arr_len = parse_scalar(st)
-                                 cyc peek(st) != 0 and peek(st) != 93:
-                                    adv(st)
-                                 if peek(st) == 93:
-                                    adv(st)
-                                 skip_ws(st)
-                                 nc = peek(st)
-                              if nc == 59:
-                                 sz = elem_sz * arr_len
-                                 al = calc_align(elem_sz)
-                                 boff = align_up(load64(st + 72), al)
-                                 add_dsym(st, last_p, last_l, 4, boff, sz)
-                                 store64(st + 72, boff + sz)
-                                 adv(st)
-                              else:
-                                 if nc == 61:
+                                    if is_alpha(peek(st)) == 1:
+                                       wp = buf + load64(st + 40)
+                                       ws = load64(st + 40)
+                                       cyc is_alnum(peek(st)):
+                                          adv(st)
+                                       wl = load64(st + 40) - ws
+                                       if match_kw(wp, wl, "const") == 1:
+                                          is_const = 1
+                                       if match_kw(wp, wl, "static") == 1:
+                                          is_static = 1
+                                       if match_kw(wp, wl, "extern") == 1:
+                                          is_extern = 1
+                                       if match_kw(wp, wl, "typedef") == 1:
+                                          is_typedef = 1
+                                       if is_qual(wp, wl) == 0:
+                                          elem_sz = type_width(st, wp, wl, elem_sz)
+                                          last_p = wp
+                                          last_l = wl
+                                    else:
+                                       done = 1
+                              skip_ws(st)
+                              nc = peek(st)
+                              if is_typedef == 1 and nc == 123:
+                                 skip_typedef = 1
+                              if is_extern == 0 and is_typedef == 0 and last_l > 0 and (nc == 61 or nc == 59 or nc == 91):
+                                 bind = 17
+                                 if is_static == 1:
+                                    bind = 1
+                                 store64(st + 80, bind)
+                                 arr_len = 1
+                                 if nc == 91:
                                     adv(st)
                                     skip_ws(st)
-                                    sec_id = 3
-                                    if is_const == 1:
-                                       sec_id = 2
-                                    emit_init_value(st, last_p, last_l, sec_id, elem_sz)
-                                    cyc peek(st) != 0 and peek(st) != 59:
+                                    if is_digit(peek(st)) == 1:
+                                       arr_len = parse_scalar(st)
+                                    cyc peek(st) != 0 and peek(st) != 93:
                                        adv(st)
-                                    if peek(st) == 59:
+                                    if peek(st) == 93:
                                        adv(st)
-                        else:
-                           adv(st)
+                                    skip_ws(st)
+                                    nc = peek(st)
+                                 if nc == 59:
+                                    sz = elem_sz * arr_len
+                                    al = calc_align(elem_sz)
+                                    boff = align_up(load64(st + 72), al)
+                                    add_dsym(st, last_p, last_l, 4, boff, sz)
+                                    store64(st + 72, boff + sz)
+                                    adv(st)
+                                 else:
+                                    if nc == 61:
+                                       adv(st)
+                                       skip_ws(st)
+                                       sec_id = 3
+                                       if is_const == 1:
+                                          sec_id = 2
+                                       emit_init_value(st, last_p, last_l, sec_id, elem_sz)
+                                       cyc peek(st) != 0 and peek(st) != 59:
+                                          adv(st)
+                                       if peek(st) == 59:
+                                          adv(st)
+                           else:
+                              adv(st)
    return 0
 
 fun dump_dsym(arena):
@@ -589,7 +602,7 @@ fun run_data(st):
    if write_atomic("dsym.tmp.part", "dsym.tmp", dbuf, 16 + dc * 56) != 0:
       return 4
 
-   say("P-Roar Pillar 5B dsym.tmp OK")
+   say("P-Roar Pillar 5B v3.1 dsym.tmp OK")
    return 0
 
 arena = syscall(222, 0, 262144, 3, 34, 0 - 1, 0)
