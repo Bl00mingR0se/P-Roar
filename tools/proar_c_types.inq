@@ -1,11 +1,17 @@
-# Apache License 2.0 - ARM64 port of Inquisition-language/bootstrap/p_roar_c_part_b_types.inq
-# P-Roar C-Bridge Part B0: struct / union / array Layout Engine
-# Flat 64 KiB mmap arena | Zero Rust | Zero LLVM | Zero libc
-# Scans 'in.c' for struct/union definitions, computes field offsets & sizes
-# Writes atomic 'layout.tmp.part' -> 'layout.tmp' (binary table)
-#
-# Layout entry (48B each, up to 128 entries at 49152..55296):
-#   name[24], field_name[16] -> Wait: compact 32B: type_name[16], offset[8], size[8]
+# Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
+# tools/proar_c_types.inq v2 - Pillar 5A Real AAPCS64 Struct/Union/Array Layout Engine
+# Flat 128 KiB mmap arena | Zero Rust | Zero LLVM | Zero libc | Zero recursion
+# Compatible binary output: u64 count + count * 40 B (name[24], offset[8], size[8])
+# Modes:
+#   proar_c_types        -> scans 'in.c', writes atomic 'layout.tmp.part' -> 'layout.tmp'
+#   proar_c_types dump   -> prints entries from 'layout.tmp'
+# Fixes vs v1:
+#   - True AAPCS64 trailing alignment padding for struct & union
+#   - Handles qualifiers: const, volatile, unsigned, signed, struct, union
+#   - Handles bool / _Bool (1), char/u8/i8 (1), short/u16/i16 (2), int/float/u32/i32 (4), ptr/64-bit (8)
+#   - Resolves nested struct/union types already emitted into layout table
+#   - Handles typedef struct { ... } Name; and multi-pointer ** fields
+#   - Up to 512 entries (20,480 B) and 96 KiB input file
 
 fun is_alpha(c):
    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
@@ -15,6 +21,9 @@ fun is_alnum(c):
 
 fun is_digit(c):
    return c >= 48 and c <= 57
+
+fun is_ws(c):
+   return c == 32 or c == 9 or c == 10 or c == 13
 
 fun match_kw(p, n, kw):
    i = 0
@@ -35,18 +44,90 @@ fun copy_z(dst, src, n):
    store8(dst + n, 0)
    return 0
 
-fun type_size(p, n):
-   if match_kw(p, n, "char") or match_kw(p, n, "uint8_t") or match_kw(p, n, "int8_t"):
+fun c_strlen(p):
+   n = 0
+   cyc load8(p + n) != 0:
+      n = n + 1
+   return n
+
+fun write_str(fd, s):
+   syscall(64, fd, s, c_strlen(s))
+   return 0
+
+fun print_u64(buf, n):
+   if n == 0:
+      syscall(64, 1, "0", 1)
+      return 0
+   i = 30
+   store8(buf + 31, 0)
+   cyc n > 0 and i >= 0:
+      d = n % 10
+      store8(buf + i, 48 + d)
+      n = n / 10
+      i = i - 1
+   start = i + 1
+   syscall(64, 1, buf + start, 31 - start)
+   return 0
+
+fun set_proc_cmdline(p):
+   store8(p + 0, 47)
+   store8(p + 1, 112)
+   store8(p + 2, 114)
+   store8(p + 3, 111)
+   store8(p + 4, 99)
+   store8(p + 5, 47)
+   store8(p + 6, 115)
+   store8(p + 7, 101)
+   store8(p + 8, 108)
+   store8(p + 9, 102)
+   store8(p + 10, 47)
+   store8(p + 11, 99)
+   store8(p + 12, 109)
+   store8(p + 13, 100)
+   store8(p + 14, 108)
+   store8(p + 15, 105)
+   store8(p + 16, 110)
+   store8(p + 17, 101)
+   store8(p + 18, 0)
+   return 0
+
+fun is_dump_mode(arena):
+   path = arena + 128000
+   buf = arena + 128032
+   set_proc_cmdline(path)
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      return 0
+   n = syscall(63, fd, buf, 255)
+   syscall(57, fd)
+   if n <= 0:
+      return 0
+   i = 0
+   cyc i < n and load8(buf + i) != 0:
+      i = i + 1
+   i = i + 1
+   if i >= n:
+      return 0
+   if i + 4 <= n and load8(buf + i) == 100 and load8(buf + i + 1) == 117 and load8(buf + i + 2) == 109 and load8(buf + i + 3) == 112 and (i + 4 == n or load8(buf + i + 4) == 0):
       return 1
-   if match_kw(p, n, "short") or match_kw(p, n, "uint16_t") or match_kw(p, n, "int16_t"):
-      return 2
-   if match_kw(p, n, "int") or match_kw(p, n, "float") or match_kw(p, n, "uint32_t") or match_kw(p, n, "int32_t"):
-      return 4
-   return 8
+   return 0
+
+fun find_rec_size(st, name_p, name_n):
+   cnt = load64(st + 16)
+   tab = load64(st + 8)
+   i = 0
+   cyc i < cnt:
+      base = tab + i * 40
+      if load64(base + 24) == 0 and match_kw(name_p, name_n, base) == 1:
+         return load64(base + 32)
+      i = i + 1
+   return 0
 
 fun add_rec(st, name_p, name_n, off, sz):
+   if name_n <= 0:
+      return 0
    cnt = load64(st + 16)
-   if cnt >= 128:
+   if cnt >= 512:
       return 0
    base = load64(st + 8) + cnt * 40
    copy_z(base, name_p, name_n)
@@ -55,109 +136,275 @@ fun add_rec(st, name_p, name_n, off, sz):
    store64(st + 16, cnt + 1)
    return 0
 
-arena = syscall(222, 0, 65536, 3, 34, 0 - 1, 0)
+fun is_qualifier(p, n):
+   if match_kw(p, n, "const") == 1 or match_kw(p, n, "volatile") == 1:
+      return 1
+   if match_kw(p, n, "unsigned") == 1 or match_kw(p, n, "signed") == 1:
+      return 1
+   if match_kw(p, n, "struct") == 1 or match_kw(p, n, "union") == 1:
+      return 1
+   return 0
+
+fun type_size(st, p, n):
+   if match_kw(p, n, "char") == 1 or match_kw(p, n, "uint8_t") == 1 or match_kw(p, n, "int8_t") == 1 or match_kw(p, n, "bool") == 1 or match_kw(p, n, "_Bool") == 1:
+      return 1
+   if match_kw(p, n, "short") == 1 or match_kw(p, n, "uint16_t") == 1 or match_kw(p, n, "int16_t") == 1:
+      return 2
+   if match_kw(p, n, "int") == 1 or match_kw(p, n, "float") == 1 or match_kw(p, n, "uint32_t") == 1 or match_kw(p, n, "int32_t") == 1:
+      return 4
+   if match_kw(p, n, "long") == 1 or match_kw(p, n, "double") == 1 or match_kw(p, n, "uint64_t") == 1 or match_kw(p, n, "int64_t") == 1 or match_kw(p, n, "size_t") == 1 or match_kw(p, n, "ssize_t") == 1:
+      return 8
+   found = find_rec_size(st, p, n)
+   if found > 0:
+      return found
+   return 8
+
+fun calc_align(sz):
+   if sz <= 1:
+      return 1
+   if sz <= 2:
+      return 2
+   if sz <= 4:
+      return 4
+   return 8
+
+fun align_up(off, al):
+   if al <= 1:
+      return off
+   rem = off % al
+   if rem != 0:
+      return off + (al - rem)
+   return off
+
+fun dump_layout(arena):
+   tab = arena + 98304
+   nbuf = arena + 128512
+   fd = syscall(56, 0 - 100, "layout.tmp", 0, 0)
+   if fd < 0:
+      say("proar_c_types: cannot open layout.tmp")
+      return 2
+   cnt = 0
+   n1 = syscall(63, fd, arena + 128576, 8)
+   if n1 != 8:
+      syscall(57, fd)
+      return 3
+   cnt = load64(arena + 128576)
+   if cnt > 512:
+      cnt = 512
+   if cnt > 0:
+      syscall(63, fd, tab, cnt * 40)
+   syscall(57, fd)
+   i = 0
+   cyc i < cnt:
+      base = tab + i * 40
+      write_str(1, base)
+      syscall(64, 1, " off=", 5)
+      print_u64(nbuf, load64(base + 24))
+      syscall(64, 1, " size=", 6)
+      print_u64(nbuf, load64(base + 32))
+      say("")
+      i = i + 1
+   syscall(64, 1, "entries=", 8)
+   print_u64(nbuf, cnt)
+   say("")
+   return 0
+
+fun skip_ws(buf, p, nread):
+   cyc p < nread and is_ws(load8(buf + p)) == 1:
+      p = p + 1
+   return p
+
+fun skip_comment(buf, p, nread):
+   if p + 1 < nread and load8(buf + p) == 47 and load8(buf + p + 1) == 47:
+      p = p + 2
+      cyc p < nread and load8(buf + p) != 10:
+         p = p + 1
+      return p
+   if p + 1 < nread and load8(buf + p) == 47 and load8(buf + p + 1) == 42:
+      p = p + 2
+      cyc p + 1 < nread and (load8(buf + p) != 42 or load8(buf + p + 1) != 47):
+         p = p + 1
+      if p + 1 < nread:
+         return p + 2
+      return nread
+   return p
+
+# Arena layout (131072 B = 128 KiB flat mmap):
+#   0      .. 98303  : input buffer (in.c up to 96 KiB)
+#   98304  .. 118783 : layout table (512 entries x 40 B)
+#   126976 .. 127999 : state (+0 arena, +8 tab, +16 cnt)
+#   128000 .. 128511 : cmdline scratch
+#   128512 .. 128575 : numbuf / count read buf
+arena = syscall(222, 0, 131072, 3, 34, 0 - 1, 0)
 if arena == 0:
    return 1
-st = arena + 57344
+
+if is_dump_mode(arena) == 1:
+   rc = dump_layout(arena)
+   syscall(215, arena, 131072)
+   return rc
+
+st = arena + 126976
 store64(st + 0, arena)
-store64(st + 8, arena + 49152)
+store64(st + 8, arena + 98304)
 store64(st + 16, 0)
 
 fd_in = syscall(56, 0 - 100, "in.c", 0, 0)
 if fd_in < 0:
+   syscall(215, arena, 131072)
    return 2
-nread = syscall(63, fd_in, arena, 49151)
+nread = syscall(63, fd_in, arena, 98303)
 syscall(57, fd_in)
 if nread < 0:
+   syscall(215, arena, 131072)
    return 3
 store8(arena + nread, 0)
 
 p = 0
 cyc p < nread:
-   if is_alpha(load8(arena + p)):
-      s = p
-      cyc p < nread and is_alnum(load8(arena + p)):
-         p = p + 1
-      tlen = p - s
-      is_st = match_kw(arena + s, tlen, "struct")
-      is_un = match_kw(arena + s, tlen, "union")
-      if is_st or is_un:
-         cyc p < nread and (load8(arena + p) == 32 or load8(arena + p) == 9 or load8(arena + p) == 10):
-            p = p + 1
-         ns = p
-         cyc p < nread and is_alnum(load8(arena + p)):
-            p = p + 1
-         nlen = p - ns
-         cyc p < nread and (load8(arena + p) == 32 or load8(arena + p) == 9 or load8(arena + p) == 10):
-            p = p + 1
-         if p < nread and load8(arena + p) == 123:
-            p = p + 1
-            cur_off = 0
-            max_sz = 0
-            cyc p < nread and load8(arena + p) != 125:
-               cyc p < nread and (load8(arena + p) == 32 or load8(arena + p) == 9 or load8(arena + p) == 10 or load8(arena + p) == 13 or load8(arena + p) == 59):
-                  p = p + 1
-               if p < nread and load8(arena + p) != 125 and is_alpha(load8(arena + p)):
-                  fts = p
-                  cyc p < nread and is_alnum(load8(arena + p)):
-                     p = p + 1
-                  esz = type_size(arena + fts, p - fts)
-                  cyc p < nread and (load8(arena + p) == 32 or load8(arena + p) == 9):
-                     p = p + 1
-                  if p < nread and load8(arena + p) == 42:
-                     esz = 8
-                     p = p + 1
-                  cyc p < nread and (load8(arena + p) == 32 or load8(arena + p) == 9):
-                     p = p + 1
-                  fns = p
-                  cyc p < nread and is_alnum(load8(arena + p)):
-                     p = p + 1
-                  fnlen = p - fns
-                  arr_n = 1
-                  cyc p < nread and (load8(arena + p) == 32 or load8(arena + p) == 9):
-                     p = p + 1
-                  if p < nread and load8(arena + p) == 91:
-                     p = p + 1
-                     arr_n = 0
-                     cyc p < nread and is_digit(load8(arena + p)):
-                        arr_n = arr_n * 10 + (load8(arena + p) - 48)
-                        p = p + 1
-                     if arr_n == 0:
-                        arr_n = 1
-                     if p < nread and load8(arena + p) == 93:
-                        p = p + 1
-                  fsz = esz * arr_n
-                  if is_un:
-                     add_rec(st, arena + fns, fnlen, 0, fsz)
-                     if fsz > max_sz:
-                        max_sz = fsz
-                  else:
-                     rem = cur_off % esz
-                     if rem != 0:
-                        cur_off = cur_off + (esz - rem)
-                     add_rec(st, arena + fns, fnlen, cur_off, fsz)
-                     cur_off = cur_off + fsz
-               else:
-                  p = p + 1
-            if nlen > 0:
-               if is_un:
-                  add_rec(st, arena + ns, nlen, 0, max_sz)
-               else:
-                  add_rec(st, arena + ns, nlen, 0, cur_off)
+   p2 = skip_comment(arena, p, nread)
+   if p2 != p:
+      p = p2
    else:
-      p = p + 1
+      if is_alpha(load8(arena + p)) == 1:
+         s = p
+         cyc p < nread and is_alnum(load8(arena + p)) == 1:
+            p = p + 1
+         tlen = p - s
+         is_st = match_kw(arena + s, tlen, "struct")
+         is_un = match_kw(arena + s, tlen, "union")
+         if is_st == 1 or is_un == 1:
+            p = skip_ws(arena, p, nread)
+            ns = p
+            nlen = 0
+            if p < nread and is_alpha(load8(arena + p)) == 1:
+               cyc p < nread and is_alnum(load8(arena + p)) == 1:
+                  p = p + 1
+               nlen = p - ns
+               p = skip_ws(arena, p, nread)
+            if p < nread and load8(arena + p) == 123:
+               p = p + 1
+               cur_off = 0
+               max_sz = 0
+               max_al = 1
+               bdone = 0
+               cyc p < nread and bdone == 0:
+                  p = skip_ws(arena, p, nread)
+                  p2 = skip_comment(arena, p, nread)
+                  if p2 != p:
+                     p = p2
+                  else:
+                     if p < nread and load8(arena + p) == 59:
+                        p = p + 1
+                     else:
+                        if p >= nread or load8(arena + p) == 125:
+                           bdone = 1
+                        else:
+                           if is_alpha(load8(arena + p)) == 1:
+                              # Skip qualifiers (const, volatile, unsigned, signed, struct, union)
+                              qdone = 0
+                              esz = 8
+                              saw_type = 0
+                              is_unsigned_char_chk = 0
+                              cyc qdone == 0 and p < nread:
+                                 p = skip_ws(arena, p, nread)
+                                 if p < nread and is_alpha(load8(arena + p)) == 1:
+                                    fts = p
+                                    cyc p < nread and is_alnum(load8(arena + p)) == 1:
+                                       p = p + 1
+                                    ftlen = p - fts
+                                    if is_qualifier(arena + fts, ftlen) == 1:
+                                       if match_kw(arena + fts, ftlen, "unsigned") == 1:
+                                          is_unsigned_char_chk = 1
+                                    else:
+                                       esz = type_size(st, arena + fts, ftlen)
+                                       saw_type = 1
+                                       qdone = 1
+                                 else:
+                                    qdone = 1
+                              if saw_type == 0 and is_unsigned_char_chk == 1:
+                                 esz = 4
+                              p = skip_ws(arena, p, nread)
+                              # Handle single or multi-level pointers (*, **)
+                              cyc p < nread and load8(arena + p) == 42:
+                                 esz = 8
+                                 p = p + 1
+                                 p = skip_ws(arena, p, nread)
+                              fns = p
+                              fnlen = 0
+                              if p < nread and is_alpha(load8(arena + p)) == 1:
+                                 cyc p < nread and is_alnum(load8(arena + p)) == 1:
+                                    p = p + 1
+                                 fnlen = p - fns
+                              arr_n = 1
+                              p = skip_ws(arena, p, nread)
+                              if p < nread and load8(arena + p) == 91:
+                                 p = p + 1
+                                 arr_n = 0
+                                 cyc p < nread and is_digit(load8(arena + p)) == 1:
+                                    arr_n = arr_n * 10 + (load8(arena + p) - 48)
+                                    p = p + 1
+                                 if arr_n == 0:
+                                    arr_n = 1
+                                 cyc p < nread and load8(arena + p) != 93:
+                                    p = p + 1
+                                 if p < nread and load8(arena + p) == 93:
+                                    p = p + 1
+                              fsz = esz * arr_n
+                              fal = calc_align(esz)
+                              if fal > max_al:
+                                 max_al = fal
+                              if is_un == 1:
+                                 if fnlen > 0:
+                                    add_rec(st, arena + fns, fnlen, 0, fsz)
+                                 if fsz > max_sz:
+                                    max_sz = fsz
+                              else:
+                                 cur_off = align_up(cur_off, fal)
+                                 if fnlen > 0:
+                                    add_rec(st, arena + fns, fnlen, cur_off, fsz)
+                                 cur_off = cur_off + fsz
+                              cyc p < nread and load8(arena + p) != 59 and load8(arena + p) != 125:
+                                 p = p + 1
+                              if p < nread and load8(arena + p) == 59:
+                                 p = p + 1
+                           else:
+                              p = p + 1
+               if p < nread and load8(arena + p) == 125:
+                  p = p + 1
+               # Support typedef struct { ... } Name;
+               if nlen == 0:
+                  p = skip_ws(arena, p, nread)
+                  if p < nread and is_alpha(load8(arena + p)) == 1:
+                     ns = p
+                     cyc p < nread and is_alnum(load8(arena + p)) == 1:
+                        p = p + 1
+                     nlen = p - ns
+               if nlen > 0:
+                  if is_un == 1:
+                     tot = align_up(max_sz, max_al)
+                     add_rec(st, arena + ns, nlen, 0, tot)
+                  else:
+                     tot = align_up(cur_off, max_al)
+                     add_rec(st, arena + ns, nlen, 0, tot)
+      else:
+         p = p + 1
 
 cnt = load64(st + 16)
 fd_out = syscall(56, 0 - 100, "layout.tmp.part", 577, 420)
 if fd_out < 0:
+   syscall(215, arena, 131072)
    return 4
 syscall(64, fd_out, st + 16, 8)
-syscall(64, fd_out, load64(st + 8), cnt * 40)
+if cnt > 0:
+   syscall(64, fd_out, load64(st + 8), cnt * 40)
 syscall(57, fd_out)
 rc = syscall(38, 0 - 100, "layout.tmp.part", 0 - 100, "layout.tmp")
 if rc < 0:
+   syscall(215, arena, 131072)
    return 5
 
-syscall(215, arena, 65536)
-say("P-Roar Part B0 V5 layout OK")
+nbuf = arena + 128512
+syscall(215, arena, 131072)
+say("P-Roar Pillar 5A layout.tmp OK")
 return 0
