@@ -1306,6 +1306,19 @@ fun c_stmt(st):
             slot = sym_add(st, pptr, plen)
          emit_load_slot(st, slot)
          skip_ws(st)
+         if peek(st) == 45 and peek_at(st, 1) == 62:
+            store64(st + 16, load64(st + 16) + 2)
+            skip_ws(st)
+            fs = load64(st + 16)
+            cyc is_alnum(peek(st)):
+               adv(st)
+            foff = layout_find(st, load64(st + 0) + fs, load64(st + 16) - fs)
+            emit_pop(st, 9)
+            if foff > 0 and foff <= 4095:
+               emit_insn(st, 2432696617 | ((foff & 4095) << 10))
+            emit_insn(st, 4181721376)
+            emit_push(st, 0)
+            skip_ws(st)
          is_inc = 0
          if peek(st) == 43 and peek_at(st, 1) == 43:
             is_inc = 1
