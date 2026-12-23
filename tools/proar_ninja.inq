@@ -1281,7 +1281,7 @@ fun run_dag_build(path, arena, req_jobs):
    state = arena + 283776
    order = arena + 655360
    numbuf = arena + 21120
-   arm = is_arm_host(arena + 21376 + 128)
+   arm = is_arm_host(arena + 660000)
    eff_j = 1
    if arm == 0 and req_jobs > 1:
       eff_j = req_jobs
@@ -1433,8 +1433,8 @@ cmd = load64(tbl + 8)
 sp = pairbuf + 32
 
 if is_cmd_version(cmd, sp) == 1:
-   say("proar_ninja 1.14.0-proar v4 (Apache-2.0, zero-GC DAG)")
-   arm = is_arm_host(statbuf + 128)
+   say("proar_ninja 1.14.0-proar v4.1 (Apache-2.0, zero-GC DAG)")
+   arm = is_arm_host(arena + 660000)
    if arm == 1:
       say("scheduler: ARM64 sequential (jobs=1)")
    else:
