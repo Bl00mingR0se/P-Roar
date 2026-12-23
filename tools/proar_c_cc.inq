@@ -590,7 +590,7 @@ fun c_atom(st):
       nptr = load64(st + 0) + s
       slot = sym_find(st, nptr, nlen)
       if slot == 0:
-         store64(st + 136, 13)
+         dump_at(st, 13)
          return 0
       emit_lea_disp(st, 0, 0 - (slot * 8))
       emit_push(st, 0)
@@ -624,7 +624,7 @@ fun c_atom(st):
       nptr = load64(st + 0) + s
       slot = sym_find(st, nptr, nlen)
       if slot == 0:
-         store64(st + 136, 13)
+         dump_at(st, 13)
          return 0
       emit_load_slot(st, slot)
       emit_push_imm(st, 1)
@@ -706,7 +706,7 @@ fun c_atom(st):
          return 0
       slot = sym_find(st, nptr, nlen)
       if slot == 0:
-         store64(st + 136, 13)
+         dump_at(st, 13)
          return 0
       if peek(st) == 91:
          adv(st)
@@ -747,7 +747,7 @@ fun c_atom(st):
             emit_bin_alu(st, 45)
             emit_store_slot(st, slot)
       return 0
-   store64(st + 136, 14)
+   dump_at(st, 14)
    return 0
 
 fun c_mul(st):
@@ -1358,7 +1358,7 @@ fun c_stmt(st):
          store64(st + 16, load64(st + 16) + 2)
          slot = sym_find(st, nptr, nlen)
          if slot == 0:
-            store64(st + 136, 13)
+            dump_at(st, 13)
             return 0
          emit_load_slot(st, slot)
          emit_push_imm(st, 1)
@@ -1372,7 +1372,7 @@ fun c_stmt(st):
          store64(st + 16, load64(st + 16) + 2)
          slot = sym_find(st, nptr, nlen)
          if slot == 0:
-            store64(st + 136, 13)
+            dump_at(st, 13)
             return 0
          emit_load_slot(st, slot)
          c_cmp(st)
@@ -1435,7 +1435,7 @@ fun c_stmt(st):
          adv(st)
          slot = sym_find(st, nptr, nlen)
          if slot == 0:
-            store64(st + 136, 13)
+            dump_at(st, 13)
             return 0
          c_cmp(st)
          skip_ws(st)
@@ -1623,7 +1623,7 @@ fun c_func(st):
                   bd = bd - 1
             adv(st)
          return 0
-      store64(st + 136, 30)
+      dump_at(st, 30)
       return 0
    nptr = 0
    nlen = 0
@@ -1698,7 +1698,7 @@ fun c_func(st):
       adv(st)
       return 0
    if peek(st) != 123:
-      store64(st + 136, 30)
+      dump_at(st, 30)
       return 0
    foff = load64(st + 32)
    fn_add(st, nptr, nlen, foff)
