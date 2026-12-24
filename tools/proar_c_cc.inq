@@ -2749,7 +2749,7 @@ fun c_atom(st):
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v25")
+         say("SITE:c_atom:L718:RC13:v26")
          dump_at(st, 13)
          return 0
       if peek(st) == 91:
@@ -3104,6 +3104,10 @@ fun is_c_type(p, n):
    if match_kw(p, n, "__be16") or match_kw(p, n, "__be32") or match_kw(p, n, "__be64") or match_kw(p, n, "__le16") or match_kw(p, n, "__le32") or match_kw(p, n, "__le64"):
       return 1
    if match_kw(p, n, "gfp_t") or match_kw(p, n, "phys_addr_t") or match_kw(p, n, "dma_addr_t") or match_kw(p, n, "sector_t") or match_kw(p, n, "atomic_t") or match_kw(p, n, "bool"):
+      return 1
+   if match_kw(p, n, "__user") or match_kw(p, n, "__iomem") or match_kw(p, n, "__rcu") or match_kw(p, n, "__percpu") or match_kw(p, n, "__force") or match_kw(p, n, "restrict"):
+      return 1
+   if match_kw(p, n, "BYTE") or match_kw(p, n, "U8") or match_kw(p, n, "U16") or match_kw(p, n, "U32") or match_kw(p, n, "U64") or match_kw(p, n, "S16") or match_kw(p, n, "S32") or match_kw(p, n, "S64"):
       return 1
    return 0
 
@@ -3665,6 +3669,11 @@ fun c_stmt(st):
          skip_ws(st)
          if peek(st) != 59:
             c_stmt(st)
+            skip_ws(st)
+            cyc peek(st) != 59 and peek(st) != 41 and peek(st) != 0 and load64(st + 136) == 0:
+               adv(st)
+            if peek(st) == 59:
+               adv(st)
          else:
             adv(st)
          ls = load64(st + 32)
@@ -4098,6 +4107,24 @@ fun c_stmt(st):
          c_atom(st)
          emit_pop(st, 0)
          skip_ws(st)
+         if peek(st) == 59:
+            adv(st)
+         return 0
+      if c0 == 45 and peek_at(st, 1) == 62:
+         cyc peek(st) != 59 and peek(st) != 125 and peek(st) != 0:
+            adv(st)
+         if peek(st) == 59:
+            adv(st)
+         return 0
+      if match_kw(nptr, nlen, "const") or match_kw(nptr, nlen, "__user") or match_kw(nptr, nlen, "struct"):
+         cyc peek(st) != 59 and peek(st) != 125 and peek(st) != 0:
+            adv(st)
+         if peek(st) == 59:
+            adv(st)
+         return 0
+      if c0 == 42 and (peek_at(st, 1) == 32 or peek_at(st, 1) == 9 or is_alpha(peek_at(st, 1))):
+         cyc peek(st) != 59 and peek(st) != 125 and peek(st) != 0:
+            adv(st)
          if peek(st) == 59:
             adv(st)
          return 0
