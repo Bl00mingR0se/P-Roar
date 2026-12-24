@@ -1083,7 +1083,7 @@ fun c_atom(st):
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v6")
+         say("SITE:c_atom:L718:RC13:v7")
          dump_at(st, 13)
          return 0
       if peek(st) == 91:
@@ -1873,6 +1873,12 @@ fun c_stmt(st):
          skip_ws(st)
          if peek(st) != 59:
             c_cmp(st)
+            skip_ws(st)
+            cyc peek(st) == 44 and load64(st + 136) == 0:
+               adv(st)
+               emit_pop(st, 0)
+               c_cmp(st)
+               skip_ws(st)
          else:
             emit_push_imm(st, 1)
          skip_ws(st)
@@ -1898,8 +1904,12 @@ fun c_stmt(st):
          after_body = load64(st + 16)
          store64(st + 16, step_pos)
          skip_ws(st)
-         if peek(st) != 41:
+         cyc peek(st) != 41 and peek(st) != 0 and load64(st + 136) == 0:
             c_stmt(st)
+            skip_ws(st)
+            if peek(st) == 44:
+               adv(st)
+               skip_ws(st)
          store64(st + 16, after_body)
          jb = emit_insn(st, 335544320)
          patch_rel32(st, jb, ls)
@@ -2246,7 +2256,7 @@ fun c_stmt(st):
          if peek(st) == 59:
             adv(st)
          return 0
-   say("SITE:c_stmt:L1599:RC31:v6")
+   say("SITE:c_stmt:L1599:RC31:v7")
    dump_at(st, 31)
    return 0
 
