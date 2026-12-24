@@ -1,0 +1,85 @@
+# P-Roar Core Group 3 (4/4): tools/proar_aapt.inq
+# License: Apache-2.0
+# Purpose: Android binary resource chunk (ResChunk_header / ResTable_header)
+# writer/validator & split-16-bit resource ID packer (0xPPTTNNNN).
+# Zero heap allocation; pure Stage-0 .inq.
+
+# --- Android Resource Chunk Types ---
+fun res_type_string_pool():
+   # 0x0001
+   return 1
+
+fun res_type_table():
+   # 0x0002
+   return 2
+
+fun res_type_xml():
+   # 0x0003
+   return 3
+
+fun res_type_table_package():
+   # 0x0200
+   return 512
+
+# --- Little-Endian Writers/Readers ---
+fun write_u16_le(buf, off, val):
+   hi = val / 256
+   lo = val - hi * 256
+   store8(buf + off, lo)
+   store8(buf + off + 1, hi)
+   return 0
+
+fun write_u32_le(buf, off, val):
+   hi = val / 65536
+   lo = val - hi * 65536
+   write_u16_le(buf, off, lo)
+   write_u16_le(buf, off + 2, hi)
+   return 0
+
+fun read_u16_le(buf, off):
+   b0 = load8(buf + off)
+   b1 = load8(buf + off + 1)
+   return b0 + b1 * 256
+
+# --- Write Generic 8-Byte ResChunk_header ---
+fun aapt_write_chunk_hdr(buf, off, chunk_type, hdr_size):
+   write_u16_le(buf, off, chunk_type)
+   write_u16_le(buf, off + 2, hdr_size)
+   return off
+
+fun aapt_set_chunk_size(buf, off, total_size):
+   write_u32_le(buf, off + 4, total_size)
+   return off + 8
+
+# --- Write 12-Byte ResTable_header (type=0x0002, headerSize=12) ---
+fun aapt_write_table_hdr(buf, cap, total_size, pkg_count):
+   if cap < 12:
+      return 0
+   write_u16_le(buf, 0, 2)
+   write_u16_le(buf, 2, 12)
+   write_u32_le(buf, 4, total_size)
+   write_u32_le(buf, 8, pkg_count)
+   return 12
+
+# --- Validate ResTable_header Magic ---
+fun is_res_table_hdr(buf, len):
+   if len < 12:
+      return 0
+   t = read_u16_le(buf, 0)
+   hs = read_u16_le(buf, 2)
+   if t == 2:
+      if hs == 12:
+         return 1
+   return 0
+
+# --- Split 16-Bit Resource ID Packer: 0xPPTTNNNN ---
+# hi = (pkg_id * 256) + type_id; lo = entry_id
+fun aapt_resid_hi(pkg_id, type_id):
+   return pkg_id * 256 + type_id
+
+fun aapt_resid_lo(entry_id):
+   return entry_id
+
+fun main():
+   say("PROAR_AAPT CORE READY")
+   return 0
