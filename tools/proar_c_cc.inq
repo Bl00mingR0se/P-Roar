@@ -677,8 +677,16 @@ fun emit_bin_alu(st, op):
 fun hc_rd_u32(p):
    return load8(p) | (load8(p + 1) << 8) | (load8(p + 2) << 16) | (load8(p + 3) << 24)
 
-fun emit_hcache_def(st, nptr, nlen):
-   if nlen <= 0 or nlen > 31:
+fun eq_n(a, b, n):
+   i = 0
+   cyc i < n:
+      if load8(a + i) != load8(b + i):
+         return 0
+      i = i + 1
+   return 1
+
+fun find_hcache_ep(st, nptr, nlen):
+   if nlen <= 0:
       return 0
    hp = load64(st + 72)
    if hp == 0:
@@ -690,16 +698,36 @@ fun emit_hcache_def(st, nptr, nlen):
    if bcnt == 0:
       return 0
    hcnt = load64(st + 80)
+   hsz = load64(st + 88)
+   str_off = hc_rd_u32(hp + 12)
    i = 0
    cyc i < bcnt:
       idx = bstart + i
       if idx >= hcnt:
          return 0
-      ep = hp + 2064 + idx * 40
-      if eq_z(ep, nptr, nlen):
-         emit_push_imm(st, load64(ep + 32))
-         return 1
+      ep = hp + 2064 + idx * 16
+      elen = hc_rd_u32(ep + 4)
+      if elen == nlen:
+         eoff = hc_rd_u32(ep)
+         if str_off + eoff + elen <= hsz:
+            if eq_n(hp + str_off + eoff, nptr, nlen):
+               return ep
       i = i + 1
+   return 0
+
+fun emit_hcache_def(st, nptr, nlen):
+   ep = find_hcache_ep(st, nptr, nlen)
+   if ep != 0:
+      emit_push_imm(st, load64(ep + 8))
+      return 1
+   return 0
+
+fun emit_hcache_bool(st, nptr, nlen):
+   ep = find_hcache_ep(st, nptr, nlen)
+   if ep != 0 and load64(ep + 8) != 0:
+      emit_push_imm(st, 1)
+   else:
+      emit_push_imm(st, 0)
    return 0
 
 fun emit_kernel_def(st, nptr, nlen):
@@ -1882,6 +1910,30 @@ fun c_atom(st):
          c_postfix_val(st)
          return 0
       if peek(st) == 40:
+         if match_kw(nptr, nlen, "IS_ENABLED"):
+            adv(st)
+            skip_ws(st)
+            ap = load64(st + 0) + load64(st + 16)
+            al = 0
+            cyc is_alnum(peek(st)):
+               adv(st)
+               al = al + 1
+            skip_ws(st)
+            if peek(st) == 41:
+               adv(st)
+            else:
+               if load64(st + 136) == 0 and peek(st) != 0:
+                  cd = 1
+                  cyc cd > 0 and peek(st) != 0:
+                     if peek(st) == 40:
+                        cd = cd + 1
+                     else:
+                        if peek(st) == 41:
+                           cd = cd - 1
+                     adv(st)
+            emit_hcache_bool(st, ap, al)
+            c_postfix_val(st)
+            return 0
          adv(st)
          nargs = 0
          skip_ws(st)
@@ -1911,11 +1963,6 @@ fun c_atom(st):
             emit_insn(st, 960495616)
             emit_push(st, 0)
             c_postfix_val(st)
-            return 0
-         if match_kw(nptr, nlen, "IS_ENABLED"):
-            if nargs > 0:
-               emit_pop(st, 0)
-            emit_push_imm(st, 0)
             return 0
          if match_kw(nptr, nlen, "likely") or match_kw(nptr, nlen, "unlikely"):
             c_postfix_val(st)
@@ -2745,7 +2792,7 @@ fun c_atom(st):
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v37i")
+         say("SITE:c_atom:L718:RC13:v39i")
          dump_at(st, 13)
          return 0
       if c_postfix_queue(st, slot, 0) == 1:
@@ -2833,7 +2880,7 @@ fun c_atom(st):
    if c == 0 or c == 41 or c == 44 or c == 59:
       emit_push_imm(st, 0)
       return 0
-   say("SITE:c_atom:L807:RC14:v37i")
+   say("SITE:c_atom:L807:RC14:v39i")
    dump_at(st, 14)
    return 0
 
@@ -4626,7 +4673,7 @@ fun c_stmt(st):
          return 0
    if c == 0 or c == 125:
       return 0
-   say("SITE:c_stmt:L1599:RC31:v37i")
+   say("SITE:c_stmt:L1599:RC31:v39i")
    dump_at(st, 31)
    pfx_sniff(st)
    return 0
@@ -5052,9 +5099,10 @@ if fd_hc >= 0:
    hc_sz = syscall(62, fd_hc, 0, 2)
    if hc_sz >= 2064:
       hc_ptr = syscall(222, 0, hc_sz, 1, 2, fd_hc, 0)
-      if hc_ptr > 0 and hc_rd_u32(hc_ptr) == 1145652040 and hc_rd_u32(hc_ptr + 4) == 1:
+      if hc_ptr > 0 and hc_rd_u32(hc_ptr) == 1145652040 and hc_rd_u32(hc_ptr + 4) == 2:
          hc_cnt = hc_rd_u32(hc_ptr + 8)
-         if 2064 + hc_cnt * 40 <= hc_sz:
+         hc_soff = hc_rd_u32(hc_ptr + 12)
+         if 2064 + hc_cnt * 16 <= hc_soff and hc_soff <= hc_sz:
             store64(st + 72, hc_ptr)
             store64(st + 80, hc_cnt)
             store64(st + 88, hc_sz)

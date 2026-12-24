@@ -282,11 +282,11 @@ def load_manifest(manifest_path: str) -> dict:
 
 
 def write_hcache_idx_bin(all_defs: dict[str, int], out_path: str) -> tuple[int, int]:
-    """Write HCID v1 compact 8-byte-aligned c0-bucketed binary index for proar_c_cc.inq mmap."""
+    """Write HCID v2 c0-bucketed binary index with variable-length string table (no name cap)."""
     import struct
     items = []
     for k, v in all_defs.items():
-        if not k or len(k) > 31:
+        if not k:
             continue
         try:
             kb = k.encode("ascii")
@@ -308,14 +308,20 @@ def write_hcache_idx_bin(all_defs: dict[str, int], out_path: str) -> tuple[int, 
         buckets[c0] = (i, j - i)
         i = j
 
+    str_off = 2064 + n * 16
+    str_buf = bytearray()
     buf = bytearray()
     buf.extend(b"HCID")
-    buf.extend(struct.pack("<III", 1, n, 0))
+    buf.extend(struct.pack("<III", 2, n, str_off))
     for start, cnt in buckets:
         buf.extend(struct.pack("<II", start, cnt))
     for _, kb, val in items:
-        buf.extend(kb + b"\x00" * (32 - len(kb)))
-        buf.extend(struct.pack("<q", val))
+        noff = len(str_buf)
+        nlen = len(kb)
+        str_buf.extend(kb)
+        str_buf.append(0)
+        buf.extend(struct.pack("<IIq", noff, nlen, val))
+    buf.extend(str_buf)
 
     with open(out_path, "wb") as f:
         f.write(buf)
