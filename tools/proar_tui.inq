@@ -1,0 +1,100 @@
+# Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
+# tools/proar_tui.inq - Hidden Power-User TUI Environment (Easter Egg)
+# Classic MS-Edit style VT100/ANSI chrome rendered directly from pure .inq!
+# Zero ncurses | Zero libc | Zero heap | Single 16 KiB mmap arena
+# Works identically in Termux on Android phones and PC terminals.
+
+fun tui_write_all(fd, buf, len):
+   sent = 0
+   cyc sent < len:
+      n = syscall(64, fd, buf + sent, len - sent)
+      if n <= 0:
+         return sent
+      sent = sent + n
+   return sent
+
+fun tui_cstr_len(p):
+   i = 0
+   cyc load8(p + i) != 0:
+      i = i + 1
+   return i
+
+fun tui_puts(p):
+   return tui_write_all(1, p, tui_cstr_len(p))
+
+fun tui_put_sgr2(tmp, bg, fg):
+   # Emits ESC [ bg ; fg m without literal semicolons in source
+   store8(tmp, 27)
+   store8(tmp + 1, 91)
+   store8(tmp + 2, 48 + (bg / 10))
+   store8(tmp + 3, 48 + (bg - (bg / 10) * 10))
+   store8(tmp + 4, 59)
+   store8(tmp + 5, 48 + (fg / 10))
+   store8(tmp + 6, 48 + (fg - (fg / 10) * 10))
+   store8(tmp + 7, 109)
+   return tui_write_all(1, tmp, 8)
+
+fun tui_put_reset(tmp):
+   store8(tmp, 27)
+   store8(tmp + 1, 91)
+   store8(tmp + 2, 48)
+   store8(tmp + 3, 109)
+   return tui_write_all(1, tmp, 4)
+
+fun tui_menu_row(tmp, label, key, selected):
+   if selected == 1:
+      tui_put_sgr2(tmp, 42, 30)
+   else:
+      tui_put_sgr2(tmp, 40, 97)
+   tui_puts("| ")
+   tui_puts(label)
+   tui_puts(key)
+   tui_puts(" |")
+   tui_put_reset(tmp)
+   tui_puts("\n")
+   return 0
+
+fun tui_main():
+   ar = syscall(222, 0, 16384, 3, 34, 0 - 1, 0)
+   if ar == 0:
+      return 1
+   tmp = ar
+
+   # Top MS-Edit style blue menu bar
+   tui_put_sgr2(tmp, 44, 97)
+   tui_puts(" File   Build   Pack   Tools   Help           ")
+   tui_put_reset(tmp)
+   tui_puts("\n")
+
+   # Dropdown overlay box (File / Build actions)
+   tui_put_sgr2(tmp, 40, 97)
+   tui_puts("+----------------------------------+")
+   tui_put_reset(tmp)
+   tui_puts("\n")
+
+   tui_menu_row(tmp, "New Target...          ", "Ctrl+N   ", 1)
+   tui_menu_row(tmp, "Build ARM64 (bionic)   ", "Ctrl+B   ", 0)
+   tui_menu_row(tmp, "Pack Android .img      ", "Ctrl+I   ", 0)
+   tui_menu_row(tmp, "Pack Linux .deb        ", "Ctrl+D   ", 0)
+   tui_menu_row(tmp, "Toggle Phone/PC Mode   ", "Ctrl+P   ", 0)
+   tui_menu_row(tmp, "Exit P-Roar TUI        ", "Ctrl+Q   ", 0)
+
+   tui_put_sgr2(tmp, 40, 97)
+   tui_puts("+----------------------------------+")
+   tui_put_reset(tmp)
+   tui_puts("\n")
+   tui_puts("  | P-Roar power-user shell unlocked via docs.\n")
+   tui_puts("  | Core: 29 pure-.inq tools | Arena: 16-64 KiB\n")
+   tui_puts("  | Wave 1: .img  .apk  .deb  .pkg\n")
+   tui_puts("\n")
+
+   # Classic blue status bar
+   tui_put_sgr2(tmp, 44, 97)
+   tui_puts(" [P-Roar] [PHONE] [LF] [UTF-8] [INQ-V1.0]     ")
+   tui_put_reset(tmp)
+   tui_puts("\n")
+   tui_puts("PROAR_TUI OK\n")
+   return 0
+
+rc = tui_main()
+syscall(93, rc)
