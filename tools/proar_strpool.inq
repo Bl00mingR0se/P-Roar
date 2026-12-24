@@ -1,0 +1,168 @@
+# Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
+# tools/proar_strpool.inq - Shared zero-copy slice & interned string pool
+# Pure Inquisition V1.0 | Single 64 KiB fixed mmap arena | Zero heap / zero libc
+# Designed identically for Phone (Termux ARM64) and PC (x64 / Win64 / macOS ARM64).
+#
+# Arena layout (65536 bytes):
+#       0 ..    64 : header state (pool_used, entry_cnt, dedup_cnt)
+#      64 .. 32832 : string data pool (32768 bytes, packed UTF-8 bytes)
+#   32832 .. 49216 : entry table (1024 entries x 16 bytes: off:u32, len:u32, hash:u64)
+#   49216 .. 57408 : open-addressing hash table (1024 slots x 8 bytes: entry_id+1)
+#   57408 .. 65536 : scratch / self-test buffer (8128 bytes)
+
+fun sp_write_all(fd, buf, len):
+   sent = 0
+   cyc sent < len:
+      n = syscall(64, fd, buf + sent, len - sent)
+      if n <= 0:
+         return sent
+      sent = sent + n
+   return sent
+
+fun sp_cstr_len(p):
+   i = 0
+   cyc load8(p + i) != 0:
+      i = i + 1
+   return i
+
+fun sp_puts(p):
+   return sp_write_all(1, p, sp_cstr_len(p))
+
+fun sp_put_u64(tmp, v):
+   if v == 0:
+      store8(tmp, 48)
+      return sp_write_all(1, tmp, 1)
+   i = 23
+   n = v
+   cyc n > 0:
+      d = n - (n / 10) * 10
+      store8(tmp + i, 48 + d)
+      n = n / 10
+      i = i - 1
+   start = i + 1
+   return sp_write_all(1, tmp + start, 24 - start)
+
+fun sp_init(ar):
+   store64(ar, 0)
+   store64(ar + 8, 0)
+   store64(ar + 16, 0)
+   i = 0
+   cyc i < 1024:
+      store64(ar + 49216 + i * 8, 0)
+      i = i + 1
+   return 0
+
+fun sp_hash(ptr, len):
+   h = 2166136261
+   i = 0
+   cyc i < len:
+      b = load8(ptr + i)
+      h = h ^ b
+      h = (h * 16777619) & 4294967295
+      i = i + 1
+   return h
+
+fun sp_eq_mem(a, b, len):
+   i = 0
+   cyc i < len:
+      if load8(a + i) != load8(b + i):
+         return 0
+      i = i + 1
+   return 1
+
+fun sp_starts_with(ptr, len, pfx, plen):
+   if plen > len:
+      return 0
+   return sp_eq_mem(ptr, pfx, plen)
+
+fun sp_ends_with(ptr, len, sfx, slen):
+   if slen > len:
+      return 0
+   return sp_eq_mem(ptr + (len - slen), sfx, slen)
+
+fun sp_find_byte(ptr, len, ch):
+   i = 0
+   cyc i < len:
+      if load8(ptr + i) == ch:
+         return i
+      i = i + 1
+   return 0 - 1
+
+fun sp_copy_bytes(dst, src, len):
+   i = 0
+   cyc i < len:
+      store8(dst + i, load8(src + i))
+      i = i + 1
+   return len
+
+fun sp_intern(ar, ptr, len):
+   if len <= 0:
+      return 0 - 1
+   h = sp_hash(ptr, len)
+   slot = h & 1023
+   ht_base = ar + 49216
+   ent_base = ar + 32832
+   data_base = ar + 64
+   probes = 0
+   cyc probes < 1024:
+      raw = load64(ht_base + slot * 8)
+      if raw == 0:
+         used = load64(ar)
+         cnt = load64(ar + 8)
+         if cnt >= 1024 or used + len >= 32768:
+            return 0 - 1
+         sp_copy_bytes(data_base + used, ptr, len)
+         eoff = ent_base + cnt * 16
+         store64(eoff, used)
+         store64(eoff + 8, (len << 32) | h)
+         store64(ar, used + len)
+         store64(ar + 8, cnt + 1)
+         store64(ht_base + slot * 8, cnt + 1)
+         return cnt
+      eid = raw - 1
+      eoff = ent_base + eid * 16
+      eused = load64(eoff)
+      emeta = load64(eoff + 8)
+      elen = emeta >> 32
+      eh = emeta & 4294967295
+      if eh == h and elen == len:
+         if sp_eq_mem(data_base + eused, ptr, len) == 1:
+            dc = load64(ar + 16)
+            store64(ar + 16, dc + 1)
+            return eid
+      slot = (slot + 1) & 1023
+      probes = probes + 1
+   return 0 - 1
+
+fun sp_main():
+   ar = syscall(222, 0, 65536, 3, 34, 0 - 1, 0)
+   if ar == 0:
+      return 1
+   sp_init(ar)
+   tmp = ar + 57408
+   s1 = "libbionic.so"
+   s2 = "liblog.so"
+   s3 = "libbionic.so"
+   id1 = sp_intern(ar, s1, sp_cstr_len(s1))
+   id2 = sp_intern(ar, s2, sp_cstr_len(s2))
+   id3 = sp_intern(ar, s3, sp_cstr_len(s3))
+   if id1 != id3 or id1 == id2:
+      sp_puts("PROAR_STRPOOL FAIL\n")
+      return 2
+   pfx = "lib"
+   if sp_starts_with(s1, sp_cstr_len(s1), pfx, 3) != 1:
+      return 3
+   sfx = ".so"
+   if sp_ends_with(s1, sp_cstr_len(s1), sfx, 3) != 1:
+      return 4
+   sp_puts("PROAR_STRPOOL OK entries=")
+   sp_put_u64(tmp, load64(ar + 8))
+   sp_puts(" dedup=")
+   sp_put_u64(tmp, load64(ar + 16))
+   sp_puts(" bytes=")
+   sp_put_u64(tmp, load64(ar))
+   sp_puts("\n")
+   return 0
+
+rc = sp_main()
+syscall(93, rc)
