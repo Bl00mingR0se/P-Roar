@@ -1,8 +1,8 @@
 # P-Roar .ptool Module: tools/proar_kotlin.inq (mod_id = 16)
 # License: Apache-2.0
-# Purpose: On-demand Kotlin file detector & metadata gate skeleton (Wave 1b / AOSP apps).
-# Detects .kt / .kts extensions and routes Kotlin bytecode into proar_dex.inq.
-# Zero heap allocation; pure Stage-0 .inq.
+# Purpose: On-demand Kotlin lexer, exact keyword classifier, declaration counter
+#          & <File>Kt companion class-name emitter for proar_dex.inq routing.
+# Zero heap allocation; Stage-0 Inquisition v1.0 clean.
 
 fun mod_id_kotlin():
    return 16
@@ -17,6 +17,53 @@ fun kt_kind_source():
 fun kt_kind_script():
    return 2
 
+# --- Character Helpers ---
+fun kt_is_ws(ch):
+   if ch == 32:
+      return 1
+   if ch == 9:
+      return 1
+   if ch == 10:
+      return 1
+   if ch == 13:
+      return 1
+   return 0
+
+fun kt_is_ident_start(ch):
+   if ch >= 65:
+      if ch <= 90:
+         return 1
+   if ch >= 97:
+      if ch <= 122:
+         return 1
+   if ch == 95:
+      return 1
+   return 0
+
+fun kt_is_ident_char(ch):
+   st = kt_is_ident_start(ch)
+   if st == 1:
+      return 1
+   if ch >= 48:
+      if ch <= 57:
+         return 1
+   return 0
+
+fun kt_skip_ws(buf, pos, end):
+   p = pos
+   done = 0
+   cyc done == 0:
+      if p >= end:
+         done = 1
+      else:
+         ch = load8(buf + p)
+         w = kt_is_ws(ch)
+         if w == 1:
+            p = p + 1
+         else:
+            done = 1
+   return p
+
 # --- Detect ".kt" or ".kts" Suffix on Path Slice [start..end) ---
 fun classify_kt_ext(buf, start, end):
    slen = end - start
@@ -24,7 +71,6 @@ fun classify_kt_ext(buf, start, end):
       p0 = load8(buf + end - 3)
       p1 = load8(buf + end - 2)
       p2 = load8(buf + end - 1)
-      # ".kt"
       if p0 == 46:
          if p1 == 107:
             if p2 == 116:
@@ -34,13 +80,214 @@ fun classify_kt_ext(buf, start, end):
       q1 = load8(buf + end - 3)
       q2 = load8(buf + end - 2)
       q3 = load8(buf + end - 1)
-      # ".kts"
       if q0 == 46:
          if q1 == 107:
             if q2 == 116:
                if q3 == 115:
                   return 2
    return 0
+
+# --- Exact Kotlin Keyword Classifier ---
+# 1=package, 2=import, 3=class, 4=object, 5=interface, 6=fun, 7=val, 8=var,
+# 9=data, 10=sealed, 11=suspend, 0=other
+fun kt_classify_kw(buf, start, end):
+   slen = end - start
+   if slen == 3:
+      c0 = load8(buf + start)
+      c1 = load8(buf + start + 1)
+      c2 = load8(buf + start + 2)
+      if c0 == 102:
+         if c1 == 117:
+            if c2 == 110:
+               return 6
+      if c0 == 118:
+         if c1 == 97:
+            if c2 == 108:
+               return 7
+            if c2 == 114:
+               return 8
+   if slen == 4:
+      c0 = load8(buf + start)
+      c1 = load8(buf + start + 1)
+      c2 = load8(buf + start + 2)
+      c3 = load8(buf + start + 3)
+      if c0 == 100:
+         if c1 == 97:
+            if c2 == 116:
+               if c3 == 97:
+                  return 9
+   if slen == 5:
+      c0 = load8(buf + start)
+      c1 = load8(buf + start + 1)
+      c2 = load8(buf + start + 2)
+      c3 = load8(buf + start + 3)
+      c4 = load8(buf + start + 4)
+      if c0 == 99:
+         if c1 == 108:
+            if c2 == 97:
+               if c3 == 115:
+                  if c4 == 115:
+                     return 3
+   if slen == 6:
+      c0 = load8(buf + start)
+      c1 = load8(buf + start + 1)
+      c2 = load8(buf + start + 2)
+      c3 = load8(buf + start + 3)
+      c4 = load8(buf + start + 4)
+      c5 = load8(buf + start + 5)
+      if c0 == 105:
+         if c1 == 109:
+            if c2 == 112:
+               if c3 == 111:
+                  if c4 == 114:
+                     if c5 == 116:
+                        return 2
+      if c0 == 111:
+         if c1 == 98:
+            if c2 == 106:
+               if c3 == 101:
+                  if c4 == 99:
+                     if c5 == 116:
+                        return 4
+      if c0 == 115:
+         if c1 == 101:
+            if c2 == 97:
+               if c3 == 108:
+                  if c4 == 101:
+                     if c5 == 100:
+                        return 10
+   if slen == 7:
+      c0 = load8(buf + start)
+      c1 = load8(buf + start + 1)
+      c2 = load8(buf + start + 2)
+      c3 = load8(buf + start + 3)
+      c4 = load8(buf + start + 4)
+      c5 = load8(buf + start + 5)
+      c6 = load8(buf + start + 6)
+      if c0 == 112:
+         if c1 == 97:
+            if c2 == 99:
+               if c3 == 107:
+                  if c4 == 97:
+                     if c5 == 103:
+                        if c6 == 101:
+                           return 1
+      if c0 == 115:
+         if c1 == 117:
+            if c2 == 115:
+               if c3 == 112:
+                  if c4 == 101:
+                     if c5 == 110:
+                        if c6 == 100:
+                           return 11
+   if slen == 9:
+      c0 = load8(buf + start)
+      c1 = load8(buf + start + 1)
+      c2 = load8(buf + start + 2)
+      c3 = load8(buf + start + 3)
+      c4 = load8(buf + start + 4)
+      c5 = load8(buf + start + 5)
+      c6 = load8(buf + start + 6)
+      c7 = load8(buf + start + 7)
+      c8 = load8(buf + start + 8)
+      if c0 == 105:
+         if c1 == 110:
+            if c2 == 116:
+               if c3 == 101:
+                  if c4 == 114:
+                     if c5 == 102:
+                        if c6 == 97:
+                           if c7 == 99:
+                              if c8 == 101:
+                                 return 5
+   return 0
+
+# --- Count Keyword Tokens (Skipping // Comments and "..." Strings) ---
+fun kt_count_kw(buf, start, end, target_kw):
+   count = 0
+   p = start
+   done = 0
+   cyc done == 0:
+      if p >= end:
+         done = 1
+      else:
+         ch = load8(buf + p)
+         handled = 0
+         # skip "//" line comment
+         if ch == 47:
+            if p + 1 < end:
+               nxt = load8(buf + p + 1)
+               if nxt == 47:
+                  p = p + 2
+                  ld = 0
+                  cyc ld == 0:
+                     if p >= end:
+                        ld = 1
+                     else:
+                        lc = load8(buf + p)
+                        p = p + 1
+                        if lc == 10:
+                           ld = 1
+                  handled = 1
+         # skip "..." string literal
+         if handled == 0:
+            if ch == 34:
+               p = p + 1
+               sd = 0
+               cyc sd == 0:
+                  if p >= end:
+                     sd = 1
+                  else:
+                     sc = load8(buf + p)
+                     if sc == 92:
+                        p = p + 2
+                     else:
+                        p = p + 1
+                        if sc == 34:
+                           sd = 1
+               handled = 1
+         # scan identifier token
+         if handled == 0:
+            is_st = kt_is_ident_start(ch)
+            if is_st == 1:
+               tok_s = p
+               p = p + 1
+               td = 0
+               cyc td == 0:
+                  if p >= end:
+                     td = 1
+                  else:
+                     tc = load8(buf + p)
+                     isc = kt_is_ident_char(tc)
+                     if isc == 1:
+                        p = p + 1
+                     else:
+                        td = 1
+               kw = kt_classify_kw(buf, tok_s, p)
+               if kw == target_kw:
+                  count = count + 1
+            else:
+               p = p + 1
+   return count
+
+# --- Emit JVM Companion Class Name "<Base>Kt" (Stripping .kt Suffix) ---
+fun kt_emit_companion_name(dst, off, src, src_len):
+   base_len = src_len
+   ext = classify_kt_ext(src, 0, src_len)
+   if ext == 1:
+      base_len = src_len - 3
+   i = 0
+   done = 0
+   cyc done == 0:
+      if i >= base_len:
+         done = 1
+      else:
+         b = load8(src + i)
+         store8(dst + off + i, b)
+         i = i + 1
+   store8(dst + off + base_len, 75)
+   store8(dst + off + base_len + 1, 116)
+   return off + base_len + 2
 
 # --- Check Module Gate Bit (bit 4 = 16) ---
 fun kotlin_gate_check(mod_mask):
