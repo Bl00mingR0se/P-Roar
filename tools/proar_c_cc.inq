@@ -963,7 +963,7 @@ fun c_atom(st):
             adv(st)
          else:
             if load64(st + 136) == 0:
-               say("SITE:c_atom:L669:RC12:v12")
+               say("SITE:c_atom:L669:RC12:v13")
                dump_at(st, 12)
          if match_kw(nptr, nlen, "load8"):
             emit_pop(st, 0)
@@ -1032,6 +1032,10 @@ fun c_atom(st):
       slot = sym_find(st, nptr, nlen)
       if slot == 0:
          gidx = glob_find(st, nptr, nlen)
+         if gidx > 0:
+            emit_push_imm(st, 0)
+            return 0
+         gidx = fn_find(st, nptr, nlen)
          if gidx > 0:
             emit_push_imm(st, 0)
             return 0
@@ -1218,6 +1222,63 @@ fun c_atom(st):
          if match_kw(nptr, nlen, "FD_CLOEXEC"):
             emit_push_imm(st, 1)
             return 0
+         if match_kw(nptr, nlen, "INVALID_HANDLE_VALUE"):
+            emit_push_imm(st, 0 - 1)
+            return 0
+         if match_kw(nptr, nlen, "HANDLE_FLAG_INHERIT"):
+            emit_push_imm(st, 1)
+            return 0
+         if match_kw(nptr, nlen, "S_IFMT"):
+            emit_push_imm(st, 61440)
+            return 0
+         if match_kw(nptr, nlen, "S_IFCHR"):
+            emit_push_imm(st, 8192)
+            return 0
+         if match_kw(nptr, nlen, "S_IFBLK"):
+            emit_push_imm(st, 24576)
+            return 0
+         if match_kw(nptr, nlen, "S_IFREG"):
+            emit_push_imm(st, 32768)
+            return 0
+         if match_kw(nptr, nlen, "S_IFDIR"):
+            emit_push_imm(st, 16384)
+            return 0
+         if match_kw(nptr, nlen, "S_IRUSR"):
+            emit_push_imm(st, 256)
+            return 0
+         if match_kw(nptr, nlen, "S_IWUSR"):
+            emit_push_imm(st, 128)
+            return 0
+         if match_kw(nptr, nlen, "S_IXUSR"):
+            emit_push_imm(st, 64)
+            return 0
+         if match_kw(nptr, nlen, "S_IRWXU"):
+            emit_push_imm(st, 448)
+            return 0
+         if match_kw(nptr, nlen, "S_IRGRP"):
+            emit_push_imm(st, 32)
+            return 0
+         if match_kw(nptr, nlen, "S_IWGRP"):
+            emit_push_imm(st, 16)
+            return 0
+         if match_kw(nptr, nlen, "S_IXGRP"):
+            emit_push_imm(st, 8)
+            return 0
+         if match_kw(nptr, nlen, "S_IRWXG"):
+            emit_push_imm(st, 56)
+            return 0
+         if match_kw(nptr, nlen, "S_IROTH"):
+            emit_push_imm(st, 4)
+            return 0
+         if match_kw(nptr, nlen, "S_IWOTH"):
+            emit_push_imm(st, 2)
+            return 0
+         if match_kw(nptr, nlen, "S_IXOTH"):
+            emit_push_imm(st, 1)
+            return 0
+         if match_kw(nptr, nlen, "S_IRWXO"):
+            emit_push_imm(st, 7)
+            return 0
          if match_kw(nptr, nlen, "CONFIG_KMSAN"):
             emit_push_imm(st, 0)
             return 0
@@ -1227,7 +1288,7 @@ fun c_atom(st):
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v12")
+         say("SITE:c_atom:L718:RC13:v13")
          dump_at(st, 13)
          return 0
       if peek(st) == 91:
@@ -2505,7 +2566,7 @@ fun c_stmt(st):
          if peek(st) == 59:
             adv(st)
          return 0
-   say("SITE:c_stmt:L1599:RC31:v12")
+   say("SITE:c_stmt:L1599:RC31:v13")
    dump_at(st, 31)
    return 0
 
