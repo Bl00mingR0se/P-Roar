@@ -441,6 +441,12 @@ mac_set(st, "EIO", 3, "5", 1)
 mac_set(st, "EPERM", 5, "1", 1)
 mac_set(st, "EACCES", 6, "13", 2)
 mac_set(st, "EBUSY", 5, "16", 2)
+mac_set(st, "__aarch64__", 11, "1", 1)
+mac_set(st, "__arm64__", 9, "1", 1)
+mac_set(st, "__LP64__", 8, "1", 1)
+mac_set(st, "__SIZEOF_POINTER__", 18, "8", 1)
+mac_set(st, "CONFIG_ARM64", 12, "1", 1)
+mac_set(st, "CONFIG_64BIT", 12, "1", 1)
 
 cyc load64(st + 8) < load64(st + 72) and load64(st + 64) == 0:
    nread = load64(st + 72)
@@ -605,5 +611,5 @@ if rc < 0:
    return 7
 
 syscall(215, arena, 327680)
-say("P-Roar Part A V8 GNU-C+pp-inc OK")
+say("P-Roar Part A V9 ARM64+GNU-C+pp-inc OK")
 return 0
