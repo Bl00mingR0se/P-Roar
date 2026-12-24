@@ -16,7 +16,7 @@ fun rd32(p):
    return load8(p) + load8(p + 1) * 256 + load8(p + 2) * 65536 + load8(p + 3) * 16777216
 
 fun rd64(p):
-   return rd32(p) + rd32(p + 4) * 4294967296
+   return rd32(p) + rd32(p + 4) * 65536 * 65536
 
 fun wr32(p, v):
    store8(p, v & 255)
