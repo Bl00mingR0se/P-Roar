@@ -4335,9 +4335,6 @@ fun c_func(st):
       return 0
    adv(st)
    store64(st + 64, 0)
-store64(st + 72, 0)
-store64(st + 80, 0)
-store64(st + 88, 0)
    pcount = 0
    skip_ws(st)
    cyc peek(st) != 41 and peek(st) != 0 and load64(st + 136) == 0:
@@ -4467,6 +4464,9 @@ store64(st + 24, arena + 49152)
 store64(st + 32, 0)
 store64(st + 56, arena + 98304)
 store64(st + 64, 0)
+store64(st + 72, 0)
+store64(st + 80, 0)
+store64(st + 88, 0)
 store64(st + 120, arena + 102400)
 store64(st + 136, 0)
 store64(st + 144, 0)
