@@ -1776,8 +1776,8 @@ fun c_stmt(st):
          adv(st)
       nlen = load64(st + 16) - s
       nptr = load64(st + 0) + s
-      is_ptr_decl = 0
-      ps_save = load64(st + 16)
+      ddone = 0
+      save = load64(st + 16)
       skip_ws(st)
       if peek(st) == 42:
          adv(st)
@@ -1790,31 +1790,31 @@ fun c_stmt(st):
                adv(st)
             skip_ws(st)
             if peek(st) == 61 or peek(st) == 59 or peek(st) == 44:
-               is_ptr_decl = 1
-      store64(st + 16, ps_save)
-      if is_ptr_decl == 0:
-         is_kw_s = 0
+               ddone = 1
+      store64(st + 16, save)
+      if ddone == 0:
+         acnt = 0
          if match_kw(nptr, nlen, "return") or match_kw(nptr, nlen, "else"):
-            is_kw_s = 1
+            acnt = 1
          if match_kw(nptr, nlen, "goto") or match_kw(nptr, nlen, "case"):
-            is_kw_s = 1
+            acnt = 1
          if match_kw(nptr, nlen, "delete") or match_kw(nptr, nlen, "throw"):
-            is_kw_s = 1
+            acnt = 1
          if match_kw(nptr, nlen, "break") or match_kw(nptr, nlen, "continue"):
-            is_kw_s = 1
+            acnt = 1
          if match_kw(nptr, nlen, "do") or match_kw(nptr, nlen, "default"):
-            is_kw_s = 1
-         if is_kw_s == 0:
-            ps_s2 = load64(st + 16)
+            acnt = 1
+         if acnt == 0:
+            ps = load64(st + 16)
             skip_ws(st)
             if is_alpha(peek(st)):
                cyc is_alnum(peek(st)):
                   adv(st)
                skip_ws(st)
                if peek(st) == 61 or peek(st) == 59 or peek(st) == 40:
-                  is_ptr_decl = 1
-            store64(st + 16, ps_s2)
-      if is_ptr_decl == 1 or is_c_type_td(st, nptr, nlen) or match_kw(nptr, nlen, "struct") or match_kw(nptr, nlen, "union") or match_kw(nptr, nlen, "enum"):
+                  ddone = 1
+            store64(st + 16, ps)
+      if ddone == 1 or is_c_type_td(st, nptr, nlen) or match_kw(nptr, nlen, "struct") or match_kw(nptr, nlen, "union") or match_kw(nptr, nlen, "enum"):
          if match_kw(nptr, nlen, "struct") or match_kw(nptr, nlen, "union") or match_kw(nptr, nlen, "enum"):
             skip_ws(st)
             cyc is_alnum(peek(st)):
@@ -2339,26 +2339,26 @@ fun c_stmt(st):
                emit_pop(st, 9)
                emit_insn(st, 4181721376)
                emit_push(st, 0)
-               na2 = 0
+               acnt = 0
                skip_ws(st)
                if peek(st) != 41 and peek(st) != 0:
                   c_cmp(st)
-                  na2 = 1
+                  acnt = 1
                   skip_ws(st)
-                  cyc peek(st) == 44 and na2 < 16 and load64(st + 136) == 0:
+                  cyc peek(st) == 44 and acnt < 16 and load64(st + 136) == 0:
                      adv(st)
                      c_cmp(st)
-                     na2 = na2 + 1
+                     acnt = acnt + 1
                      skip_ws(st)
                if peek(st) == 41:
                   adv(st)
-               k2 = na2 - 1
-               cyc k2 >= 0:
-                  if k2 < 8:
-                     emit_pop_arg(st, k2)
+               bd = acnt - 1
+               cyc bd >= 0:
+                  if bd < 8:
+                     emit_pop_arg(st, bd)
                   else:
                      emit_pop(st, 10)
-                  k2 = k2 - 1
+                  bd = bd - 1
                emit_pop(st, 9)
                emit_insn(st, 3594453280)
             else:
