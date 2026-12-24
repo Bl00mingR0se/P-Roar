@@ -1,0 +1,109 @@
+# P-Roar .ptool Module: tools/proar_rust.inq (mod_id = 32)
+# License: Apache-2.0
+# Purpose: Thin on-demand Rust crate driver/bridge for Microdroid & GrapheneOS.
+# Never pulls rustc/LLVM/borrow-checker bloat into P-Roar core.
+# Parses minimal crate target kind & edition so the runner invokes rustc
+# sequentially under -s, saves the output to proar_chunk, and drops temp source.
+
+fun mod_id_rust():
+   return 32
+
+# --- Crate Output Kind Constants ---
+fun crate_unknown():
+   return 0
+
+fun crate_bin():
+   return 1
+
+fun crate_rlib():
+   return 2
+
+fun crate_cdylib():
+   return 3
+
+fun crate_staticlib():
+   return 4
+
+# --- Supported Rust Edition Constants ---
+fun ed_2018():
+   return 2018
+
+fun ed_2021():
+   return 2021
+
+fun ed_2024():
+   return 2024
+
+# --- Byte Range Equality Helper ---
+fun match_prefix_rs(buf, start, end):
+   # Checks "rust_" (5 bytes) used in Android.bp rules (rust_binary, rust_library, etc.)
+   if end - start < 5:
+      return 0
+   c0 = load8(buf + start)
+   c1 = load8(buf + start + 1)
+   c2 = load8(buf + start + 2)
+   c3 = load8(buf + start + 3)
+   c4 = load8(buf + start + 4)
+   if c0 == 114:
+      if c1 == 117:
+         if c2 == 115:
+            if c3 == 116:
+               if c4 == 95:
+                  return 1
+   return 0
+
+# --- Classify Android.bp Rust Rule After "rust_" ---
+# Returns: 1=bin (rust_binary), 2=rlib (rust_library), 3=cdylib (rust_ffi), 0=unknown
+fun classify_rust_bp_rule(buf, start, end):
+   ok = match_prefix_rs(buf, start, end)
+   if ok == 0:
+      return 0
+   p = start + 5
+   rem = end - p
+   if rem < 3:
+      return 0
+   a0 = load8(buf + p)
+   a1 = load8(buf + p + 1)
+   a2 = load8(buf + p + 2)
+   # "bin" (binary)
+   if a0 == 98:
+      if a1 == 105:
+         if a2 == 110:
+            return 1
+   # "lib" (library)
+   if a0 == 108:
+      if a1 == 105:
+         if a2 == 98:
+            return 2
+   # "ffi" (shared/static FFI)
+   if a0 == 102:
+      if a1 == 102:
+         if a2 == 105:
+            return 3
+   return 0
+
+# --- Validate Rust Edition Integer ---
+fun is_valid_edition(ed):
+   if ed == 2018:
+      return 1
+   if ed == 2021:
+      return 1
+   if ed == 2024:
+      return 1
+   return 0
+
+# --- Check Module Gate Before Invoking rustc ---
+# Returns 0 when enabled and sequential, 1 if disabled.
+fun rust_gate_check(mod_mask):
+   q = mod_mask / 32
+   q2 = q / 2
+   rem = q - q2 * 2
+   if rem == 0:
+      say("PROAR_RUST DISABLED")
+      return 1
+   say("PROAR_RUST READY_BRIDGE")
+   return 0
+
+fun main():
+   say("PROAR_RUST PTOOL_32 READY")
+   return 0
