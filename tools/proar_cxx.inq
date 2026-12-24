@@ -773,6 +773,8 @@ cyc load64(st + 8) < nr and load64(st + 64) == 0:
                                              iptr = arena + load64(st + 40)
                                              if handle_ident(st, iptr, ilen) == 0:
                                                 out_buf(st, iptr, ilen)
+                                                if peek_b(st, 0) == 60 and peek_b(st, 1) != 61 and peek_b(st, 1) != 60 and peek_b(st, 1) != 32:
+                                                   skip_balanced(st, 60, 62)
                                     else:
                                        if c == 40:
                                           store64(st + 88, load64(st + 88) + 1)
@@ -800,5 +802,5 @@ if rc < 0:
    return 7
 
 syscall(215, arena, 262144)
-say("P-Roar C++ v2.2 lower OK")
+say("P-Roar C++ v2.3 lower OK")
 return 0
