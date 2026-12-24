@@ -1,0 +1,83 @@
+# P-Roar Core Glue 2/3: tools/ptool_pack.inq
+# License: Apache-2.0
+# Purpose: Zero-decompression .ptool v1 (PTO1) STORE-only archive writer.
+# Layout:
+#   Header (16B): "PTO1" (80,84,79,49), version=1 u16, entry_count u16, dir_offset u32, flags u32
+#   Data section: raw contiguous STORE payloads starting at byte 16
+#   Dir section : entry_count * 16B entries (mod_id u32, kind u32, data_off u32, data_len u32)
+
+fun ptool_hdr_size():
+   return 16
+
+fun ptool_entry_size():
+   return 16
+
+# --- Little-Endian Writers (Direct Memory, Zero Allocation) ---
+fun write_u16_le(buf, off, val):
+   hi = val / 256
+   lo = val - hi * 256
+   store8(buf + off, lo)
+   store8(buf + off + 1, hi)
+   return 0
+
+fun write_u32_le(buf, off, val):
+   hi = val / 65536
+   lo = val - hi * 65536
+   write_u16_le(buf, off, lo)
+   write_u16_le(buf, off + 2, hi)
+   return 0
+
+# --- Header Writer ---
+# Writes 16-byte PTO1 header. Returns 16 on success, 0 on insufficient buffer.
+fun ptool_write_header(buf, cap, entry_count, dir_off):
+   if cap < 16:
+      return 0
+   store8(buf, 80)
+   store8(buf + 1, 84)
+   store8(buf + 2, 79)
+   store8(buf + 3, 49)
+   write_u16_le(buf, 4, 1)
+   write_u16_le(buf, 6, entry_count)
+   write_u32_le(buf, 8, dir_off)
+   write_u32_le(buf, 12, 0)
+   return 16
+
+# --- Raw Byte Copy Helper ---
+fun copy_bytes(dst, src, n):
+   i = 0
+   done = 0
+   cyc done == 0:
+      if i >= n:
+         done = 1
+      else:
+         b = load8(src + i)
+         store8(dst + i, b)
+         i = i + 1
+   return n
+
+# --- Append One Directory Entry at (dir_base + index * 16) ---
+# kind: 1 = .inq source, 2 = native binary slice
+fun ptool_write_entry(buf, cap, dir_off, index):
+   eoff = dir_off + index * 16
+   eend = eoff + 16
+   if eend > cap:
+      return 0
+   return eoff
+
+fun ptool_set_entry(buf, eoff, mod_id, kind):
+   write_u32_le(buf, eoff, mod_id)
+   write_u32_le(buf, eoff + 4, kind)
+   return 0
+
+fun ptool_set_span(buf, eoff, data_off, data_len):
+   write_u32_le(buf, eoff + 8, data_off)
+   write_u32_le(buf, eoff + 12, data_len)
+   return 0
+
+# --- Compute Final Archive Size for Single-Payload Verification ---
+fun ptool_calc_total(data_bytes, entry_count):
+   return 16 + data_bytes + entry_count * 16
+
+fun main():
+   say("PTOOL_PACK V1 READY")
+   return 0
