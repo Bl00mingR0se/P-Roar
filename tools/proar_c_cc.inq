@@ -963,7 +963,7 @@ fun c_atom(st):
             adv(st)
          else:
             if load64(st + 136) == 0:
-               say("SITE:c_atom:L669:RC12:v11")
+               say("SITE:c_atom:L669:RC12:v12")
                dump_at(st, 12)
          if match_kw(nptr, nlen, "load8"):
             emit_pop(st, 0)
@@ -1227,7 +1227,7 @@ fun c_atom(st):
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v11")
+         say("SITE:c_atom:L718:RC13:v12")
          dump_at(st, 13)
          return 0
       if peek(st) == 91:
@@ -1581,6 +1581,12 @@ fun glob_find(st, nptr, nlen):
 fun is_c_type_td(st, p, n):
    if is_c_type(p, n):
       return 1
+   if match_kw(p, n, "HANDLE") or match_kw(p, n, "DWORD"):
+      return 1
+   if match_kw(p, n, "SOCKET") or match_kw(p, n, "BOOL"):
+      return 1
+   if match_kw(p, n, "intptr_t") or match_kw(p, n, "uintptr_t"):
+      return 1
    return td_find(st, p, n)
 
 
@@ -1786,6 +1792,28 @@ fun c_stmt(st):
             if peek(st) == 61 or peek(st) == 59 or peek(st) == 44:
                is_ptr_decl = 1
       store64(st + 16, ps_save)
+      if is_ptr_decl == 0:
+         is_kw_s = 0
+         if match_kw(nptr, nlen, "return") or match_kw(nptr, nlen, "else"):
+            is_kw_s = 1
+         if match_kw(nptr, nlen, "goto") or match_kw(nptr, nlen, "case"):
+            is_kw_s = 1
+         if match_kw(nptr, nlen, "delete") or match_kw(nptr, nlen, "throw"):
+            is_kw_s = 1
+         if match_kw(nptr, nlen, "break") or match_kw(nptr, nlen, "continue"):
+            is_kw_s = 1
+         if match_kw(nptr, nlen, "do") or match_kw(nptr, nlen, "default"):
+            is_kw_s = 1
+         if is_kw_s == 0:
+            ps_s2 = load64(st + 16)
+            skip_ws(st)
+            if is_alpha(peek(st)):
+               cyc is_alnum(peek(st)):
+                  adv(st)
+               skip_ws(st)
+               if peek(st) == 61 or peek(st) == 59 or peek(st) == 40:
+                  is_ptr_decl = 1
+            store64(st + 16, ps_s2)
       if is_ptr_decl == 1 or is_c_type_td(st, nptr, nlen) or match_kw(nptr, nlen, "struct") or match_kw(nptr, nlen, "union") or match_kw(nptr, nlen, "enum"):
          if match_kw(nptr, nlen, "struct") or match_kw(nptr, nlen, "union") or match_kw(nptr, nlen, "enum"):
             skip_ws(st)
@@ -1855,6 +1883,22 @@ fun c_stmt(st):
             if peek(st) == 59:
                adv(st)
             return 0
+         if peek(st) == 40:
+            adv(st)
+            skip_ws(st)
+            if peek(st) != 41 and peek(st) != 0:
+               c_cmp(st)
+               if vlen > 0:
+                  slot = sym_find(st, vptr, vlen)
+                  emit_store_slot(st, slot)
+               skip_ws(st)
+               cyc peek(st) == 44 and load64(st + 136) == 0:
+                  adv(st)
+                  c_cmp(st)
+                  emit_pop(st, 0)
+                  skip_ws(st)
+            if peek(st) == 41:
+               adv(st)
          if peek(st) == 61:
             adv(st)
             skip_ws(st)
@@ -2290,12 +2334,40 @@ fun c_stmt(st):
             emit_pop(st, 9)
             emit_insn(st, 4177527072)
          else:
-            if a0 == 61:
+            if a0 == 40:
                adv(st)
-            c_cmp(st)
-            emit_pop(st, 0)
-            emit_pop(st, 9)
-            emit_insn(st, 4177527072)
+               emit_pop(st, 9)
+               emit_insn(st, 4181721376)
+               emit_push(st, 0)
+               na2 = 0
+               skip_ws(st)
+               if peek(st) != 41 and peek(st) != 0:
+                  c_cmp(st)
+                  na2 = 1
+                  skip_ws(st)
+                  cyc peek(st) == 44 and na2 < 16 and load64(st + 136) == 0:
+                     adv(st)
+                     c_cmp(st)
+                     na2 = na2 + 1
+                     skip_ws(st)
+               if peek(st) == 41:
+                  adv(st)
+               k2 = na2 - 1
+               cyc k2 >= 0:
+                  if k2 < 8:
+                     emit_pop_arg(st, k2)
+                  else:
+                     emit_pop(st, 10)
+                  k2 = k2 - 1
+               emit_pop(st, 9)
+               emit_insn(st, 3594453280)
+            else:
+               if a0 == 61:
+                  adv(st)
+               c_cmp(st)
+               emit_pop(st, 0)
+               emit_pop(st, 9)
+               emit_insn(st, 4177527072)
          skip_ws(st)
          if peek(st) == 59:
             adv(st)
@@ -2433,7 +2505,7 @@ fun c_stmt(st):
          if peek(st) == 59:
             adv(st)
          return 0
-   say("SITE:c_stmt:L1599:RC31:v11")
+   say("SITE:c_stmt:L1599:RC31:v12")
    dump_at(st, 31)
    return 0
 
