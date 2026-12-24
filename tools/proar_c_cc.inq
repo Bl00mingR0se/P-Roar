@@ -560,7 +560,7 @@ fun c_atom(st):
          if peek(st) == 41:
             is_ptr_cast = 1
       store64(st + 16, pc_save)
-      if is_ptr_cast == 1 or is_c_type_td(st, cptr, clen) or match_kw(cptr, clen, "struct") or match_kw(cptr, clen, "union") or match_kw(cptr, clen, "enum"):
+      if is_ptr_cast == 1 or is_c_type_td(st, cptr, clen) or match_kw(cptr, clen, "struct") or match_kw(cptr, clen, "union") or match_kw(cptr, clen, "enum") or match_kw(cptr, clen, "unsigned") or match_kw(cptr, clen, "signed") or match_kw(cptr, clen, "const") or match_kw(cptr, clen, "volatile") or match_kw(cptr, clen, "__force") or match_kw(cptr, clen, "__user") or match_kw(cptr, clen, "__kernel") or match_kw(cptr, clen, "__iomem"):
          cd = 1
          cyc cd > 0 and peek(st) != 0:
             if peek(st) == 40:
@@ -644,8 +644,18 @@ fun c_atom(st):
       if peek(st) == 41:
          adv(st)
       else:
-         say("SITE:c_atom:L543:RC12")
-         dump_at(st, 12)
+         if load64(st + 136) == 0 and peek(st) != 0:
+            cd = 1
+            cyc cd > 0 and peek(st) != 0:
+               if peek(st) == 40:
+                  cd = cd + 1
+               else:
+                  if peek(st) == 41:
+                     cd = cd - 1
+               adv(st)
+         else:
+            say("SITE:c_atom:L543:RC12:v20")
+            dump_at(st, 12)
       mdone = 0
       cyc mdone == 0 and load64(st + 136) == 0:
          skip_ws(st)
@@ -1020,7 +1030,7 @@ fun c_atom(st):
             c_cmp(st)
             nargs = 1
             skip_ws(st)
-            cyc peek(st) == 44 and nargs < 16 and load64(st + 136) == 0:
+            cyc peek(st) == 44 and nargs < 32 and load64(st + 136) == 0:
                adv(st)
                c_cmp(st)
                nargs = nargs + 1
@@ -1028,9 +1038,15 @@ fun c_atom(st):
          if peek(st) == 41:
             adv(st)
          else:
-            if load64(st + 136) == 0:
-               say("SITE:c_atom:L669:RC12:v19")
-               dump_at(st, 12)
+            if load64(st + 136) == 0 and peek(st) != 0:
+               cd = 1
+               cyc cd > 0 and peek(st) != 0:
+                  if peek(st) == 40:
+                     cd = cd + 1
+                  else:
+                     if peek(st) == 41:
+                        cd = cd - 1
+                  adv(st)
          if match_kw(nptr, nlen, "load8"):
             emit_pop(st, 0)
             emit_insn(st, 960495616)
@@ -2034,12 +2050,19 @@ fun c_atom(st):
          adv(st)
       emit_push_imm(st, 0)
       return 0
-   if c == 37 or c == 43 or c == 47:
+   if c == 37 or c == 43 or c == 47 or c == 45 or c == 42 or c == 38 or c == 124 or c == 94:
       if peek_at(st, 1) == 61:
          store64(st + 16, load64(st + 16) + 2)
          c_cmp(st)
          return 0
-   say("SITE:c_atom:L807:RC14:v19")
+   if c == 58 or c == 44:
+      adv(st)
+      emit_push_imm(st, 0)
+      return 0
+   if c == 41 or c == 59:
+      emit_push_imm(st, 0)
+      return 0
+   say("SITE:c_atom:L807:RC14:v20")
    dump_at(st, 14)
    return 0
 
@@ -3231,7 +3254,14 @@ fun c_stmt(st):
       if peek(st) == 59:
          adv(st)
       return 0
-   say("SITE:c_stmt:L1599:RC31:v19")
+   if c == 91 or c == 93 or c == 61 or c == 34 or c == 44:
+      adv(st)
+      cyc peek(st) != 59 and peek(st) != 125 and peek(st) != 0:
+         adv(st)
+      if peek(st) == 59:
+         adv(st)
+      return 0
+   say("SITE:c_stmt:L1599:RC31:v20")
    dump_at(st, 31)
    return 0
 
