@@ -1,0 +1,58 @@
+# P-Roar .ptool Module: tools/proar_kotlin.inq (mod_id = 16)
+# License: Apache-2.0
+# Purpose: On-demand Kotlin file detector & metadata gate skeleton (Wave 1b / AOSP apps).
+# Detects .kt / .kts extensions and routes Kotlin bytecode into proar_dex.inq.
+# Zero heap allocation; pure Stage-0 .inq.
+
+fun mod_id_kotlin():
+   return 16
+
+# --- Source Extension Constants ---
+fun kt_kind_none():
+   return 0
+
+fun kt_kind_source():
+   return 1
+
+fun kt_kind_script():
+   return 2
+
+# --- Detect ".kt" or ".kts" Suffix on Path Slice [start..end) ---
+fun classify_kt_ext(buf, start, end):
+   slen = end - start
+   if slen >= 3:
+      p0 = load8(buf + end - 3)
+      p1 = load8(buf + end - 2)
+      p2 = load8(buf + end - 1)
+      # ".kt"
+      if p0 == 46:
+         if p1 == 107:
+            if p2 == 116:
+               return 1
+   if slen >= 4:
+      q0 = load8(buf + end - 4)
+      q1 = load8(buf + end - 3)
+      q2 = load8(buf + end - 2)
+      q3 = load8(buf + end - 1)
+      # ".kts"
+      if q0 == 46:
+         if q1 == 107:
+            if q2 == 116:
+               if q3 == 115:
+                  return 2
+   return 0
+
+# --- Check Module Gate Bit (bit 4 = 16) ---
+fun kotlin_gate_check(mod_mask):
+   q = mod_mask / 16
+   q2 = q / 2
+   rem = q - q2 * 2
+   if rem == 0:
+      say("PROAR_KOTLIN DISABLED")
+      return 1
+   say("PROAR_KOTLIN READY_GATE")
+   return 0
+
+fun main():
+   say("PROAR_KOTLIN PTOOL_16 READY")
+   return 0
