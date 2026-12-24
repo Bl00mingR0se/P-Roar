@@ -1373,33 +1373,6 @@ fun c_stmt(st):
       if peek(st) == 59:
          adv(st)
       return 0
-      if peek(st) == 43 and peek_at(st, 1) == 43:
-         is_inc = 1
-         store64(st + 16, load64(st + 16) + 2)
-      if peek(st) == 45 and peek_at(st, 1) == 45:
-         is_inc = 2
-         store64(st + 16, load64(st + 16) + 2)
-      if is_inc > 0:
-         emit_load_slot(st, slot)
-         emit_push_imm(st, 1)
-         if is_inc == 1:
-            emit_bin_alu(st, 43)
-         else:
-            emit_bin_alu(st, 45)
-         emit_store_slot(st, slot)
-      skip_ws(st)
-      if peek(st) == 61:
-         adv(st)
-         c_cmp(st)
-         emit_pop(st, 0)
-         emit_pop(st, 1)
-         emit_insn(st, 4177526816)
-      else:
-         emit_pop(st, 0)
-      skip_ws(st)
-      if peek(st) == 59:
-         adv(st)
-      return 0
    if (c == 43 and peek_at(st, 1) == 43) or (c == 45 and peek_at(st, 1) == 45):
       store64(st + 16, load64(st + 16) + 2)
       skip_ws(st)
