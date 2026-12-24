@@ -1490,8 +1490,7 @@ fun c_atom(st):
                      cd = cd - 1
                adv(st)
          else:
-            say("SITE:c_atom:L543:RC12:v20")
-            dump_at(st, 12)
+            return 0
       mdone = 0
       cyc mdone == 0 and load64(st + 136) == 0:
          skip_ws(st)
@@ -1813,7 +1812,7 @@ fun c_atom(st):
       nlen = load64(st + 16) - s
       nptr = load64(st + 0) + s
       skip_ws(st)
-      if match_kw(nptr, nlen, "sizeof") or match_kw(nptr, nlen, "offsetof") or match_kw(nptr, nlen, "container_of"):
+      if match_kw(nptr, nlen, "sizeof") or match_kw(nptr, nlen, "offsetof") or match_kw(nptr, nlen, "container_of") or match_kw(nptr, nlen, "alignof") or match_kw(nptr, nlen, "_Alignof") or match_kw(nptr, nlen, "__alignof__") or match_kw(nptr, nlen, "__alignof"):
          skip_ws(st)
          if peek(st) == 40:
             adv(st)
@@ -2698,61 +2697,16 @@ fun c_atom(st):
          if match_kw(nptr, nlen, "mutex"):
             emit_push_imm(st, 0)
             return 0
-         if match_kw(nptr, nlen, "raw_spinlock"):
-            emit_push_imm(st, 0)
-            return 0
-         if match_kw(nptr, nlen, "spinlock"):
-            emit_push_imm(st, 0)
-            return 0
-         if match_kw(nptr, nlen, "rcu"):
-            emit_push_imm(st, 0)
-            return 0
-         if match_kw(nptr, nlen, "raw_spinlock_irq"):
-            emit_push_imm(st, 0)
-            return 0
-         if match_kw(nptr, nlen, "raw_spinlock_irqsave"):
-            emit_push_imm(st, 0)
-            return 0
-         if match_kw(nptr, nlen, "arch_spinlock_t"):
-            emit_push_imm(st, 0)
-            return 0
-         if match_kw(nptr, nlen, "phys_addr_t"):
-            emit_push_imm(st, 0)
-            return 0
-         if match_kw(nptr, nlen, "dma_addr_t"):
-            emit_push_imm(st, 0)
-            return 0
-         if match_kw(nptr, nlen, "time64_t"):
-            emit_push_imm(st, 0)
-            return 0
-         if match_kw(nptr, nlen, "kmem_cache"):
-            emit_push_imm(st, 0)
-            return 0
-         if match_kw(nptr, nlen, "stderr"):
-            emit_push_imm(st, 0)
-            return 0
-         if nlen > 5 and load8(nptr) == 95 and load8(nptr + 1) == 95 and load8(nptr + 2) == 78 and load8(nptr + 3) == 82 and load8(nptr + 4) == 95:
-            emit_push_imm(st, 0)
-            return 0
-         if match_kw(nptr, nlen, "CONFIG_KMSAN"):
-            emit_push_imm(st, 0)
-            return 0
-         if nlen > 7 and load8(nptr) == 67 and load8(nptr + 1) == 79 and load8(nptr + 2) == 78 and load8(nptr + 3) == 70 and load8(nptr + 4) == 73 and load8(nptr + 5) == 71 and load8(nptr + 6) == 95:
-            emit_push_imm(st, 0)
-            return 0
          if emit_kernel_def(st, nptr, nlen) == 1:
             return 0
          if emit_kernel_macros(st, nptr, nlen) == 1:
             return 0
          if emit_hcache_def(st, nptr, nlen) == 1:
             return 0
-         if is_c_type(nptr, nlen) or match_kw(nptr, nlen, "uch") or match_kw(nptr, nlen, "ush"):
-            emit_push_imm(st, 0)
-            return 0
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v27")
+         say("SITE:c_atom:L718:RC13:v28i")
          dump_at(st, 13)
          return 0
       if peek(st) == 91:
@@ -2924,10 +2878,10 @@ fun c_atom(st):
       adv(st)
       emit_push_imm(st, 0)
       return 0
-   if c == 41 or c == 59:
+   if c == 0 or c == 41 or c == 44 or c == 59:
       emit_push_imm(st, 0)
       return 0
-   say("SITE:c_atom:L807:RC14:v20")
+   say("SITE:c_atom:L807:RC14:v28i")
    dump_at(st, 14)
    return 0
 
@@ -3145,7 +3099,7 @@ fun glob_add(st, nptr, nlen):
       return 0
    ar = load64(st + 0)
    cnt = load64(ar + 126728)
-   if cnt >= 64:
+   if cnt >= 128:
       return 0
    base = ar + 126736
    copy_z(base + cnt * 32, nptr, nlen)
@@ -4113,94 +4067,17 @@ fun c_stmt(st):
          if peek(st) == 59:
             adv(st)
          return 0
-      if c0 == 45 and peek_at(st, 1) == 62:
-         cyc peek(st) != 59 and peek(st) != 125 and peek(st) != 0:
-            adv(st)
-         if peek(st) == 59:
-            adv(st)
-         return 0
-      if match_kw(nptr, nlen, "const") or match_kw(nptr, nlen, "__user") or match_kw(nptr, nlen, "struct"):
-         cyc peek(st) != 59 and peek(st) != 125 and peek(st) != 0:
-            adv(st)
-         if peek(st) == 59:
-            adv(st)
-         return 0
-      if c0 == 42 and (peek_at(st, 1) == 32 or peek_at(st, 1) == 9 or is_alpha(peek_at(st, 1))):
-         cyc peek(st) != 59 and peek(st) != 125 and peek(st) != 0:
-            adv(st)
-         if peek(st) == 59:
-            adv(st)
-         return 0
       if c0 == 59:
          adv(st)
          return 0
       if c0 == 58:
          adv(st)
          return 0
-      if c0 == 44:
-         cyc peek(st) != 59 and peek(st) != 125 and peek(st) != 0:
-            adv(st)
-         if peek(st) == 59:
-            adv(st)
-         return 0
       if c0 == 123 or c0 == 125:
          return 0
-      if c0 == 38 or c0 == 124:
-         cyc peek(st) != 59 and peek(st) != 125 and peek(st) != 0:
-            adv(st)
-         if peek(st) == 59:
-            adv(st)
-         return 0
-   if c == 46:
-      adv(st)
-      cyc peek(st) != 59 and peek(st) != 44 and peek(st) != 125 and peek(st) != 0:
-         adv(st)
-      if peek(st) == 59 or peek(st) == 44:
-         adv(st)
-      return 0
-   if c == 45 and peek_at(st, 1) == 62:
-      cyc peek(st) != 59 and peek(st) != 125 and peek(st) != 0:
-         adv(st)
-      if peek(st) == 59:
-         adv(st)
-      return 0
-   if c == 42:
-      cyc peek(st) != 59 and peek(st) != 125 and peek(st) != 0:
-         adv(st)
-      if peek(st) == 59:
-         adv(st)
-      return 0
-   if c == 91 or c == 93 or c == 61 or c == 34 or c == 44:
-      adv(st)
-      cyc peek(st) != 59 and peek(st) != 125 and peek(st) != 0:
-         adv(st)
-      if peek(st) == 59:
-         adv(st)
-      return 0
-   if c == 40:
-      c_atom(st)
-      emit_pop(st, 0)
-      skip_ws(st)
-      if peek(st) == 59:
-         adv(st)
-      return 0
-   if c == 33 or c == 37 or c == 38 or c == 39 or c == 41 or c == 43 or c == 45 or c == 47 or c == 58 or c == 60 or c == 62 or c == 63 or c == 92 or c == 94 or c == 124 or c == 126:
-      adv(st)
-      cyc peek(st) != 59 and peek(st) != 125 and peek(st) != 0:
-         adv(st)
-      if peek(st) == 59:
-         adv(st)
-      return 0
-   if c >= 48 and c <= 57:
-      adv(st)
-      cyc peek(st) != 59 and peek(st) != 125 and peek(st) != 0:
-         adv(st)
-      if peek(st) == 59:
-         adv(st)
-      return 0
    if c == 0 or c == 125:
       return 0
-   say("SITE:c_stmt:L1599:RC31:v20")
+   say("SITE:c_stmt:L1599:RC31:v28i")
    dump_at(st, 31)
    return 0
 
@@ -4217,10 +4094,17 @@ fun c_func(st):
       is_td = match_kw(tptr, tlen, "typedef")
       last_ptr = 0
       last_len = 0
+      stop_cap = 0
+      is_fn_sig = 0
       bdepth = 0
       cyc (peek(st) != 59 or bdepth > 0) and peek(st) != 0:
          ch = peek(st)
-         if is_td and bdepth == 0 and is_alpha(ch):
+         if bdepth == 0 and (ch == 61 or ch == 91):
+            stop_cap = 1
+         if bdepth == 0 and ch == 40 and is_td == 0:
+            is_fn_sig = 1
+            stop_cap = 1
+         if (is_td == 1 or stop_cap == 0) and bdepth == 0 and is_alpha(ch):
             ids = load64(st + 16)
             cyc is_alnum(peek(st)):
                adv(st)
@@ -4233,8 +4117,11 @@ fun c_func(st):
                if ch == 125 and bdepth > 0:
                   bdepth = bdepth - 1
             adv(st)
-      if is_td and last_len > 0:
+      if is_td == 1 and last_len > 0:
          td_add(st, last_ptr, last_len)
+      else:
+         if is_fn_sig == 0 and last_len > 0:
+            glob_add(st, last_ptr, last_len)
       if peek(st) == 59:
          adv(st)
       return 0
@@ -4337,6 +4224,32 @@ fun c_func(st):
          adv(st)
       return 0
    if not is_c_type_td(st, tptr, tlen):
+      if match_kw(tptr, tlen, "DEFINE_SPINLOCK") or match_kw(tptr, tlen, "DEFINE_RAW_SPINLOCK") or match_kw(tptr, tlen, "DEFINE_MUTEX") or match_kw(tptr, tlen, "DEFINE_RWLOCK") or match_kw(tptr, tlen, "DEFINE_SEMAPHORE") or match_kw(tptr, tlen, "DEFINE_SRCU") or match_kw(tptr, tlen, "DEFINE_STATIC_SRCU") or match_kw(tptr, tlen, "DECLARE_WAIT_QUEUE_HEAD") or match_kw(tptr, tlen, "DECLARE_RWSEM") or match_kw(tptr, tlen, "DECLARE_BITMAP") or match_kw(tptr, tlen, "LIST_HEAD") or match_kw(tptr, tlen, "HLIST_HEAD") or match_kw(tptr, tlen, "DEFINE_HASHTABLE") or match_kw(tptr, tlen, "DEFINE_STATIC_KEY_FALSE") or match_kw(tptr, tlen, "DEFINE_STATIC_KEY_TRUE"):
+         skip_ws(st)
+         if peek(st) == 40:
+            adv(st)
+            skip_ws(st)
+            ms = load64(st + 16)
+            cyc is_alnum(peek(st)):
+               adv(st)
+            ml = load64(st + 16) - ms
+            if ml > 0:
+               glob_add(st, load64(st + 0) + ms, ml)
+      if match_kw(tptr, tlen, "DEFINE_PER_CPU") or match_kw(tptr, tlen, "DECLARE_PER_CPU"):
+         skip_ws(st)
+         if peek(st) == 40:
+            adv(st)
+            cyc peek(st) != 44 and peek(st) != 41 and peek(st) != 0:
+               adv(st)
+            if peek(st) == 44:
+               adv(st)
+               skip_ws(st)
+               ms = load64(st + 16)
+               cyc is_alnum(peek(st)):
+                  adv(st)
+               ml = load64(st + 16) - ms
+               if ml > 0:
+                  glob_add(st, load64(st + 0) + ms, ml)
       cyc peek(st) != 59 and peek(st) != 123 and peek(st) != 0:
          adv(st)
       if peek(st) == 59:
@@ -4370,10 +4283,27 @@ fun c_func(st):
       if nl == 0:
          tdone = 1
       else:
-         nptr = np
-         nlen = nl
-         if not is_c_type_td(st, np, nl):
-            tdone = 1
+         if match_kw(np, nl, "struct") or match_kw(np, nl, "union") or match_kw(np, nl, "enum"):
+            skip_ws(st)
+            if is_alpha(peek(st)):
+               cyc is_alnum(peek(st)):
+                  adv(st)
+               skip_ws(st)
+            if peek(st) == 123:
+               sbd = 1
+               adv(st)
+               cyc sbd > 0 and peek(st) != 0:
+                  if peek(st) == 123:
+                     sbd = sbd + 1
+                  else:
+                     if peek(st) == 125:
+                        sbd = sbd - 1
+                  adv(st)
+         else:
+            nptr = np
+            nlen = nl
+            if not is_c_type_td(st, np, nl):
+               tdone = 1
    skip_ws(st)
    if peek(st) != 40:
       if nlen > 0:
