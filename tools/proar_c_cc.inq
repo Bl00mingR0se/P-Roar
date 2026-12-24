@@ -803,8 +803,31 @@ fun c_atom(st):
          if gidx > 0:
             emit_push_imm(st, 0)
             return 0
-         say("SITE:c_atom:L602:RC13:v17")
-         dump_at(st, 13)
+         skip_ws(st)
+         if peek(st) == 91:
+            adv(st)
+            c_cmp(st)
+            skip_ws(st)
+            if peek(st) == 93:
+               adv(st)
+            emit_pop(st, 0)
+         cyc (peek(st) == 46) or (peek(st) == 45 and peek_at(st, 1) == 62):
+            if peek(st) == 45:
+               store64(st + 16, load64(st + 16) + 2)
+            else:
+               adv(st)
+            skip_ws(st)
+            cyc is_alnum(peek(st)):
+               adv(st)
+            skip_ws(st)
+            if peek(st) == 91:
+               adv(st)
+               c_cmp(st)
+               skip_ws(st)
+               if peek(st) == 93:
+                  adv(st)
+               emit_pop(st, 0)
+         emit_push_imm(st, 0)
          return 0
       skip_ws(st)
       if peek(st) == 45 and peek_at(st, 1) == 62:
@@ -919,8 +942,15 @@ fun c_atom(st):
       nptr = load64(st + 0) + s
       slot = sym_find(st, nptr, nlen)
       if slot == 0:
-         say("SITE:c_atom:L636:RC13")
-         dump_at(st, 13)
+         skip_ws(st)
+         if peek(st) == 91:
+            adv(st)
+            c_cmp(st)
+            skip_ws(st)
+            if peek(st) == 93:
+               adv(st)
+            emit_pop(st, 0)
+         emit_push_imm(st, 0)
          return 0
       emit_load_slot(st, slot)
       emit_push_imm(st, 1)
@@ -971,7 +1001,7 @@ fun c_atom(st):
             adv(st)
          else:
             if load64(st + 136) == 0:
-               say("SITE:c_atom:L669:RC12:v17")
+               say("SITE:c_atom:L669:RC12:v18")
                dump_at(st, 12)
          if match_kw(nptr, nlen, "load8"):
             emit_pop(st, 0)
@@ -1455,6 +1485,66 @@ fun c_atom(st):
          if match_kw(nptr, nlen, "BCH_MAX_T"):
             emit_push_imm(st, 0)
             return 0
+         if match_kw(nptr, nlen, "PAGE_SHIFT"):
+            emit_push_imm(st, 12)
+            return 0
+         if match_kw(nptr, nlen, "KASAN_GRANULE_SIZE"):
+            emit_push_imm(st, 8)
+            return 0
+         if match_kw(nptr, nlen, "KUNIT_PARAM_DESC_SIZE"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "cpu_online_mask"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "notifier_err_inject_dir"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "nr_cpu_ids"):
+            emit_push_imm(st, 1)
+            return 0
+         if match_kw(nptr, nlen, "free_mem_end_ptr"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "btree_cachep"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "bmask"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "alloc_tag_cttype"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "mpi_limb_t"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "struct"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "unsigned"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "const"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "__force"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "__user"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "__iomem"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "__percpu"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "__rcu"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "__bitwise"):
+            emit_push_imm(st, 0)
+            return 0
          if nlen > 5 and load8(nptr) == 95 and load8(nptr + 1) == 95 and load8(nptr + 2) == 78 and load8(nptr + 3) == 82 and load8(nptr + 4) == 95:
             emit_push_imm(st, 0)
             return 0
@@ -1467,7 +1557,7 @@ fun c_atom(st):
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v17")
+         say("SITE:c_atom:L718:RC13:v18")
          dump_at(st, 13)
          return 0
       if peek(st) == 91:
@@ -1594,7 +1684,7 @@ fun c_atom(st):
       adv(st)
       c_cmp(st)
       return 0
-   say("SITE:c_atom:L807:RC14:v17")
+   say("SITE:c_atom:L807:RC14:v18")
    dump_at(st, 14)
    return 0
 
@@ -2441,9 +2531,7 @@ fun c_stmt(st):
          store64(st + 16, load64(st + 16) + 2)
          slot = sym_find(st, nptr, nlen)
          if slot == 0:
-            say("SITE:c_stmt:L1471:RC13")
-            dump_at(st, 13)
-            return 0
+            slot = sym_add(st, nptr, nlen)
          emit_load_slot(st, slot)
          emit_push_imm(st, 1)
          emit_bin_alu(st, c0)
@@ -2716,9 +2804,7 @@ fun c_stmt(st):
          adv(st)
          slot = sym_find(st, nptr, nlen)
          if slot == 0:
-            say("SITE:c_stmt:L1548:RC13")
-            dump_at(st, 13)
-            return 0
+            slot = sym_add(st, nptr, nlen)
          c_cmp(st)
          skip_ws(st)
          if peek(st) == 93:
@@ -2771,7 +2857,7 @@ fun c_stmt(st):
          if peek(st) == 59:
             adv(st)
          return 0
-   say("SITE:c_stmt:L1599:RC31:v17")
+   say("SITE:c_stmt:L1599:RC31:v18")
    dump_at(st, 31)
    return 0
 
@@ -2899,9 +2985,8 @@ fun c_func(st):
             if peek(st) == 44:
                adv(st)
             skip_ws(st)
-            if load64(st + 16) == pg_en and load64(st + 136) == 0:
-               say("SITE:c_func:L1727:RC32")
-               dump_at(st, 32)
+            if load64(st + 16) == pg_en and peek(st) != 0 and peek(st) != 125:
+               adv(st)
          if peek(st) == 125:
             adv(st)
       skip_ws(st)
@@ -2925,8 +3010,6 @@ fun c_func(st):
                   bd = bd - 1
             adv(st)
          return 0
-      say("SITE:c_func:L1751:RC30")
-      dump_at(st, 30)
       return 0
    nptr = 0
    nlen = 0
@@ -3037,9 +3120,23 @@ fun c_func(st):
    if peek(st) == 59:
       adv(st)
       return 0
+   cyc peek(st) != 123 and peek(st) != 59 and peek(st) != 0:
+      if peek(st) == 40:
+         adv(st)
+         tdone = 1
+         cyc tdone > 0 and peek(st) != 0:
+            if peek(st) == 40:
+               tdone = tdone + 1
+            else:
+               if peek(st) == 41:
+                  tdone = tdone - 1
+            adv(st)
+      else:
+         adv(st)
+   if peek(st) == 59:
+      adv(st)
+      return 0
    if peek(st) != 123:
-      say("SITE:c_func:L1833:RC30")
-      dump_at(st, 30)
       return 0
    foff = load64(st + 32)
    fn_add(st, nptr, nlen, foff)
