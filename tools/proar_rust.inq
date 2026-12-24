@@ -334,6 +334,89 @@ fun rust_gate_check(mod_mask):
    say("PROAR_RUST READY_BRIDGE")
    return 0
 
+# =====================================================================
+# RESOURCE GROUP: Sequential rustc Command Emitter (Under -s)
+# =====================================================================
+
+fun rs_emit_edition_flag(dst, off, edition):
+   # " --edition=" (11 bytes)
+   store8(dst + off, 32)
+   store8(dst + off + 1, 45)
+   store8(dst + off + 2, 45)
+   store8(dst + off + 3, 101)
+   store8(dst + off + 4, 100)
+   store8(dst + off + 5, 105)
+   store8(dst + off + 6, 116)
+   store8(dst + off + 7, 105)
+   store8(dst + off + 8, 111)
+   store8(dst + off + 9, 110)
+   store8(dst + off + 10, 61)
+   p = off + 11
+   # "20" prefix
+   store8(dst + p, 50)
+   store8(dst + p + 1, 48)
+   if edition == 2018:
+      store8(dst + p + 2, 49)
+      store8(dst + p + 3, 56)
+      return p + 4
+   if edition == 2024:
+      store8(dst + p + 2, 50)
+      store8(dst + p + 3, 52)
+      return p + 4
+   # Default 2021
+   store8(dst + p + 2, 50)
+   store8(dst + p + 3, 49)
+   return p + 4
+
+fun rs_emit_android_target(dst, off):
+   # " --target=aarch64-linux-android" (31 bytes)
+   store8(dst + off, 32)
+   store8(dst + off + 1, 45)
+   store8(dst + off + 2, 45)
+   store8(dst + off + 3, 116)
+   store8(dst + off + 4, 97)
+   store8(dst + off + 5, 114)
+   store8(dst + off + 6, 103)
+   store8(dst + off + 7, 101)
+   store8(dst + off + 8, 116)
+   store8(dst + off + 9, 61)
+   store8(dst + off + 10, 97)
+   store8(dst + off + 11, 97)
+   store8(dst + off + 12, 114)
+   store8(dst + off + 13, 99)
+   store8(dst + off + 14, 104)
+   store8(dst + off + 15, 54)
+   store8(dst + off + 16, 52)
+   store8(dst + off + 17, 45)
+   store8(dst + off + 18, 108)
+   store8(dst + off + 19, 105)
+   store8(dst + off + 20, 110)
+   store8(dst + off + 21, 117)
+   store8(dst + off + 22, 120)
+   store8(dst + off + 23, 45)
+   store8(dst + off + 24, 97)
+   store8(dst + off + 25, 110)
+   store8(dst + off + 26, 100)
+   store8(dst + off + 27, 114)
+   store8(dst + off + 28, 111)
+   store8(dst + off + 29, 105)
+   store8(dst + off + 30, 100)
+   return off + 31
+
+fun rs_emit_rustc_cmd(dst, off, kind, edition):
+   # "rustc " (6 bytes)
+   store8(dst + off, 114)
+   store8(dst + off + 1, 117)
+   store8(dst + off + 2, 115)
+   store8(dst + off + 3, 116)
+   store8(dst + off + 4, 99)
+   store8(dst + off + 5, 32)
+   p = rs_emit_crate_type_flag(dst, off + 6, kind)
+   p = rs_emit_edition_flag(dst, p, edition)
+   p = rs_emit_android_target(dst, p)
+   store8(dst + p, 0)
+   return p
+
 fun main():
    say("PROAR_RUST PTOOL_32 READY")
    return 0
