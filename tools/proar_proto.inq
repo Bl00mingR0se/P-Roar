@@ -1,7 +1,8 @@
 # P-Roar Core Group 3 (3/4): tools/proar_proto.inq
 # License: Apache-2.0
-# Purpose: Protobuf wire-format encoder/decoder (tags, varint/ULEB128, .proto check).
-# Zero heap allocation; pure Stage-0 .inq.
+# Purpose: Protobuf wire-format encoder/decoder (tags, varint, zigzag, fixed32,
+#          field emitters, wire skipper & .proto extension check).
+# Zero heap allocation; Stage-0 Inquisition v1.0 clean.
 
 # --- Protobuf Wire Types ---
 fun proto_wire_varint():
@@ -26,16 +27,21 @@ fun is_proto_ext(buf, start, end):
    c3 = load8(buf + end - 3)
    c4 = load8(buf + end - 2)
    c5 = load8(buf + end - 1)
-   if c0 == 46:
-      if c1 == 112:
-         if c2 == 114:
-            if c3 == 111:
-               if c4 == 116:
-                  if c5 == 111:
-                     return 1
-   return 0
+   if c0 != 46:
+      return 0
+   if c1 != 112:
+      return 0
+   if c2 != 114:
+      return 0
+   if c3 != 111:
+      return 0
+   if c4 != 116:
+      return 0
+   if c5 != 111:
+      return 0
+   return 1
 
-# --- Encode Protobuf Field Tag: (field_num << 3) | wire_type ---
+# --- Encode/Decode Protobuf Field Tag: (field_num << 3) | wire_type ---
 fun proto_make_tag(field_num, wire_type):
    return field_num * 8 + wire_type
 
@@ -45,6 +51,25 @@ fun proto_tag_field(tag):
 fun proto_tag_wire(tag):
    q = tag / 8
    return tag - q * 8
+
+# --- ZigZag Encode for Signed sint32/sint64 (non-negative -> 2*n, negative -> -2*n-1) ---
+fun proto_zigzag_encode(n):
+   if n >= 0:
+      return n * 2
+   neg = 0 - n
+   return neg * 2 - 1
+
+# --- Compute Encoded Byte Length of Base-128 Varint ---
+fun proto_varint_len(val):
+   v = val
+   n = 0
+   done = 0
+   cyc done == 0:
+      v = v / 128
+      n = n + 1
+      if v == 0:
+         done = 1
+   return n
 
 # --- Base-128 Varint Encoder (Non-Negative Values) ---
 fun proto_varint_encode(buf, off, val):
@@ -83,6 +108,91 @@ fun proto_varint_decode(buf, off, max_len):
             result = result + b * mult
             done = 1
    return result
+
+# --- Advance Past One Varint, Returning Next Offset ---
+fun proto_varint_next_off(buf, off, max_len):
+   pos = off
+   done = 0
+   cyc done == 0:
+      if pos >= max_len:
+         done = 1
+      else:
+         b = load8(buf + pos)
+         pos = pos + 1
+         if b < 128:
+            done = 1
+   return pos
+
+# --- Write Varint Field (wire type 0), Returning Next Offset ---
+fun proto_write_varint_field(buf, off, field_num, val):
+   tag = proto_make_tag(field_num, 0)
+   tn = proto_varint_encode(buf, off, tag)
+   vn = proto_varint_encode(buf, off + tn, val)
+   return off + tn + vn
+
+# --- Write Length-Delimited Field (wire type 2), Returning Next Offset ---
+fun proto_write_len_field(buf, off, field_num, src, src_len):
+   tag = proto_make_tag(field_num, 2)
+   tn = proto_varint_encode(buf, off, tag)
+   ln = proto_varint_encode(buf, off + tn, src_len)
+   p = off + tn + ln
+   i = 0
+   done = 0
+   cyc done == 0:
+      if i >= src_len:
+         done = 1
+      else:
+         b = load8(src + i)
+         store8(buf + p + i, b)
+         i = i + 1
+   return p + src_len
+
+# --- Write Fixed32 Little-Endian Field (wire type 5), Returning Next Offset ---
+fun proto_write_fixed32_field(buf, off, field_num, val):
+   tag = proto_make_tag(field_num, 5)
+   tn = proto_varint_encode(buf, off, tag)
+   p = off + tn
+   v = val
+   q0 = v / 256
+   store8(buf + p, v - q0 * 256)
+   v = q0
+   q1 = v / 256
+   store8(buf + p + 1, v - q1 * 256)
+   v = q1
+   q2 = v / 256
+   store8(buf + p + 2, v - q2 * 256)
+   v = q2
+   q3 = v / 256
+   store8(buf + p + 3, v - q3 * 256)
+   return p + 4
+
+# --- Skip One Complete Wire Field (Returns Next Offset, or max_len on Bounds) ---
+fun proto_skip_field(buf, off, max_len):
+   if off >= max_len:
+      return max_len
+   tag = proto_varint_decode(buf, off, max_len)
+   p = proto_varint_next_off(buf, off, max_len)
+   wt = proto_tag_wire(tag)
+   if wt == 0:
+      return proto_varint_next_off(buf, p, max_len)
+   if wt == 1:
+      nxt = p + 8
+      if nxt > max_len:
+         return max_len
+      return nxt
+   if wt == 2:
+      flen = proto_varint_decode(buf, p, max_len)
+      p2 = proto_varint_next_off(buf, p, max_len)
+      nxt = p2 + flen
+      if nxt > max_len:
+         return max_len
+      return nxt
+   if wt == 5:
+      nxt = p + 4
+      if nxt > max_len:
+         return max_len
+      return nxt
+   return max_len
 
 fun main():
    say("PROAR_PROTO CORE READY")
