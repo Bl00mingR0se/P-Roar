@@ -963,7 +963,7 @@ fun c_atom(st):
             adv(st)
          else:
             if load64(st + 136) == 0:
-               say("SITE:c_atom:L669:RC12:v14")
+               say("SITE:c_atom:L669:RC12:v15")
                dump_at(st, 12)
          if match_kw(nptr, nlen, "load8"):
             emit_pop(st, 0)
@@ -1363,6 +1363,45 @@ fun c_atom(st):
          if match_kw(nptr, nlen, "STDERR_FILENO"):
             emit_push_imm(st, 2)
             return 0
+         if match_kw(nptr, nlen, "__NR_memfd_create"):
+            emit_push_imm(st, 279)
+            return 0
+         if match_kw(nptr, nlen, "ASHMEM_SET_NAME"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "ASHMEM_GET_NAME"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "ASHMEM_SET_SIZE"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "ASHMEM_GET_SIZE"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "ASHMEM_SET_PROT_MASK"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "ASHMEM_GET_PROT_MASK"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "ASHMEM_PIN"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "ASHMEM_UNPIN"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "ASHMEM_GET_PIN_STATUS"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "ASHMEM_PURGE_ALL_CACHES"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "ASHMEM_NAME_LEN"):
+            emit_push_imm(st, 256)
+            return 0
+         if nlen > 5 and load8(nptr) == 95 and load8(nptr + 1) == 95 and load8(nptr + 2) == 78 and load8(nptr + 3) == 82 and load8(nptr + 4) == 95:
+            emit_push_imm(st, 0)
+            return 0
          if match_kw(nptr, nlen, "CONFIG_KMSAN"):
             emit_push_imm(st, 0)
             return 0
@@ -1372,7 +1411,7 @@ fun c_atom(st):
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v14")
+         say("SITE:c_atom:L718:RC13:v15")
          dump_at(st, 13)
          return 0
       if peek(st) == 91:
@@ -2650,7 +2689,7 @@ fun c_stmt(st):
          if peek(st) == 59:
             adv(st)
          return 0
-   say("SITE:c_stmt:L1599:RC31:v14")
+   say("SITE:c_stmt:L1599:RC31:v15")
    dump_at(st, 31)
    return 0
 
