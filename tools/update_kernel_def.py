@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Target-aware Kconfig updater & public-repo scrubber for P-Roar."""
+"""Target-aware Kconfig updater & public-repo scrubber for P-Roar.
+
+- tools/aosp.repo holds all target metadata (name, source_uri, branch, source_sha256, cfg_dir).
+- tools/kernel.def holds strictly clean [TARGET: ...] / === [config] === sections and CONFIG_* defs.
+"""
 import argparse, hashlib, os, sys
 
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -8,14 +12,15 @@ KDEF_FILE = os.path.join(TOOLS_DIR, "kernel.def")
 DEFAULT_CFGS = ("gki_defconfig", "microdroid_defconfig", "hardening.config", "defconfig")
 
 BLANK_REPO = """# P-Roar target repository registry (blank OS-agnostic template)
-# Format: name|source_uri_or_local_path|branch|cfg_dir
-# Examples:
-#   grapheneos|https://github.com/GrapheneOS/kernel_common-6.18.git|17-qpr2|arch/arm64/configs
-#   local|file:///path/to/kernel/src|main|arch/arm64/configs
+# Format per target block:
+#   #name: <TargetName>
+#   #source_url: <https://...>   (or #source_uri: <file://path>)
+#   # branch: <branch>
+#   # source_sha256: <hash>
+#   # cfg_dir: <relative_cfg_dir>
 """
 
 BLANK_KDEF = """# P-Roar kernel.def — OS-agnostic target Kconfig store (blank template)
-# Populated locally by tools/update_kernel_def.py from tools/aosp.repo.
 # Run `python3 tools/update_kernel_def.py --reset` before pushing public changes.
 """
 
@@ -23,27 +28,45 @@ def read_repos(path):
     entries = []
     if not os.path.isfile(path):
         return entries
+    cur = {}
     for raw in open(path, encoding="utf-8", errors="replace"):
         ln = raw.strip()
-        if not ln or ln.startswith("#"):
+        if not ln:
             continue
-        parts = [p.strip() for p in ln.split("|")]
-        if len(parts) >= 2:
-            name = parts[0]
-            uri = parts[1]
-            branch = parts[2] if len(parts) > 2 else "main"
-            cfg_dir = parts[3] if len(parts) > 3 else "arch/arm64/configs"
-            entries.append((name, uri, branch, cfg_dir))
+        low = ln.lower()
+        if low.startswith("#name:"):
+            if cur.get("name") and cur.get("source_uri"):
+                entries.append(cur)
+            cur = {"name": ln.split(":", 1)[1].strip(), "branch": "main", "cfg_dir": "arch/arm64/configs", "source_sha256": ""}
+        elif low.startswith(("#source_uri:", "# source_uri:", "#source_url:", "# source_url:")):
+            if cur:
+                cur["source_uri"] = ln.split(":", 1)[1].strip()
+        elif low.startswith("# branch:") or low.startswith("#branch:"):
+            if cur:
+                cur["branch"] = ln.split(":", 1)[1].strip()
+        elif low.startswith("# source_sha256:") or low.startswith("#source_sha256:"):
+            if cur:
+                cur["source_sha256"] = ln.split(":", 1)[1].strip()
+        elif low.startswith("# cfg_dir:") or low.startswith("#cfg_dir:"):
+            if cur:
+                cur["cfg_dir"] = ln.split(":", 1)[1].strip()
+    if cur.get("name") and cur.get("source_uri"):
+        entries.append(cur)
     return entries
 
-def write_repo_entry(path, name, uri, branch, cfg_dir):
-    entries = [e for e in read_repos(path) if e[0] != name]
-    entries.append((name, uri, branch, cfg_dir))
-    lines = [BLANK_REPO.rstrip("\n")]
-    for n, u, b, c in entries:
-        lines.append(f"{n}|{u}|{b}|{c}")
+def write_repos(path, entries):
+    blocks = [BLANK_REPO.rstrip("\n")]
+    for e in entries:
+        blocks.append("\n".join([
+            "",
+            f"#name: {e['name']}",
+            f"#source_url: {e['source_uri']}" if e['source_uri'].startswith(("http://", "https://")) else f"#source_uri: {e['source_uri']}",
+            f"# branch: {e.get('branch', 'main')}",
+            f"# source_sha256: {e.get('source_sha256', '')}",
+            f"# cfg_dir: {e.get('cfg_dir', 'arch/arm64/configs')}",
+        ]))
     with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
+        f.write("\n".join(blocks) + "\n")
 
 def resolve_local_cfg_dir(uri, src_override, cfg_rel):
     if src_override:
@@ -72,28 +95,9 @@ def sha256_configs(cfg_dir, names):
             h.update(b"\0")
     return h.hexdigest(), found
 
-def current_target_sha(kdef_path, target_name):
-    if not os.path.isfile(kdef_path):
-        return None
-    marker = f"[TARGET: {target_name.upper()}]"
-    in_tgt = False
-    for raw in open(kdef_path, encoding="utf-8", errors="replace"):
-        ln = raw.strip()
-        if ln.startswith("# ##### [TARGET:"):
-            in_tgt = (marker in ln)
-            continue
-        if in_tgt and ln.startswith("# source_sha256:"):
-            return ln.split(":", 1)[1].strip()
-    return None
-
-def build_target_block(name, uri, branch, cfg_dir, digest, names):
+def build_target_block(name, cfg_dir, names):
     seen = set()
-    lines = [
-        f"# ##### [TARGET: {name.upper()}] #####",
-        f"# source_uri: {uri}",
-        f"# branch: {branch}",
-        f"# source_sha256: {digest}",
-    ]
+    lines = [f"##### [TARGET: {name.upper()}] #####"]
     for cfg in names:
         p = os.path.join(cfg_dir, cfg)
         if not os.path.isfile(p):
@@ -120,14 +124,14 @@ def build_target_block(name, uri, branch, cfg_dir, digest, names):
                     except ValueError:
                         pass
         if sec:
-            lines.append(f"\n# === [{cfg}] ({len(sec)} defs) ===")
+            lines.append(f"\n=== [{cfg}] ({len(sec)} defs) ===")
             lines.extend(sec)
-    lines.append(f"# ##### [/TARGET: {name.upper()}] #####")
+    lines.append(f"##### [/TARGET: {name.upper()}] #####")
     return "\n".join(lines), len(seen)
 
 def replace_target_block(kdef_path, name, block):
-    start_m = f"# ##### [TARGET: {name.upper()}] #####"
-    end_m = f"# ##### [/TARGET: {name.upper()}] #####"
+    start_m = f"##### [TARGET: {name.upper()}] #####"
+    end_m = f"##### [/TARGET: {name.upper()}] #####"
     existing = open(kdef_path, encoding="utf-8").read() if os.path.isfile(kdef_path) else BLANK_KDEF
     if start_m in existing and end_m in existing:
         pre, rest = existing.split(start_m, 1)
@@ -159,37 +163,51 @@ def main():
         print("[kernel.def] reset aosp.repo and kernel.def to blank OS-agnostic templates")
         return 0
 
-    if args.target and args.source:
-        write_repo_entry(args.repo_file, args.target, args.source, args.branch, args.cfg_dir)
-        print(f"[aosp.repo] registered target '{args.target}' -> {args.source}")
-
     entries = read_repos(args.repo_file)
+    if args.target and args.source:
+        found_idx = next((i for i, e in enumerate(entries) if e["name"].lower() == args.target.lower()), None)
+        rec = {
+            "name": args.target,
+            "source_uri": args.source,
+            "branch": args.branch,
+            "cfg_dir": args.cfg_dir,
+            "source_sha256": entries[found_idx]["source_sha256"] if found_idx is not None else "",
+        }
+        if found_idx is not None:
+            entries[found_idx] = rec
+        else:
+            entries.append(rec)
+        write_repos(args.repo_file, entries)
+        print(f"[aosp.repo] saved metadata for '{args.target}' -> {args.source}")
+
     if not entries:
         print("[kernel.def] aosp.repo is empty (OS-agnostic blank mode)")
         return 0
 
-    if args.target:
-        entries = [e for e in entries if e[0] == args.target]
-        if not entries:
-            print(f"[kernel.def] target '{args.target}' not found in {args.repo_file}", file=sys.stderr)
-            return 1
-
-    for name, uri, branch, cfg_rel in entries:
-        cdir = resolve_local_cfg_dir(uri, args.src_root, cfg_rel)
+    dirty_repo = False
+    for e in entries:
+        if args.target and e["name"].lower() != args.target.lower():
+            continue
+        cdir = resolve_local_cfg_dir(e["source_uri"], args.src_root, e["cfg_dir"])
         if not cdir:
-            print(f"[kernel.def] target '{name}': no local cfg dir found for {uri} (pass --src-root)")
+            print(f"[kernel.def] target '{e['name']}': no local cfg dir for {e['source_uri']} (pass --src-root)")
             continue
         digest, found = sha256_configs(cdir, DEFAULT_CFGS)
         if not found:
-            print(f"[kernel.def] target '{name}': no matching defconfigs in {cdir}")
+            print(f"[kernel.def] target '{e['name']}': no matching defconfigs in {cdir}")
             continue
-        prev = current_target_sha(args.kdef_file, name)
-        if prev == digest:
-            print(f"[kernel.def] target '{name}' up to date (sha256={digest[:12]})")
-            continue
-        block, cnt = build_target_block(name, uri, branch, cdir, digest, found)
-        replace_target_block(args.kdef_file, name, block)
-        print(f"[kernel.def] target '{name}' updated: {cnt} unique defs ({','.join(found)}, sha256={digest[:12]})")
+        if e.get("source_sha256") == digest and os.path.isfile(args.kdef_file):
+            if f"##### [TARGET: {e['name'].upper()}] #####" in open(args.kdef_file, encoding="utf-8").read():
+                print(f"[kernel.def] target '{e['name']}' up to date (sha256={digest[:12]})")
+                continue
+        block, cnt = build_target_block(e["name"], cdir, found)
+        replace_target_block(args.kdef_file, e["name"], block)
+        e["source_sha256"] = digest
+        dirty_repo = True
+        print(f"[kernel.def] target '{e['name']}' updated: {cnt} unique defs ({','.join(found)}, sha256={digest[:12]})")
+
+    if dirty_repo:
+        write_repos(args.repo_file, entries)
     return 0
 
 if __name__ == "__main__":

@@ -511,7 +511,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         with open(_dp, "r", encoding="utf-8", errors="replace") as _df:
             for _raw in _df:
                 _ln = _raw.strip()
-                if not _ln or _ln.startswith("#") or "=" not in _ln:
+                if not _ln or _ln.startswith(("#", "===", "#####")) or "=" not in _ln:
                     continue
                 _k, _v = _ln.split("=", 1)
                 _k = _k.strip()

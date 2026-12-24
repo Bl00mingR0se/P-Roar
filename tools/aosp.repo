@@ -1,5 +1,7 @@
 # P-Roar target repository registry (blank OS-agnostic template)
-# Format: name|source_uri_or_local_path|branch|cfg_dir
-# Examples:
-#   grapheneos|https://github.com/GrapheneOS/kernel_common-6.18.git|17-qpr2|arch/arm64/configs
-#   local|file:///path/to/kernel/src|main|arch/arm64/configs
+# Format per target block:
+#   #name: <TargetName>
+#   #source_url: <https://...>   (or #source_uri: <file://path>)
+#   # branch: <branch>
+#   # source_sha256: <hash>
+#   # cfg_dir: <relative_cfg_dir>
