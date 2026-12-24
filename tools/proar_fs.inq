@@ -1,11 +1,13 @@
-# P-Roar .ptool Module: tools/proar_fs.inq (mod_id = 256) — GUTS PASS 1
+# P-Roar .ptool Module: tools/proar_fs.inq (mod_id = 256) - CORE BATCH 1
 # License: Apache-2.0
 # Includes:
 #   - ext4 (0xEF53 @ 1080) & erofs (0xE0F5E1E2 @ 1024) superblock detection
 #   - Minimal ext4 superblock builder (4KB blocks, rev 1, 256B inodes)
 #   - Minimal ext4 block-group descriptor & inode emitters
+#   - Real ext4 extent tree header/leaf + extent-backed inode writer
+#   - Real ext4_dir_entry_2 emitter & valid 4KB '.' / '..' directory block builder
 #   - Minimal erofs superblock stamper (blkszbits=12 / 4KB)
-# Zero heap allocation; pure Stage-0 .inq.
+# Zero heap allocation; Stage-0 Inquisition v1.0 clean.
 
 fun mod_id_fs():
    return 256
@@ -21,6 +23,16 @@ fun fs_kind_erofs():
 
 fun fs_block_size():
    return 4096
+
+# --- ext4 Directory Entry File Types ---
+fun fs_ft_reg():
+   return 1
+
+fun fs_ft_dir():
+   return 2
+
+fun fs_ft_symlink():
+   return 7
 
 # --- Little-Endian Readers/Writers ---
 fun read_u16_le(buf, off):
@@ -89,7 +101,14 @@ fun detect_fs_kind(buf, len):
       return 2
    return 0
 
-# --- 4KB Block Alignment & Rounding ---
+# --- Alignment Helpers ---
+fun fs_align_4(val):
+   q = val / 4
+   rem = val - q * 4
+   if rem == 0:
+      return val
+   return val + 4 - rem
+
 fun fs_align_4k(cur_off):
    q = cur_off / 4096
    rem = cur_off - q * 4096
@@ -107,23 +126,18 @@ fun fs_blocks_needed(data_bytes):
    return q + 1
 
 # --- Minimal ext4 Superblock Builder (1024B at offset 1024..2047) ---
-# Sets core geometry fields: total_blocks, total_inodes, 4KB blocks, rev=1, 256B inode.
 fun fs_init_ext4_sb(buf, cap, total_blocks, total_inodes):
    if cap < 2048:
       return 0
    zero_range(buf, 1024, 1024)
-   # s_inodes_count (0), s_blocks_count_lo (4), s_free_blocks_count_lo (12), s_free_inodes_count (16)
    write_u32_le(buf, 1024, total_inodes)
    write_u32_le(buf, 1028, total_blocks)
    write_u32_le(buf, 1036, total_blocks)
    write_u32_le(buf, 1040, total_inodes)
-   # s_first_data_block=0 (20), s_log_block_size=2 -> 4KB (24)
    write_u32_le(buf, 1044, 0)
    write_u32_le(buf, 1048, 2)
-   # s_blocks_per_group=32768 (32), s_inodes_per_group=8192 (40)
    write_u32_le(buf, 1056, 32768)
    write_u32_le(buf, 1064, 8192)
-   # s_magic=0xEF53 (56), s_state=1 clean (58), s_rev_level=1 (76), s_inode_size=256 (88)
    write_u16_le(buf, 1080, 61267)
    write_u16_le(buf, 1082, 1)
    write_u32_le(buf, 1100, 1)
@@ -138,28 +152,108 @@ fun fs_write_bgd(buf, off, blk_bmap, ino_bmap):
    return off + 32
 
 # --- Minimal ext4 Inode Writer (256 bytes at off) ---
-# mode: 040755 (16877) for dir, 0100644 (33188) for regular file
 fun fs_write_inode(buf, off, mode, size_lo):
+   zero_range(buf, off, 256)
+   write_u16_le(buf, off, mode)
+   write_u32_le(buf, off + 4, size_lo)
+   write_u16_le(buf, off + 26, 1)
+   return off + 256
+
+# --- ext4 Extent Header (12 bytes): eh_magic=0xF30A (62218) ---
+fun fs_write_ext4_extent_hdr(buf, off, entries, max_entries, depth):
+   write_u16_le(buf, off, 62218)
+   write_u16_le(buf, off + 2, entries)
+   write_u16_le(buf, off + 4, max_entries)
+   write_u16_le(buf, off + 6, depth)
+   write_u32_le(buf, off + 8, 0)
+   return off + 12
+
+# --- ext4 Extent Leaf (12 bytes): ee_block, ee_len, ee_start_hi=0, ee_start_lo ---
+fun fs_write_ext4_extent(buf, off, logical_blk, blk_count, phys_blk_lo):
+   write_u32_le(buf, off, logical_blk)
+   write_u16_le(buf, off + 4, blk_count)
+   write_u16_le(buf, off + 6, 0)
+   write_u32_le(buf, off + 8, phys_blk_lo)
+   return off + 12
+
+# --- Extent-Backed 256B ext4 Inode Writer ---
+# Sets EXT4_EXTENTS_FL (0x80000 = 524288), i_blocks (512B sectors), inline extent tree.
+fun fs_write_inode_extents(buf, off, mode, size_lo, phys_blk, blk_count):
    zero_range(buf, off, 256)
    write_u16_le(buf, off, mode)
    write_u32_le(buf, off + 4, size_lo)
    # i_links_count = 1 (offset 26)
    write_u16_le(buf, off + 26, 1)
+   # i_blocks_lo in 512B sectors (offset 28)
+   sectors = blk_count * 8
+   write_u32_le(buf, off + 28, sectors)
+   # i_flags = EXT4_EXTENTS_FL (0x00080000 = 524288, offset 32)
+   write_u32_le(buf, off + 32, 524288)
+   # i_block (offset 40): 12B extent header + 12B leaf extent
+   fs_write_ext4_extent_hdr(buf, off + 40, 1, 4, 0)
+   fs_write_ext4_extent(buf, off + 52, 0, blk_count, phys_blk)
+   # i_extra_isize = 32 (offset 128) for rev 1 256B inodes
+   write_u16_le(buf, off + 128, 32)
    return off + 256
+
+# --- Real ext4_dir_entry_2 Writer ---
+# Layout: [u32 inode] [u16 rec_len] [u8 name_len] [u8 file_type] [name bytes...]
+fun fs_write_dir_entry(buf, off, inode_num, rec_len, ftype, name_buf):
+   name_len = 0
+   done = 0
+   cyc done == 0:
+      if name_len >= 255:
+         done = 1
+      else:
+         ch = load8(name_buf + name_len)
+         if ch == 0:
+            done = 1
+         else:
+            name_len = name_len + 1
+   zero_range(buf, off, rec_len)
+   write_u32_le(buf, off, inode_num)
+   write_u16_le(buf, off + 4, rec_len)
+   store8(buf + off + 6, name_len)
+   store8(buf + off + 7, ftype)
+   i = 0
+   d2 = 0
+   cyc d2 == 0:
+      if i >= name_len:
+         d2 = 1
+      else:
+         b = load8(name_buf + i)
+         store8(buf + off + 8 + i, b)
+         i = i + 1
+   return off + rec_len
+
+# --- Initialize Valid 4096B ext4 Directory Block With '.' and '..' ---
+fun fs_init_dir_block(buf, blk_off, self_ino, parent_ino):
+   zero_range(buf, blk_off, 4096)
+   # "." entry: 12 bytes
+   write_u32_le(buf, blk_off, self_ino)
+   write_u16_le(buf, blk_off + 4, 12)
+   store8(buf + blk_off + 6, 1)
+   store8(buf + blk_off + 7, 2)
+   store8(buf + blk_off + 8, 46)
+   # ".." entry: remaining 4084 bytes
+   write_u32_le(buf, blk_off + 12, parent_ino)
+   write_u16_le(buf, blk_off + 16, 4084)
+   store8(buf + blk_off + 18, 2)
+   store8(buf + blk_off + 19, 2)
+   store8(buf + blk_off + 20, 46)
+   store8(buf + blk_off + 21, 46)
+   return blk_off + 4096
 
 # --- Minimal erofs Superblock Stamper (128 bytes at offset 1024) ---
 fun fs_stamp_erofs_sb(buf, cap, blocks):
    if cap < 1152:
       return 0
    zero_range(buf, 1024, 128)
-   # magic 0xE0F5E1E2 LE
    store8(buf + 1024, 226)
    store8(buf + 1025, 225)
    store8(buf + 1026, 245)
    store8(buf + 1027, 224)
-   # blkszbits = 12 (4KB) at offset 1024 + 12 = 1036
    store8(buf + 1036, 12)
-   # blocks u32 at offset 1024 + 36 = 1060
    write_u32_le(buf, 1060, blocks)
    return 1152
 
@@ -171,5 +265,5 @@ fun fs_stamp_ext4_magic(buf, cap):
    return 1082
 
 fun main():
-   say("PROAR_FS PTOOL_256 GUTS_1 READY")
+   say("PROAR_FS PTOOL_256 CORE_1 READY")
    return 0
