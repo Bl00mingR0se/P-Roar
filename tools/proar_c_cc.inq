@@ -965,6 +965,15 @@ fun c_atom(st):
          if match_kw(nptr, nlen, "NULL"):
             emit_push_imm(st, 0)
             return 0
+         if match_kw(nptr, nlen, "UUID_STRING_LEN"):
+            emit_push_imm(st, 36)
+            return 0
+         if match_kw(nptr, nlen, "KSTRTOX_OVERFLOW"):
+            emit_push_imm(st, 2147483647 + 1)
+            return 0
+         if match_kw(nptr, nlen, "WORD_AT_A_TIME_CONSTANTS"):
+            emit_push_imm(st, 0)
+            return 0
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
@@ -1328,10 +1337,28 @@ fun c_stmt(st):
       skip_ws(st)
       if peek(st) == 40:
          adv(st)
-         c_cmp(st)
          skip_ws(st)
-         if peek(st) == 41:
+         ps = load64(st + 16)
+         cyc is_alnum(peek(st)):
             adv(st)
+         plen = load64(st + 16) - ps
+         pptr = load64(st + 0) + ps
+         if is_c_type_td(st, pptr, plen):
+            depth = 1
+            cyc depth > 0 and peek(st) != 0:
+               if peek(st) == 40:
+                  depth = depth + 1
+               else:
+                  if peek(st) == 41:
+                     depth = depth - 1
+               adv(st)
+            c_atom(st)
+         else:
+            store64(st + 16, ps)
+            c_cmp(st)
+            skip_ws(st)
+            if peek(st) == 41:
+               adv(st)
       else:
          ps = load64(st + 16)
          cyc is_alnum(peek(st)):
