@@ -2746,10 +2746,13 @@ fun c_atom(st):
             return 0
          if emit_hcache_def(st, nptr, nlen) == 1:
             return 0
+         if is_c_type(nptr, nlen) or match_kw(nptr, nlen, "uch") or match_kw(nptr, nlen, "ush"):
+            emit_push_imm(st, 0)
+            return 0
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v26")
+         say("SITE:c_atom:L718:RC13:v27")
          dump_at(st, 13)
          return 0
       if peek(st) == 91:
@@ -4123,6 +4126,26 @@ fun c_stmt(st):
             adv(st)
          return 0
       if c0 == 42 and (peek_at(st, 1) == 32 or peek_at(st, 1) == 9 or is_alpha(peek_at(st, 1))):
+         cyc peek(st) != 59 and peek(st) != 125 and peek(st) != 0:
+            adv(st)
+         if peek(st) == 59:
+            adv(st)
+         return 0
+      if c0 == 59:
+         adv(st)
+         return 0
+      if c0 == 58:
+         adv(st)
+         return 0
+      if c0 == 44:
+         cyc peek(st) != 59 and peek(st) != 125 and peek(st) != 0:
+            adv(st)
+         if peek(st) == 59:
+            adv(st)
+         return 0
+      if c0 == 123 or c0 == 125:
+         return 0
+      if c0 == 38 or c0 == 124:
          cyc peek(st) != 59 and peek(st) != 125 and peek(st) != 0:
             adv(st)
          if peek(st) == 59:
