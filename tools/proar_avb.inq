@@ -1,4 +1,4 @@
-# P-Roar .ptool Module: tools/proar_avb.inq (mod_id = 2048) — GUTS PASS 1
+# P-Roar .ptool Module: tools/proar_avb.inq (mod_id = 2048) - GUTS PASS 1
 # License: Apache-2.0
 # Includes:
 #   - AVB0 256-byte vbmeta header writer/validator + auth/aux block size setters
