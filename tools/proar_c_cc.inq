@@ -773,6 +773,10 @@ fun c_atom(st):
    if c == 38:
       adv(st)
       skip_ws(st)
+      if peek(st) == 61:
+         adv(st)
+         c_cmp(st)
+         return 0
       if peek(st) == 40:
          c_atom(st)
          return 0
@@ -799,7 +803,7 @@ fun c_atom(st):
          if gidx > 0:
             emit_push_imm(st, 0)
             return 0
-         say("SITE:c_atom:L602:RC13:v16")
+         say("SITE:c_atom:L602:RC13:v17")
          dump_at(st, 13)
          return 0
       skip_ws(st)
@@ -967,7 +971,7 @@ fun c_atom(st):
             adv(st)
          else:
             if load64(st + 136) == 0:
-               say("SITE:c_atom:L669:RC12:v16")
+               say("SITE:c_atom:L669:RC12:v17")
                dump_at(st, 12)
          if match_kw(nptr, nlen, "load8"):
             emit_pop(st, 0)
@@ -1463,7 +1467,7 @@ fun c_atom(st):
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v16")
+         say("SITE:c_atom:L718:RC13:v17")
          dump_at(st, 13)
          return 0
       if peek(st) == 91:
@@ -1586,7 +1590,11 @@ fun c_atom(st):
             emit_bin_alu(st, 45)
             emit_store_slot(st, slot)
       return 0
-   say("SITE:c_atom:L807:RC14")
+   if c == 61:
+      adv(st)
+      c_cmp(st)
+      return 0
+   say("SITE:c_atom:L807:RC14:v17")
    dump_at(st, 14)
    return 0
 
@@ -2047,7 +2055,7 @@ fun c_stmt(st):
                cyc is_alnum(peek(st)):
                   adv(st)
                skip_ws(st)
-               if peek(st) == 61 or peek(st) == 59 or peek(st) == 40:
+               if peek(st) == 61 or peek(st) == 59 or peek(st) == 40 or peek(st) == 44 or peek(st) == 91:
                   ddone = 1
             store64(st + 16, ps)
       if ddone == 1 or is_c_type_td(st, nptr, nlen) or match_kw(nptr, nlen, "struct") or match_kw(nptr, nlen, "union") or match_kw(nptr, nlen, "enum"):
@@ -2731,6 +2739,9 @@ fun c_stmt(st):
             skip_ws(st)
          if peek(st) == 61:
             adv(st)
+         else:
+            if peek_at(st, 1) == 61:
+               store64(st + 16, load64(st + 16) + 2)
          c_cmp(st)
          emit_pop(st, 2)
          emit_pop(st, 0)
@@ -2760,7 +2771,7 @@ fun c_stmt(st):
          if peek(st) == 59:
             adv(st)
          return 0
-   say("SITE:c_stmt:L1599:RC31:v16")
+   say("SITE:c_stmt:L1599:RC31:v17")
    dump_at(st, 31)
    return 0
 
