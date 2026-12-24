@@ -1,0 +1,77 @@
+# P-Roar .ptool Module: tools/proar_sign.inq (mod_id = 1024)
+# License: Apache-2.0
+# Purpose: APK Signature Scheme v2/v3 signing block header validator & writer skeleton.
+# Zero heap allocation; pairs with tools/sha256.inq in Guts phase.
+
+fun mod_id_sign():
+   return 1024
+
+# --- APK Signature Scheme Block ID Constants ---
+fun apk_sig_v2_id_hi():
+   # 0x7109871a -> hi 16 bits = 0x7109 (28937)
+   return 28937
+
+fun apk_sig_v2_id_lo():
+   # 0x871a (34586)
+   return 34586
+
+fun apk_sig_v3_id_hi():
+   # 0xf05368c0 -> hi 16 bits = 0xf053 (61523)
+   return 61523
+
+fun apk_sig_v3_id_lo():
+   # 0x68c0 (26816)
+   return 26816
+
+# --- Check 16-Byte APK Sig Block 42 Magic: "APK Sig Block 42" ---
+fun is_apk_sig_magic(buf, off, len):
+   if off + 16 > len:
+      return 0
+   b0 = load8(buf + off)
+   b1 = load8(buf + off + 1)
+   b2 = load8(buf + off + 2)
+   b3 = load8(buf + off + 3)
+   b14 = load8(buf + off + 14)
+   b15 = load8(buf + off + 15)
+   if b0 == 65:
+      if b1 == 80:
+         if b2 == 75:
+            if b3 == 32:
+               if b14 == 52:
+                  if b15 == 50:
+                     return 1
+   return 0
+
+# --- Write 16-Byte "APK Sig Block 42" Magic Trailer ---
+fun sign_write_magic(buf, off, cap):
+   if off + 16 > cap:
+      return 0
+   store8(buf + off, 65)
+   store8(buf + off + 1, 80)
+   store8(buf + off + 2, 75)
+   store8(buf + off + 3, 32)
+   store8(buf + off + 4, 83)
+   store8(buf + off + 5, 105)
+   store8(buf + off + 6, 103)
+   store8(buf + off + 7, 32)
+   store8(buf + off + 8, 66)
+   store8(buf + off + 9, 108)
+   store8(buf + off + 10, 111)
+   store8(buf + off + 11, 99)
+   store8(buf + off + 12, 107)
+   store8(buf + off + 13, 32)
+   store8(buf + off + 14, 52)
+   store8(buf + off + 15, 50)
+   return off + 16
+
+# --- Check Scheme Version Gate (2=v2, 3=v3) ---
+fun sign_scheme_supported(ver):
+   if ver == 2:
+      return 1
+   if ver == 3:
+      return 1
+   return 0
+
+fun main():
+   say("PROAR_SIGN PTOOL_1024 READY")
+   return 0
