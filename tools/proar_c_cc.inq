@@ -1628,6 +1628,7 @@ fun c_atom(st):
          return 0
       if peek(st) == 40:
          c_atom(st)
+         c_postfix_val(st)
          return 0
       s = load64(st + 16)
       cyc is_alnum(peek(st)):
@@ -1765,6 +1766,7 @@ fun c_atom(st):
          emit_lea_disp(st, 1, 0 - (slot * 8))
          emit_insn(st, 3405777953)
          emit_push(st, 0)
+         c_postfix_val(st)
          return 0
       emit_lea_disp(st, 0, 0 - (slot * 8))
       emit_push(st, 0)
@@ -1810,6 +1812,12 @@ fun c_atom(st):
          c_postfix_val(st)
          return 0
       emit_load_slot(st, slot)
+      skip_ws(st)
+      if (peek(st) == 45 and peek_at(st, 1) == 62) or peek(st) == 46 or peek(st) == 91:
+         c_postfix_val(st)
+         emit_push_imm(st, 1)
+         emit_bin_alu(st, c)
+         return 0
       emit_push_imm(st, 1)
       emit_bin_alu(st, c)
       emit_store_slot(st, slot)
@@ -1840,6 +1848,7 @@ fun c_atom(st):
             cyc is_alnum(peek(st)):
                adv(st)
          emit_push_imm(st, 8)
+         c_postfix_val(st)
          return 0
       if match_kw(nptr, nlen, "list_entry") or match_kw(nptr, nlen, "hlist_entry") or match_kw(nptr, nlen, "rb_entry"):
          skip_ws(st)
@@ -1854,6 +1863,7 @@ fun c_atom(st):
                      cd = cd - 1
                adv(st)
          emit_push_imm(st, 0)
+         c_postfix_val(st)
          return 0
       if match_kw(nptr, nlen, "typeof") or match_kw(nptr, nlen, "__typeof__") or match_kw(nptr, nlen, "alignof"):
          skip_ws(st)
@@ -1868,6 +1878,7 @@ fun c_atom(st):
                      cd = cd - 1
                adv(st)
          emit_push_imm(st, 0)
+         c_postfix_val(st)
          return 0
       if peek(st) == 40:
          adv(st)
@@ -1898,6 +1909,7 @@ fun c_atom(st):
             emit_pop(st, 0)
             emit_insn(st, 960495616)
             emit_push(st, 0)
+            c_postfix_val(st)
             return 0
          if match_kw(nptr, nlen, "IS_ENABLED"):
             if nargs > 0:
@@ -1905,6 +1917,7 @@ fun c_atom(st):
             emit_push_imm(st, 0)
             return 0
          if match_kw(nptr, nlen, "likely") or match_kw(nptr, nlen, "unlikely"):
+            c_postfix_val(st)
             return 0
          if match_kw(nptr, nlen, "DIV_ROUND_UP"):
             if nargs > 1:
@@ -1923,6 +1936,7 @@ fun c_atom(st):
             emit_pop(st, 0)
             emit_insn(st, 4181721088)
             emit_push(st, 0)
+            c_postfix_val(st)
             return 0
          if match_kw(nptr, nlen, "store64"):
             emit_pop(st, 1)
@@ -2384,6 +2398,7 @@ fun c_atom(st):
             return 0
          if match_kw(nptr, nlen, "cpu_online_mask"):
             emit_push_imm(st, 0)
+            c_postfix_val(st)
             return 0
          if match_kw(nptr, nlen, "notifier_err_inject_dir"):
             emit_push_imm(st, 0)
@@ -2660,12 +2675,15 @@ fun c_atom(st):
             return 0
          if match_kw(nptr, nlen, "cpu_possible_mask"):
             emit_push_imm(st, 0)
+            c_postfix_val(st)
             return 0
          if match_kw(nptr, nlen, "cpu_dying_mask"):
             emit_push_imm(st, 0)
+            c_postfix_val(st)
             return 0
          if match_kw(nptr, nlen, "cpu_active_mask"):
             emit_push_imm(st, 0)
+            c_postfix_val(st)
             return 0
          if match_kw(nptr, nlen, "size_t"):
             emit_push_imm(st, 0)
@@ -2684,27 +2702,35 @@ fun c_atom(st):
             return 0
          if match_kw(nptr, nlen, "list"):
             emit_push_imm(st, 0)
+            c_postfix_val(st)
             return 0
          if match_kw(nptr, nlen, "node"):
             emit_push_imm(st, 0)
+            c_postfix_val(st)
             return 0
          if match_kw(nptr, nlen, "head"):
             emit_push_imm(st, 0)
+            c_postfix_val(st)
             return 0
          if match_kw(nptr, nlen, "type"):
             emit_push_imm(st, 0)
+            c_postfix_val(st)
             return 0
          if match_kw(nptr, nlen, "dir"):
             emit_push_imm(st, 0)
+            c_postfix_val(st)
             return 0
          if match_kw(nptr, nlen, "vmi"):
             emit_push_imm(st, 0)
+            c_postfix_val(st)
             return 0
          if match_kw(nptr, nlen, "xas"):
             emit_push_imm(st, 0)
+            c_postfix_val(st)
             return 0
          if match_kw(nptr, nlen, "mutex"):
             emit_push_imm(st, 0)
+            c_postfix_val(st)
             return 0
          if emit_kernel_def(st, nptr, nlen) == 1:
             c_postfix_val(st)
@@ -2718,7 +2744,7 @@ fun c_atom(st):
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v33i")
+         say("SITE:c_atom:L718:RC13:v34i")
          dump_at(st, 13)
          return 0
       if c_postfix_queue(st, slot, 0) == 1:
@@ -2806,7 +2832,7 @@ fun c_atom(st):
    if c == 0 or c == 41 or c == 44 or c == 59:
       emit_push_imm(st, 0)
       return 0
-   say("SITE:c_atom:L807:RC14:v33i")
+   say("SITE:c_atom:L807:RC14:v34i")
    dump_at(st, 14)
    return 0
 
@@ -2920,7 +2946,19 @@ fun c_postfix_val(st):
                   store64(qb + 24, 0)
                   qend = qend + 1
                else:
-                  gd = 1
+                  if (p0 == 43 and p1 == 43) or (p0 == 45 and p1 == 45):
+                     store64(st + 16, load64(st + 16) + 2)
+                     qb = ar + 327688 + qend * 32
+                     if p0 == 43:
+                        store64(qb + 0, 5)
+                     else:
+                        store64(qb + 0, 6)
+                     store64(qb + 8, 0)
+                     store64(qb + 16, 0)
+                     store64(qb + 24, 0)
+                     qend = qend + 1
+                  else:
+                     gd = 1
    if qend == qbase:
       return 0
    after_pos = load64(st + 16)
@@ -3006,6 +3044,25 @@ fun c_postfix_val(st):
                   is_val = 1
                   first_hop = 0
                   store64(st + 16, after_pos)
+               else:
+                  if kind == 5 or kind == 6:
+                     if is_val == 0:
+                        emit_insn(st, 4181721376)
+                        if kind == 5:
+                           emit_insn(st, 2432697345)
+                        else:
+                           emit_insn(st, 3506439169)
+                        emit_insn(st, 4177527073)
+                     else:
+                        emit_insn(st, 2852127721)
+                        emit_insn(st, 4181721376)
+                        if kind == 5:
+                           emit_insn(st, 2432697345)
+                        else:
+                           emit_insn(st, 3506439169)
+                        emit_insn(st, 4177527073)
+                     is_val = 1
+                     first_hop = 0
       qi = qi + 1
    store64(ar + 327680, qbase)
    store64(st + 16, after_pos)
@@ -3836,11 +3893,17 @@ fun c_stmt(st):
             ps = load64(st + 16)
             skip_ws(st)
             if is_alpha(peek(st)):
+               ps2 = load64(st + 16)
                cyc is_alnum(peek(st)):
                   adv(st)
+               pl2 = load64(st + 16) - ps2
+               pp2 = load64(st + 0) + ps2
                skip_ws(st)
                if peek(st) == 61 or peek(st) == 59 or peek(st) == 40 or peek(st) == 44 or peek(st) == 91:
                   ddone = 1
+               else:
+                  if is_c_qual(pp2, pl2) and (peek(st) == 42 or is_alpha(peek(st))):
+                     ddone = 1
             store64(st + 16, ps)
       if ddone == 1 or is_c_type_td(st, nptr, nlen) or is_c_qual(nptr, nlen) or match_kw(nptr, nlen, "struct") or match_kw(nptr, nlen, "union") or match_kw(nptr, nlen, "enum"):
          if match_kw(nptr, nlen, "struct") or match_kw(nptr, nlen, "union") or match_kw(nptr, nlen, "enum"):
@@ -4025,13 +4088,33 @@ fun c_stmt(st):
                if match_kw(kptr, klen, "case"):
                   c_cmp(st)
                   skip_ws(st)
+                  is_rng = 0
+                  if peek(st) == 46 and peek_at(st, 1) == 46 and peek_at(st, 2) == 46:
+                     is_rng = 1
+                     store64(st + 16, load64(st + 16) + 3)
+                     c_cmp(st)
+                     skip_ws(st)
                   if peek(st) == 58:
                      adv(st)
-                  emit_pop(st, 0)
-                  emit_lea_disp(st, 9, 0 - (sw_slot * 8))
-                  emit_insn(st, 4181721377)
-                  emit_insn(st, 3942711327)
-                  emit_insn(st, 2594117600)
+                  if is_rng == 1:
+                     emit_pop(st, 1)
+                     emit_lea_disp(st, 9, 0 - (sw_slot * 8))
+                     emit_insn(st, 4181721376)
+                     emit_insn(st, 3942711327)
+                     emit_insn(st, 2594162656)
+                     emit_pop(st, 1)
+                     emit_push(st, 0)
+                     emit_insn(st, 4181721376)
+                     emit_insn(st, 3942711327)
+                     emit_insn(st, 2594158560)
+                     emit_pop(st, 1)
+                     emit_insn(st, 2315321344)
+                  else:
+                     emit_pop(st, 0)
+                     emit_lea_disp(st, 9, 0 - (sw_slot * 8))
+                     emit_insn(st, 4181721377)
+                     emit_insn(st, 3942711327)
+                     emit_insn(st, 2594117600)
                   jc = emit_insn(st, 3019898880)
                   skip_ws(st)
                   cdone = 0
@@ -4211,6 +4294,11 @@ fun c_stmt(st):
             adv(st)
          c_cmp(st)
          skip_ws(st)
+         cyc peek(st) == 44 and load64(st + 136) == 0:
+            adv(st)
+            emit_pop(st, 0)
+            c_cmp(st)
+            skip_ws(st)
          if peek(st) == 41:
             adv(st)
          skip_ws(st)
@@ -4230,6 +4318,11 @@ fun c_stmt(st):
             adv(st)
          c_cmp(st)
          skip_ws(st)
+         cyc peek(st) == 44 and load64(st + 136) == 0:
+            adv(st)
+            emit_pop(st, 0)
+            c_cmp(st)
+            skip_ws(st)
          if peek(st) == 41:
             adv(st)
          emit_pop(st, 0)
@@ -4334,6 +4427,18 @@ fun c_stmt(st):
          if match_kw(nptr, nlen, "fallthrough"):
             adv(st)
             return 0
+      if match_kw(nptr, nlen, "case"):
+         c_cmp(st)
+         skip_ws(st)
+         if peek(st) == 46 and peek_at(st, 1) == 46 and peek_at(st, 2) == 46:
+            store64(st + 16, load64(st + 16) + 3)
+            c_cmp(st)
+            emit_pop(st, 0)
+            skip_ws(st)
+         emit_pop(st, 0)
+         if peek(st) == 58:
+            adv(st)
+         return 0
       if c0 == 58:
          adv(st)
          return 0
@@ -4343,6 +4448,10 @@ fun c_stmt(st):
             slot = sym_add(st, nptr, nlen)
          c_postfix_queue(st, slot, 1)
          skip_ws(st)
+         if peek(st) == 44:
+            adv(st)
+            c_stmt(st)
+            return 0
          if peek(st) == 59:
             adv(st)
          return 0
@@ -4352,6 +4461,10 @@ fun c_stmt(st):
          slot = sym_add(st, nptr, nlen)
          emit_store_slot(st, slot)
          skip_ws(st)
+         if peek(st) == 44:
+            adv(st)
+            c_stmt(st)
+            return 0
          if peek(st) == 59:
             adv(st)
          return 0
@@ -4373,7 +4486,7 @@ fun c_stmt(st):
          return 0
    if c == 0 or c == 125:
       return 0
-   say("SITE:c_stmt:L1599:RC31:v33i")
+   say("SITE:c_stmt:L1599:RC31:v34i")
    dump_at(st, 31)
    pfx_sniff(st)
    return 0
