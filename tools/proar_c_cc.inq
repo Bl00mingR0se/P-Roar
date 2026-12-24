@@ -963,7 +963,7 @@ fun c_atom(st):
             adv(st)
          else:
             if load64(st + 136) == 0:
-               say("SITE:c_atom:L669:RC12:v13")
+               say("SITE:c_atom:L669:RC12:v14")
                dump_at(st, 12)
          if match_kw(nptr, nlen, "load8"):
             emit_pop(st, 0)
@@ -1279,6 +1279,90 @@ fun c_atom(st):
          if match_kw(nptr, nlen, "S_IRWXO"):
             emit_push_imm(st, 7)
             return 0
+         if match_kw(nptr, nlen, "F_ADD_SEALS"):
+            emit_push_imm(st, 1033)
+            return 0
+         if match_kw(nptr, nlen, "F_GET_SEALS"):
+            emit_push_imm(st, 1034)
+            return 0
+         if match_kw(nptr, nlen, "F_SEAL_SEAL"):
+            emit_push_imm(st, 1)
+            return 0
+         if match_kw(nptr, nlen, "F_SEAL_SHRINK"):
+            emit_push_imm(st, 2)
+            return 0
+         if match_kw(nptr, nlen, "F_SEAL_GROW"):
+            emit_push_imm(st, 4)
+            return 0
+         if match_kw(nptr, nlen, "F_SEAL_WRITE"):
+            emit_push_imm(st, 8)
+            return 0
+         if match_kw(nptr, nlen, "F_SEAL_FUTURE_WRITE"):
+            emit_push_imm(st, 16)
+            return 0
+         if match_kw(nptr, nlen, "F_SEAL_EXEC"):
+            emit_push_imm(st, 32)
+            return 0
+         if match_kw(nptr, nlen, "MFD_CLOEXEC"):
+            emit_push_imm(st, 1)
+            return 0
+         if match_kw(nptr, nlen, "MFD_ALLOW_SEALING"):
+            emit_push_imm(st, 2)
+            return 0
+         if match_kw(nptr, nlen, "MFD_HUGETLB"):
+            emit_push_imm(st, 4)
+            return 0
+         if match_kw(nptr, nlen, "MFD_EXEC"):
+            emit_push_imm(st, 16)
+            return 0
+         if match_kw(nptr, nlen, "PROT_NONE"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "PROT_READ"):
+            emit_push_imm(st, 1)
+            return 0
+         if match_kw(nptr, nlen, "PROT_WRITE"):
+            emit_push_imm(st, 2)
+            return 0
+         if match_kw(nptr, nlen, "PROT_EXEC"):
+            emit_push_imm(st, 4)
+            return 0
+         if match_kw(nptr, nlen, "MAP_SHARED"):
+            emit_push_imm(st, 1)
+            return 0
+         if match_kw(nptr, nlen, "MAP_PRIVATE"):
+            emit_push_imm(st, 2)
+            return 0
+         if match_kw(nptr, nlen, "MAP_FIXED"):
+            emit_push_imm(st, 16)
+            return 0
+         if match_kw(nptr, nlen, "MAP_ANONYMOUS"):
+            emit_push_imm(st, 32)
+            return 0
+         if match_kw(nptr, nlen, "MAP_ANON"):
+            emit_push_imm(st, 32)
+            return 0
+         if match_kw(nptr, nlen, "MAP_FAILED"):
+            emit_push_imm(st, 0 - 1)
+            return 0
+         if match_kw(nptr, nlen, "SEEK_SET"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "SEEK_CUR"):
+            emit_push_imm(st, 1)
+            return 0
+         if match_kw(nptr, nlen, "SEEK_END"):
+            emit_push_imm(st, 2)
+            return 0
+         if match_kw(nptr, nlen, "STDIN_FILENO"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "STDOUT_FILENO"):
+            emit_push_imm(st, 1)
+            return 0
+         if match_kw(nptr, nlen, "STDERR_FILENO"):
+            emit_push_imm(st, 2)
+            return 0
          if match_kw(nptr, nlen, "CONFIG_KMSAN"):
             emit_push_imm(st, 0)
             return 0
@@ -1288,7 +1372,7 @@ fun c_atom(st):
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v13")
+         say("SITE:c_atom:L718:RC13:v14")
          dump_at(st, 13)
          return 0
       if peek(st) == 91:
@@ -2566,7 +2650,7 @@ fun c_stmt(st):
          if peek(st) == 59:
             adv(st)
          return 0
-   say("SITE:c_stmt:L1599:RC31:v13")
+   say("SITE:c_stmt:L1599:RC31:v14")
    dump_at(st, 31)
    return 0
 
@@ -2769,25 +2853,54 @@ fun c_func(st):
             store64(st + 16, load64(st + 16) + 3)
             pd = 1
          else:
-            ps = load64(st + 16)
-            cyc is_alnum(peek(st)):
+            if peek(st) == 40:
                adv(st)
-            pl = load64(st + 16) - ps
-            pp = load64(st + 0) + ps
-            if pl == 0:
+               skip_ws(st)
+               cyc peek(st) == 42:
+                  adv(st)
+                  skip_ws(st)
+               ps = load64(st + 16)
+               cyc is_alnum(peek(st)):
+                  adv(st)
+               pl = load64(st + 16) - ps
+               if pl > 0:
+                  pnptr = load64(st + 0) + ps
+                  pnlen = pl
+               skip_ws(st)
+               if peek(st) == 41:
+                  adv(st)
+               skip_ws(st)
+               if peek(st) == 40:
+                  adv(st)
+                  pp = 1
+                  cyc pp > 0 and peek(st) != 0:
+                     if peek(st) == 40:
+                        pp = pp + 1
+                     else:
+                        if peek(st) == 41:
+                           pp = pp - 1
+                     adv(st)
                pd = 1
             else:
-               if not match_kw(pp, pl, "void") or peek(st) != 41:
-                  pnptr = pp
-                  pnlen = pl
-               if match_kw(pp, pl, "struct") or match_kw(pp, pl, "union") or match_kw(pp, pl, "enum"):
-                  skip_ws(st)
-                  cyc is_alnum(peek(st)):
-                     adv(st)
+               ps = load64(st + 16)
+               cyc is_alnum(peek(st)):
+                  adv(st)
+               pl = load64(st + 16) - ps
+               pp = load64(st + 0) + ps
+               if pl == 0:
+                  pd = 1
                else:
-                  skip_ws(st)
-                  if peek(st) == 44 or peek(st) == 41 or peek(st) == 91 or peek(st) == 0:
-                     pd = 1
+                  if not match_kw(pp, pl, "void") or peek(st) != 41:
+                     pnptr = pp
+                     pnlen = pl
+                  if match_kw(pp, pl, "struct") or match_kw(pp, pl, "union") or match_kw(pp, pl, "enum"):
+                     skip_ws(st)
+                     cyc is_alnum(peek(st)):
+                        adv(st)
+                  else:
+                     skip_ws(st)
+                     if peek(st) == 44 or peek(st) == 41 or peek(st) == 91 or peek(st) == 0:
+                        pd = 1
       if pnlen > 0 and pcount < 16:
          sym_add(st, pnptr, pnlen)
          pcount = pcount + 1
