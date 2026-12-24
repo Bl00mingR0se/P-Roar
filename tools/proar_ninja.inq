@@ -345,6 +345,25 @@ fun run_shell_cmd(cmd, exbuf, statbuf):
    st = load64(status_p) & 65535
    return (st >> 8) & 255
 
+# Non-blocking fork+execve launcher (OG Ninja subprocess-posix.cc core)
+fun spawn_shell_cmd(cmd, exbuf, statbuf):
+   sh_p = exbuf
+   dash_c = exbuf + 32
+   argv = exbuf + 64
+   set_sh_path(sh_p)
+   if file_mtime_sec(sh_p, statbuf) < 0:
+      set_sh_fallback(sh_p)
+   set_dash_c(dash_c)
+   store64(argv + 0, sh_p)
+   store64(argv + 8, dash_c)
+   store64(argv + 16, cmd)
+   store64(argv + 24, 0)
+   pid = syscall(220, 17, 0, 0, 0, 0)
+   if pid == 0:
+      syscall(221, sh_p, argv, 0)
+      syscall(94, 127)
+   return pid
+
 # Global/shadow var lookup: searches edge shadow list first, then global vtab
 # vtab: 256 entries x 512 B (name[64], val[448])
 fun var_find_in(tab, cnt, name):
@@ -786,7 +805,7 @@ fun print_json_escaped(s, tmp):
       i = i + 1
    return 0
 
-# Edge table (256 entries x 1024 B at arena + 360448):
+# Edge table (256 entries x 1024 B at arena + 1048576):
 #   +0   out_first[256]
 #   +256 in_all[384]
 #   +640 dep_all[256] (implicit + order-only space-separated)
@@ -803,7 +822,7 @@ fun parse_manifest_line(lbuf, llen, arena):
    rtab = arena + 21632
    vtab = arena + 152704
    ptab = arena + 333184
-   etab = arena + 360448
+   etab = arena + 1048576
    ev_tab = arena + 622592
    work = arena + 284032
    cur_rule = load64(state + 0)
@@ -843,7 +862,7 @@ fun parse_manifest_line(lbuf, llen, arena):
             store64(ptab + cur_pool * 64 + 32, parse_u64_str(lbuf + p + 8))
             return 0
       # Edge-local variable shadowing
-      if cur_edge >= 0 and cur_edge < 256:
+      if cur_edge >= 0 and cur_edge < 2048:
          eq = p
          cyc eq < llen and load8(lbuf + eq) != 61:
             eq = eq + 1
@@ -882,6 +901,9 @@ fun parse_manifest_line(lbuf, llen, arena):
          if starts_with(lbuf + p, llen - p, "rspfile = ", 10) == 1:
             copy_cstr(rp + 416, lbuf + p + 10, 46)
             return 0
+         if starts_with(lbuf + p, llen - p, "rspfile_content = ", 18) == 1:
+            copy_cstr(arena + 3166208 + cur_rule * 256, lbuf + p + 18, 254)
+            return 0
          if starts_with(lbuf + p, llen - p, "restat = ", 9) == 1:
             store64(rp + 464, parse_u64_str(lbuf + p + 9))
             return 0
@@ -901,7 +923,7 @@ fun parse_manifest_line(lbuf, llen, arena):
    if starts_with(lbuf, llen, "build ", 6) == 1:
       store64(state + 0, 0 - 1)
       store64(state + 56, 0 - 1)
-      if ecnt >= 256:
+      if ecnt >= 2048:
          say("proar_ninja: edge limit reached")
          return 6
       ep = etab + ecnt * 1024
@@ -1108,11 +1130,11 @@ fun list_has_tok(list_p, tok, tmp):
    return 0
 
 # Iterative Kahn topological sort over all parsed build edges (zero recursion)
-# Order output written to arena + 655360 (256 * 8 B)
+# Order output written to arena + 3145728 (256 * 8 B)
 fun topo_sort_dag(arena):
    state = arena + 283776
-   etab = arena + 360448
-   order = arena + 655360
+   etab = arena + 1048576
+   order = arena + 3145728
    tmp = arena + 284032 + 3840
    ecnt = load64(state + 88)
    i = 0
@@ -1161,10 +1183,124 @@ fun topo_sort_dag(arena):
       return 0 - 1
    return out_n
 
+# Streaming dyndep file loader (reuses df_rbuf/df_lbuf, zero heap)
+fun apply_dyndep_file(arena, eidx):
+   state = arena + 283776
+   etab = arena + 1048576
+   ev_tab = arena + 622592
+   work = arena + 284032
+   rbuf = arena + 292224
+   lbuf = arena + 296320
+   tmp = work + 3840
+   ep = etab + eidx * 1024
+   ev_cnt = load64(state + 80)
+   dd_path = 0
+   ei = 0
+   cyc ei < ev_cnt and dd_path == 0:
+      evp = ev_tab + ei * 256
+      if load64(evp) == eidx and str_eq(evp + 8, "dyndep") == 1:
+         dd_path = evp + 56
+      ei = ei + 1
+   if dd_path == 0:
+      return 0
+   fd = syscall(56, 0 - 100, dd_path, 0, 0)
+   if fd < 0:
+      return 0
+   li = 0
+   any_read = 0
+   eof = 0
+   cyc eof == 0:
+      n = syscall(63, fd, rbuf, 4096)
+      if n <= 0:
+         eof = 1
+      else:
+         any_read = 1
+         pos = 0
+         cyc pos < n:
+            ch = load8(rbuf + pos)
+            pos = pos + 1
+            if ch == 10:
+               store8(lbuf + li, 0)
+               if starts_with(lbuf, li, "build ", 6) == 1:
+                  col = 6
+                  cyc col < li and load8(lbuf + col) != 58:
+                     col = col + 1
+                  if col < li:
+                     bar = col + 1
+                     cyc bar < li and load8(lbuf + bar) != 124:
+                        bar = bar + 1
+                     if bar < li:
+                        cyc bar < li and (load8(lbuf + bar) == 124 or load8(lbuf + bar) == 32):
+                           bar = bar + 1
+                        cyc bar < li:
+                           ti = 0
+                           cyc bar < li and load8(lbuf + bar) != 32 and load8(lbuf + bar) != 124 and ti < 250:
+                              store8(tmp + ti, load8(lbuf + bar))
+                              ti = ti + 1
+                              bar = bar + 1
+                           store8(tmp + ti, 0)
+                           if ti > 0 and list_has_tok(ep + 640, tmp, work + 4352) == 0:
+                              dl = c_strlen(ep + 640)
+                              if dl + ti + 2 < 255:
+                                 if dl > 0:
+                                    store8(ep + 640 + dl, 32)
+                                    dl = dl + 1
+                                 copy_cstr(ep + 640 + dl, tmp, ti)
+                           cyc bar < li and (load8(lbuf + bar) == 32 or load8(lbuf + bar) == 124):
+                              bar = bar + 1
+               li = 0
+            else:
+               if ch != 13 and li < 4090:
+                  store8(lbuf + li, ch)
+                  li = li + 1
+   if li > 0:
+      store8(lbuf + li, 0)
+      if starts_with(lbuf, li, "build ", 6) == 1:
+         col = 6
+         cyc col < li and load8(lbuf + col) != 58:
+            col = col + 1
+         if col < li:
+            bar = col + 1
+            cyc bar < li and load8(lbuf + bar) != 124:
+               bar = bar + 1
+            if bar < li:
+               cyc bar < li and (load8(lbuf + bar) == 124 or load8(lbuf + bar) == 32):
+                  bar = bar + 1
+               cyc bar < li:
+                  ti = 0
+                  cyc bar < li and load8(lbuf + bar) != 32 and load8(lbuf + bar) != 124 and ti < 250:
+                     store8(tmp + ti, load8(lbuf + bar))
+                     ti = ti + 1
+                     bar = bar + 1
+                  store8(tmp + ti, 0)
+                  if ti > 0 and list_has_tok(ep + 640, tmp, work + 4352) == 0:
+                     dl = c_strlen(ep + 640)
+                     if dl + ti + 2 < 255:
+                        if dl > 0:
+                           store8(ep + 640 + dl, 32)
+                           dl = dl + 1
+                        copy_cstr(ep + 640 + dl, tmp, ti)
+                  cyc bar < li and (load8(lbuf + bar) == 32 or load8(lbuf + bar) == 124):
+                     bar = bar + 1
+   syscall(57, fd)
+   return any_read
+
+fun write_rsp_for_edge(arena, rp, ep, rsp_p):
+   rtab = arena + 21632
+   work = arena + 284032
+   ridx = (rp - rtab) / 512
+   tmpl = arena + 3166208 + ridx * 256
+   if load8(tmpl) != 0:
+      expand_vars_v4(work + 5120, tmpl, arena, ep, 760)
+      write_text_file(rsp_p, work + 5120)
+   else:
+      write_text_file(rsp_p, ep + 256)
+   return 0
+
 fun exec_single_edge(arena, eidx):
    state = arena + 283776
    rtab = arena + 21632
-   etab = arena + 360448
+   etab = arena + 1048576
    work = arena + 284032
    statbuf = arena + 21376
    df_rbuf = arena + 292224
@@ -1190,6 +1326,8 @@ fun exec_single_edge(arena, eidx):
    need_rebuild = 0
    if t_mt < 0:
       need_rebuild = 1
+   if load64(ep + 968) == 1:
+      apply_dyndep_file(arena, eidx)
    max_dep_mt = 0 - 1
    # Scan explicit inputs (ep+256) and implicit/order-only deps (ep+640)
    i = 0
@@ -1253,7 +1391,7 @@ fun exec_single_edge(arena, eidx):
    has_rsp = 0
    if load8(rp + 416) != 0:
       expand_vars_v4(rsp_p, rp + 416, arena, ep, 510)
-      write_text_file(rsp_p, ep + 256)
+      write_rsp_for_edge(arena, rp, ep, rsp_p)
       has_rsp = 1
    syscall(64, 1, "[run] ", 6)
    syscall(64, 1, cmd_out, c_strlen(cmd_out))
@@ -1271,7 +1409,117 @@ fun exec_single_edge(arena, eidx):
    store64(state + 16, load64(state + 16) + 1)
    return 0
 
-fun run_dag_build(path, arena, req_jobs):
+# OG Ninja Builder::Build() core: -jN parallel clone/wait4 + -kN keep-going
+# run_slots at arena + 3162112 (64 slots x 64 B: +0 pid, +8 eidx, +16 has_rsp, +24 restat, +32 cur_h[32])
+fun prep_and_spawn_edge(arena, eidx, slot_p):
+   state = arena + 283776
+   rtab = arena + 21632
+   etab = arena + 1048576
+   work = arena + 284032
+   statbuf = arena + 21376
+   df_rbuf = arena + 292224
+   df_lbuf = arena + 296320
+   ep = etab + eidx * 1024
+   rcnt = load64(state + 8)
+   rp = rule_find_slot(rtab, rcnt, ep + 896)
+   if rp == 0:
+      say("proar_ninja: missing rule")
+      return 0 - 3
+   cmd_out = work + 2048
+   exbuf = work + 3072
+   logbuf = work + 3584
+   tok_p = work + 3840
+   dep_p = work + 4352
+   prev_h = work + 5888
+   cur_h = work + 6912
+   rsp_p = work + 4864
+   expand_vars_v4(cmd_out, rp + 32, arena, ep, 1022)
+   hval = fnv1a_32(cmd_out)
+   fmt_hex32(cur_h, hval)
+   t_mt = file_mtime_sec(ep, statbuf)
+   need_rebuild = 0
+   if t_mt < 0:
+      need_rebuild = 1
+   if load64(ep + 968) == 1:
+      apply_dyndep_file(arena, eidx)
+   max_dep_mt = 0 - 1
+   i = 0
+   done_in = 0
+   cyc done_in == 0:
+      cyc load8(ep + 256 + i) == 32:
+         i = i + 1
+      if load8(ep + 256 + i) == 0:
+         done_in = 1
+      else:
+         ti = 0
+         cyc load8(ep + 256 + i) != 0 and load8(ep + 256 + i) != 32 and ti < 510:
+            store8(tok_p + ti, load8(ep + 256 + i))
+            ti = ti + 1
+            i = i + 1
+         store8(tok_p + ti, 0)
+         d_mt = file_mtime_sec(tok_p, statbuf)
+         if d_mt < 0:
+            need_rebuild = 1
+         else:
+            if d_mt > max_dep_mt:
+               max_dep_mt = d_mt
+   i = 0
+   done_dep = 0
+   cyc done_dep == 0:
+      cyc load8(ep + 640 + i) == 32:
+         i = i + 1
+      if load8(ep + 640 + i) == 0:
+         done_dep = 1
+      else:
+         ti = 0
+         cyc load8(ep + 640 + i) != 0 and load8(ep + 640 + i) != 32 and ti < 510:
+            store8(tok_p + ti, load8(ep + 640 + i))
+            ti = ti + 1
+            i = i + 1
+         store8(tok_p + ti, 0)
+         d_mt = file_mtime_sec(tok_p, statbuf)
+         if d_mt < 0:
+            need_rebuild = 1
+         else:
+            if d_mt > max_dep_mt:
+               max_dep_mt = d_mt
+   if load8(rp + 352) != 0 and need_rebuild == 0:
+      expand_vars_v4(dep_p, rp + 352, arena, ep, 510)
+      df_mt = scan_depfile_max_mtime(dep_p, df_rbuf, tok_p, statbuf)
+      if df_mt > max_dep_mt:
+         max_dep_mt = df_mt
+   if need_rebuild == 0 and max_dep_mt > t_mt:
+      need_rebuild = 1
+   if need_rebuild == 0:
+      has_h = lookup_log_hash(ep, logbuf, df_rbuf, df_lbuf, prev_h)
+      if has_h == 1 and str_eq(prev_h, cur_h) == 0:
+         need_rebuild = 1
+   if need_rebuild == 0:
+      syscall(64, 1, "[skip] ", 7)
+      syscall(64, 1, ep, c_strlen(ep))
+      say("")
+      store64(state + 24, load64(state + 24) + 1)
+      return 0
+   has_rsp = 0
+   if load8(rp + 416) != 0:
+      expand_vars_v4(rsp_p, rp + 416, arena, ep, 510)
+      write_rsp_for_edge(arena, rp, ep, rsp_p)
+      has_rsp = 1
+   syscall(64, 1, "[run] ", 6)
+   syscall(64, 1, cmd_out, c_strlen(cmd_out))
+   say("")
+   pid = spawn_shell_cmd(cmd_out, exbuf, statbuf)
+   if pid < 0:
+      say("proar_ninja: fork failed")
+      return 0 - 1
+   store64(slot_p + 0, pid)
+   store64(slot_p + 8, eidx)
+   store64(slot_p + 16, has_rsp)
+   store64(slot_p + 24, load64(rp + 464))
+   copy_cstr(slot_p + 32, cur_h, 31)
+   return pid
+
+fun run_dag_build(path, arena, req_jobs, keep_going):
    rc = load_manifest_all(path, arena)
    if rc != 0:
       return rc
@@ -1279,26 +1527,132 @@ fun run_dag_build(path, arena, req_jobs):
    if out_n < 0:
       return 5
    state = arena + 283776
-   order = arena + 655360
+   etab = arena + 1048576
+   work = arena + 284032
+   statbuf = arena + 21376
+   order = arena + 3145728
+   slots = arena + 3162112
    numbuf = arena + 21120
+   logbuf = work + 3584
+   status_p = work + 3072 + 128
    arm = is_arm_host(arena + 660000)
    eff_j = 1
-   if arm == 0 and req_jobs > 1:
+   if arm == 0:
       eff_j = req_jobs
-   i = 0
-   cyc i < out_n:
-      erc = exec_single_edge(arena, load64(order + i * 8))
-      if erc != 0:
-         return erc
-      i = i + 1
-   say("PROAR_NINJA BUILD OK")
+      if eff_j <= 0:
+         eff_j = 4
+      if eff_j > 16:
+         eff_j = 16
+   failed = 0
+   stop_launch = 0
+   if eff_j == 1:
+      i = 0
+      cyc i < out_n and stop_launch == 0:
+         erc = exec_single_edge(arena, load64(order + i * 8))
+         if erc != 0:
+            failed = failed + 1
+            if keep_going > 0 and failed >= keep_going:
+               stop_launch = 1
+         i = i + 1
+   else:
+      si = 0
+      cyc si < eff_j:
+         store64(slots + si * 64, 0)
+         si = si + 1
+      # Re-init runtime state: +952 = 0 pending, 1 running, 2 done_ok, 3 done_fail
+      ecnt = load64(state + 88)
+      i = 0
+      cyc i < ecnt:
+         store64(etab + i * 1024 + 952, 0)
+         i = i + 1
+      running = 0
+      next_i = 0
+      cyc (next_i < out_n and stop_launch == 0) or running > 0:
+         # Launch ready edges up to eff_j (respecting order[] and running-dep barrier)
+         blocked = 0
+         cyc next_i < out_n and running < eff_j and stop_launch == 0 and blocked == 0:
+            eidx = load64(order + next_i * 8)
+            ep_chk = etab + eidx * 1024
+            tmp_d = work + 3840
+            si_d = 0
+            cyc si_d < eff_j and blocked == 0:
+               rpid = load64(slots + si_d * 64)
+               if rpid != 0:
+                  re_p = etab + load64(slots + si_d * 64 + 8) * 1024
+                  if list_has_tok(ep_chk + 256, re_p, tmp_d) == 1 or list_has_tok(ep_chk + 640, re_p, tmp_d) == 1:
+                     blocked = 1
+               si_d = si_d + 1
+            if blocked == 1:
+               blocked = 1
+            else:
+               next_i = next_i + 1
+               # Find free slot
+               fs = 0
+               cyc fs < eff_j and load64(slots + fs * 64) != 0:
+                  fs = fs + 1
+               slot_p = slots + fs * 64
+               spid = prep_and_spawn_edge(arena, eidx, slot_p)
+               if spid > 0:
+                  store64(etab + eidx * 1024 + 952, 1)
+                  running = running + 1
+               else:
+                  if spid < 0:
+                     store64(etab + eidx * 1024 + 952, 3)
+                     failed = failed + 1
+                     if keep_going > 0 and failed >= keep_going:
+                        stop_launch = 1
+                  else:
+                     store64(etab + eidx * 1024 + 952, 2)
+         # Reap one finished child
+         if running > 0:
+            store64(status_p, 0)
+            wpid = syscall(260, 0 - 1, status_p, 0, 0)
+            if wpid > 0:
+               wst = load64(status_p) & 65535
+               wcode = (wst >> 8) & 255
+               fs = 0
+               cyc fs < eff_j and load64(slots + fs * 64) != wpid:
+                  fs = fs + 1
+               if fs < eff_j:
+                  slot_p = slots + fs * 64
+                  feidx = load64(slot_p + 8)
+                  fep = etab + feidx * 1024
+                  if wcode == 0:
+                     if load64(slot_p + 16) == 1:
+                        frp = rule_find_slot(arena + 21632, load64(state + 8), fep + 896)
+                        if frp != 0 and load8(frp + 416) != 0:
+                           expand_vars_v4(work + 4864, frp + 416, arena, fep, 510)
+                           unlink_file(work + 4864)
+                     if load64(slot_p + 24) == 1:
+                        file_mtime_sec(fep, statbuf)
+                     append_log_hash(fep, slot_p + 32, logbuf)
+                     store64(state + 16, load64(state + 16) + 1)
+                     store64(fep + 952, 2)
+                  else:
+                     say("proar_ninja: command failed")
+                     failed = failed + 1
+                     store64(fep + 952, 3)
+                     if keep_going > 0 and failed >= keep_going:
+                        stop_launch = 1
+                  store64(slot_p + 0, 0)
+               running = running - 1
+            else:
+               running = 0
+   if failed == 0:
+      say("PROAR_NINJA BUILD OK")
+   else:
+      say("PROAR_NINJA BUILD FAILED")
    syscall(64, 1, "built=", 6)
    print_u64(numbuf, load64(state + 16))
    syscall(64, 1, " skipped=", 9)
    print_u64(numbuf, load64(state + 24))
+   syscall(64, 1, " failed=", 8)
+   print_u64(numbuf, failed)
    syscall(64, 1, " jobs=", 6)
    print_u64(numbuf, eff_j)
    say("")
+   if failed > 0:
+      return 1
    return 0
 
 fun run_tool_clean(path, arena):
@@ -1306,7 +1660,7 @@ fun run_tool_clean(path, arena):
    if rc != 0:
       return rc
    state = arena + 283776
-   etab = arena + 360448
+   etab = arena + 1048576
    ecnt = load64(state + 88)
    removed = 0
    i = 0
@@ -1329,7 +1683,7 @@ fun run_tool_graph(path, arena):
    if rc != 0:
       return rc
    state = arena + 283776
-   etab = arena + 360448
+   etab = arena + 1048576
    ecnt = load64(state + 88)
    say("digraph ninja {")
    i = 0
@@ -1349,7 +1703,7 @@ fun run_tool_query(path, target, arena):
    if rc != 0:
       return rc
    state = arena + 283776
-   etab = arena + 360448
+   etab = arena + 1048576
    rtab = arena + 21632
    ecnt = load64(state + 88)
    rcnt = load64(state + 8)
@@ -1382,7 +1736,7 @@ fun run_tool_compdb(path, arena):
    if rc != 0:
       return rc
    state = arena + 283776
-   etab = arena + 360448
+   etab = arena + 1048576
    rtab = arena + 21632
    ecnt = load64(state + 88)
    rcnt = load64(state + 8)
@@ -1412,8 +1766,8 @@ fun run_tool_compdb(path, arena):
    return 0
 
 # Main entry - flat 1 MiB mmap arena (1048576 B)
-arena = syscall(222, 0, 1048576, 3, 34, 0 - 1, 0)
-if arena <= 0:
+arena = syscall(222, 0, 4194304, 3, 34, 0 - 1, 0)
+if arena == 0:
    return 1
 
 cmdbuf = arena
@@ -1426,7 +1780,7 @@ statbuf = arena + 21376
 argc = read_cmdline(cmdbuf, tbl)
 if argc < 2:
    say("usage: proar_ninja <version|vercheck|dist|json|hash|plan|mtime|uptodate|build|-t> ...")
-   syscall(215, arena, 1048576)
+   syscall(215, arena, 4194304)
    return 1
 
 cmd = load64(tbl + 8)
@@ -1439,73 +1793,73 @@ if is_cmd_version(cmd, sp) == 1:
       say("scheduler: ARM64 sequential (jobs=1)")
    else:
       say("scheduler: non-ARM parallel available (-jN)")
-   syscall(215, arena, 1048576)
+   syscall(215, arena, 4194304)
    return 0
 
 if is_cmd_vercheck(cmd, sp) == 1:
    if argc < 3:
       say("usage: proar_ninja vercheck <major.minor>")
-      syscall(215, arena, 1048576)
+      syscall(215, arena, 4194304)
       return 1
    parse_ver_pair(load64(tbl + 16), pairbuf)
    rmaj = load64(pairbuf)
    rmin = load64(pairbuf + 8)
    if rmaj > 1 or (rmaj == 1 and rmin > 14):
       say("INCOMPATIBLE")
-      syscall(215, arena, 1048576)
+      syscall(215, arena, 4194304)
       return 3
    say("OK")
-   syscall(215, arena, 1048576)
+   syscall(215, arena, 4194304)
    return 0
 
 if set_cmd(sp, 100, 105, 115, 116, 0) == 0 and str_eq(cmd, sp) == 1:
    if argc < 4:
       say("usage: proar_ninja dist <a> <b>")
-      syscall(215, arena, 1048576)
+      syscall(215, arena, 4194304)
       return 1
    d = edit_distance(load64(tbl + 16), load64(tbl + 24), rowbuf, 1024)
    if d < 0:
       say("proar_ninja: string too long")
-      syscall(215, arena, 1048576)
+      syscall(215, arena, 4194304)
       return 4
    print_u64(numbuf, d)
    say("")
-   syscall(215, arena, 1048576)
+   syscall(215, arena, 4194304)
    return 0
 
 if set_cmd(sp, 106, 115, 111, 110, 0) == 0 and str_eq(cmd, sp) == 1:
    if argc < 3:
       say("usage: proar_ninja json <text>")
-      syscall(215, arena, 1048576)
+      syscall(215, arena, 4194304)
       return 1
    print_json_escaped(load64(tbl + 16), numbuf)
    say("")
-   syscall(215, arena, 1048576)
+   syscall(215, arena, 4194304)
    return 0
 
 if set_cmd(sp, 104, 97, 115, 104, 0) == 0 and str_eq(cmd, sp) == 1:
    if argc < 3:
       say("usage: proar_ninja hash <text>")
-      syscall(215, arena, 1048576)
+      syscall(215, arena, 4194304)
       return 1
    fmt_hex32(numbuf, fnv1a_32(load64(tbl + 16)))
    syscall(64, 1, numbuf, 8)
    say("")
-   syscall(215, arena, 1048576)
+   syscall(215, arena, 4194304)
    return 0
 
 if set_cmd(sp, 112, 108, 97, 110, 0) == 0 and str_eq(cmd, sp) == 1:
    if argc < 3:
       say("usage: proar_ninja plan <build.ninja>")
-      syscall(215, arena, 1048576)
+      syscall(215, arena, 4194304)
       return 1
    rc = load_manifest_all(load64(tbl + 16), arena)
    if rc != 0:
-      syscall(215, arena, 1048576)
+      syscall(215, arena, 4194304)
       return rc
    out_n = topo_sort_dag(arena)
    if out_n < 0:
-      syscall(215, arena, 1048576)
+      syscall(215, arena, 4194304)
       return 5
    state = arena + 283776
    say("PROAR_NINJA PLAN OK")
@@ -1518,91 +1872,97 @@ if set_cmd(sp, 112, 108, 97, 110, 0) == 0 and str_eq(cmd, sp) == 1:
    syscall(64, 1, " pools=", 7)
    print_u64(numbuf, load64(state + 64))
    say("")
-   syscall(215, arena, 1048576)
+   syscall(215, arena, 4194304)
    return 0
 
 if set_cmd(sp, 109, 116, 105, 109, 101) == 0 and str_eq(cmd, sp) == 1:
    if argc < 3:
       say("usage: proar_ninja mtime <path>")
-      syscall(215, arena, 1048576)
+      syscall(215, arena, 4194304)
       return 1
    mt = file_mtime_sec(load64(tbl + 16), statbuf)
    if mt < 0:
       say("MISSING")
-      syscall(215, arena, 1048576)
+      syscall(215, arena, 4194304)
       return 2
    print_u64(numbuf, mt)
    say("")
-   syscall(215, arena, 1048576)
+   syscall(215, arena, 4194304)
    return 0
 
 if is_cmd_uptodate(cmd, sp) == 1:
    if argc < 4:
       say("usage: proar_ninja uptodate <target> <dep>")
-      syscall(215, arena, 1048576)
+      syscall(215, arena, 4194304)
       return 1
    t_mt = file_mtime_sec(load64(tbl + 16), statbuf)
    d_mt = file_mtime_sec(load64(tbl + 24), statbuf)
    if t_mt >= 0 and d_mt >= 0 and t_mt >= d_mt:
       say("UPTODATE")
-      syscall(215, arena, 1048576)
+      syscall(215, arena, 4194304)
       return 0
    say("REBUILD")
-   syscall(215, arena, 1048576)
+   syscall(215, arena, 4194304)
    return 1
 
 if is_cmd_dash_t(cmd, sp) == 1:
    if argc < 3:
       say("usage: proar_ninja -t <clean|graph|query|compdb|recompact> [args]")
-      syscall(215, arena, 1048576)
+      syscall(215, arena, 4194304)
       return 1
    sub = load64(tbl + 16)
    if is_cmd_recompact(sub, sp) == 1:
       rc = recompact_log(arena)
-      syscall(215, arena, 1048576)
+      syscall(215, arena, 4194304)
       return rc
    if argc < 4:
       say("proar_ninja: missing build.ninja for -t tool")
-      syscall(215, arena, 1048576)
+      syscall(215, arena, 4194304)
       return 1
    if set_cmd(sp, 99, 108, 101, 97, 110) == 0 and str_eq(sub, sp) == 1:
       rc = run_tool_clean(load64(tbl + 24), arena)
-      syscall(215, arena, 1048576)
+      syscall(215, arena, 4194304)
       return rc
    if set_cmd(sp, 103, 114, 97, 112, 104) == 0 and str_eq(sub, sp) == 1:
       rc = run_tool_graph(load64(tbl + 24), arena)
-      syscall(215, arena, 1048576)
+      syscall(215, arena, 4194304)
       return rc
    if set_cmd(sp, 113, 117, 101, 114, 121) == 0 and str_eq(sub, sp) == 1:
       if argc < 5:
          say("usage: proar_ninja -t query <build.ninja> <target>")
-         syscall(215, arena, 1048576)
+         syscall(215, arena, 4194304)
          return 1
       rc = run_tool_query(load64(tbl + 24), load64(tbl + 32), arena)
-      syscall(215, arena, 1048576)
+      syscall(215, arena, 4194304)
       return rc
    if is_cmd_compdb(sub, sp) == 1:
       rc = run_tool_compdb(load64(tbl + 24), arena)
-      syscall(215, arena, 1048576)
+      syscall(215, arena, 4194304)
       return rc
    say("proar_ninja: unknown -t tool")
-   syscall(215, arena, 1048576)
+   syscall(215, arena, 4194304)
    return 1
 
 if set_cmd(sp, 98, 117, 105, 108, 100) == 0 and str_eq(cmd, sp) == 1:
    if argc < 3:
-      say("usage: proar_ninja build <build.ninja> [-jN]")
-      syscall(215, arena, 1048576)
+      say("usage: proar_ninja build <build.ninja> [-jN] [-kN]")
+      syscall(215, arena, 4194304)
       return 1
    req_j = 1
-   if argc >= 4:
-      ja = load64(tbl + 24)
-      if load8(ja) == 45 and load8(ja + 1) == 106:
-         req_j = parse_u64_str(ja + 2)
-   rc = run_dag_build(load64(tbl + 16), arena, req_j)
-   syscall(215, arena, 1048576)
+   keep_g = 1
+   ai = 3
+   cyc ai < argc:
+      fa = load64(tbl + ai * 8)
+      if load8(fa) == 45 and load8(fa + 1) == 106:
+         req_j = parse_u64_str(fa + 2)
+      else:
+         if load8(fa) == 45 and load8(fa + 1) == 107:
+            keep_g = parse_u64_str(fa + 2)
+      ai = ai + 1
+   rc = run_dag_build(load64(tbl + 16), arena, req_j, keep_g)
+   syscall(215, arena, 4194304)
    return rc
 
 say("proar_ninja: unknown command")
-syscall(215, arena, 1048576)
+syscall(215, arena, 4194304)
 return 1
