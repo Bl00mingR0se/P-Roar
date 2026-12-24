@@ -374,6 +374,66 @@ fun check_min_plan(fmt, mod_mask):
    say("PROAR_MOD ERR_FMT")
    return 1
 
+# =====================================================================
+# RESOURCE GROUP: -secure_os Temporary Global Policy Flag & Bit 12
+# =====================================================================
+
+fun mod_secsign():
+   # Spare bit 12 of u16 module mask (13 of 16 bits used, 3 spare)
+   return 4096
+
+# --- Match Exact "-secure_os" Flag (10 bytes) ---
+fun is_secure_os_flag(buf, start, end):
+   if end - start != 10:
+      return 0
+   c0 = load8(buf + start)
+   c1 = load8(buf + start + 1)
+   c2 = load8(buf + start + 2)
+   c3 = load8(buf + start + 3)
+   c4 = load8(buf + start + 4)
+   c5 = load8(buf + start + 5)
+   c6 = load8(buf + start + 6)
+   c7 = load8(buf + start + 7)
+   c8 = load8(buf + start + 8)
+   c9 = load8(buf + start + 9)
+   if c0 != 45:
+      return 0
+   if c1 != 115:
+      return 0
+   if c2 != 101:
+      return 0
+   if c3 != 99:
+      return 0
+   if c4 != 117:
+      return 0
+   if c5 != 114:
+      return 0
+   if c6 != 101:
+      return 0
+   if c7 != 95:
+      return 0
+   if c8 != 111:
+      return 0
+   if c9 != 115:
+      return 0
+   return 1
+
+# --- Policy Bitmask Returned When -secure_os Is Active ---
+# bit 0 (1) = hardened_malloc, bit 1 (2) = hardened_selinux
+fun secure_os_policy_mask(enabled):
+   if enabled == 1:
+      return 3
+   return 0
+
+# --- Apply Temporary Global Hardening Modules for One Build Run ---
+# Adds avb (2048) and secsign (4096) without mutating saved defaults.
+fun apply_secure_os_mods(mod_mask, enabled):
+   if enabled == 0:
+      return mod_mask
+   m = bit_or(mod_mask, 2048, 11)
+   m = bit_or(m, 4096, 12)
+   return m
+
 fun main():
-   say("PROAR_MOD PTOOL_V1_12BIT READY")
+   say("PROAR_MOD PTOOL_V1_13BIT READY")
    return 0
