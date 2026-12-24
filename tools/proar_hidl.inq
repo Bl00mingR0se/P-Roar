@@ -1,7 +1,8 @@
 # P-Roar Core Group 3 (2/4): tools/proar_hidl.inq
 # License: Apache-2.0
-# Purpose: Legacy/Treble .hal HIDL interface detector & keyword classifier.
-# Zero heap allocation; pure Stage-0 .inq.
+# Purpose: Legacy/Treble .hal HIDL interface detector, exact keyword classifier,
+#          @major.minor version parser & method counter.
+# Zero heap allocation; Stage-0 Inquisition v1.0 clean.
 
 # --- Extension Check: ".hal" (4 bytes) ---
 fun is_hal_ext(buf, start, end):
@@ -11,45 +12,108 @@ fun is_hal_ext(buf, start, end):
    c1 = load8(buf + end - 3)
    c2 = load8(buf + end - 2)
    c3 = load8(buf + end - 1)
-   if c0 == 46:
-      if c1 == 104:
-         if c2 == 97:
-            if c3 == 108:
-               return 1
+   if c0 != 46:
+      return 0
+   if c1 != 104:
+      return 0
+   if c2 != 97:
+      return 0
+   if c3 != 108:
+      return 0
+   return 1
+
+fun hidl_is_digit(ch):
+   if ch >= 48:
+      if ch <= 57:
+         return 1
    return 0
 
-# --- HIDL Keyword Classifier (1=package, 2=interface, 3=generates, 4=struct, 0=other) ---
+# --- Exact HIDL Keyword Classifier ---
+# Returns 1=package, 2=interface, 3=generates, 4=struct, 5=enum, 6=vec, 0=other
 fun hidl_classify_kw(buf, start, end):
    slen = end - start
+   if slen == 3:
+      c0 = load8(buf + start)
+      c1 = load8(buf + start + 1)
+      c2 = load8(buf + start + 2)
+      if c0 == 118:
+         if c1 == 101:
+            if c2 == 99:
+               return 6
+   if slen == 4:
+      c0 = load8(buf + start)
+      c1 = load8(buf + start + 1)
+      c2 = load8(buf + start + 2)
+      c3 = load8(buf + start + 3)
+      if c0 == 101:
+         if c1 == 110:
+            if c2 == 117:
+               if c3 == 109:
+                  return 5
    if slen == 6:
       c0 = load8(buf + start)
       c1 = load8(buf + start + 1)
-      # "struct"
+      c2 = load8(buf + start + 2)
+      c3 = load8(buf + start + 3)
+      c4 = load8(buf + start + 4)
+      c5 = load8(buf + start + 5)
       if c0 == 115:
          if c1 == 116:
-            return 4
+            if c2 == 114:
+               if c3 == 117:
+                  if c4 == 99:
+                     if c5 == 116:
+                        return 4
    if slen == 7:
       c0 = load8(buf + start)
       c1 = load8(buf + start + 1)
-      # "package"
+      c2 = load8(buf + start + 2)
+      c3 = load8(buf + start + 3)
+      c4 = load8(buf + start + 4)
+      c5 = load8(buf + start + 5)
+      c6 = load8(buf + start + 6)
       if c0 == 112:
          if c1 == 97:
-            return 1
+            if c2 == 99:
+               if c3 == 107:
+                  if c4 == 97:
+                     if c5 == 103:
+                        if c6 == 101:
+                           return 1
    if slen == 9:
       c0 = load8(buf + start)
       c1 = load8(buf + start + 1)
-      # "interface"
+      c2 = load8(buf + start + 2)
+      c3 = load8(buf + start + 3)
+      c4 = load8(buf + start + 4)
+      c5 = load8(buf + start + 5)
+      c6 = load8(buf + start + 6)
+      c7 = load8(buf + start + 7)
+      c8 = load8(buf + start + 8)
       if c0 == 105:
          if c1 == 110:
-            return 2
-      # "generates"
+            if c2 == 116:
+               if c3 == 101:
+                  if c4 == 114:
+                     if c5 == 102:
+                        if c6 == 97:
+                           if c7 == 99:
+                              if c8 == 101:
+                                 return 2
       if c0 == 103:
          if c1 == 101:
-            return 3
+            if c2 == 110:
+               if c3 == 101:
+                  if c4 == 114:
+                     if c5 == 97:
+                        if c6 == 116:
+                           if c7 == 101:
+                              if c8 == 115:
+                                 return 3
    return 0
 
-# --- Check Legacy Version Separator '@' (ASCII 64) ---
-fun hidl_has_version_at(buf, start, end):
+# --- Find Offset of Legacy Version Separator '@' (ASCII 64), or -1 via cap+1 ---
+fun hidl_find_version_at(buf, start, end):
    pos = start
    done = 0
    cyc done == 0:
@@ -58,9 +122,96 @@ fun hidl_has_version_at(buf, start, end):
       else:
          b = load8(buf + pos)
          if b == 64:
-            return 1
+            return pos
          pos = pos + 1
+   return end
+
+fun hidl_has_version_at(buf, start, end):
+   pos = hidl_find_version_at(buf, start, end)
+   if pos < end:
+      return 1
    return 0
+
+# --- Parse Major Version Integer After '@' ---
+fun hidl_parse_major_ver(buf, start, end):
+   at = hidl_find_version_at(buf, start, end)
+   if at >= end:
+      return 0
+   p = at + 1
+   val = 0
+   done = 0
+   cyc done == 0:
+      if p >= end:
+         done = 1
+      else:
+         ch = load8(buf + p)
+         isd = hidl_is_digit(ch)
+         if isd == 1:
+            val = val * 10 + (ch - 48)
+            p = p + 1
+         else:
+            done = 1
+   return val
+
+# --- Parse Minor Version Integer After "@major." ---
+fun hidl_parse_minor_ver(buf, start, end):
+   at = hidl_find_version_at(buf, start, end)
+   if at >= end:
+      return 0
+   p = at + 1
+   dot = end
+   d1 = 0
+   cyc d1 == 0:
+      if p >= end:
+         d1 = 1
+      else:
+         ch = load8(buf + p)
+         if ch == 46:
+            dot = p
+            d1 = 1
+         else:
+            p = p + 1
+   if dot >= end:
+      return 0
+   p = dot + 1
+   val = 0
+   d2 = 0
+   cyc d2 == 0:
+      if p >= end:
+         d2 = 1
+      else:
+         ch = load8(buf + p)
+         isd = hidl_is_digit(ch)
+         if isd == 1:
+            val = val * 10 + (ch - 48)
+            p = p + 1
+         else:
+            d2 = 1
+   return val
+
+# --- Count Methods Inside Top-Level Interface Body (';' at brace depth 1) ---
+fun hidl_count_methods(buf, start, end):
+   depth = 0
+   count = 0
+   p = start
+   done = 0
+   cyc done == 0:
+      if p >= end:
+         done = 1
+      else:
+         ch = load8(buf + p)
+         if ch == 123:
+            depth = depth + 1
+         else:
+            if ch == 125:
+               if depth > 0:
+                  depth = depth - 1
+            else:
+               if ch == 59:
+                  if depth == 1:
+                     count = count + 1
+         p = p + 1
+   return count
 
 fun main():
    say("PROAR_HIDL CORE READY")
