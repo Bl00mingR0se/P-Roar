@@ -879,6 +879,9 @@ fun parse_manifest_line(lbuf, llen, arena):
             vp = eq + 1
             cyc vp < llen and load8(lbuf + vp) == 32:
                vp = vp + 1
+            if str_eq(vname, "cfg") == 1:
+               copy_cstr(arena + 3232256 + cur_edge * 128, lbuf + vp, 126)
+               return 0
             ev_cnt = load64(state + 80)
             if ev_cnt < 128:
                evp = ev_tab + ev_cnt * 256
@@ -888,8 +891,6 @@ fun parse_manifest_line(lbuf, llen, arena):
                store64(state + 80, ev_cnt + 1)
             if str_eq(vname, "dyndep") == 1:
                store64(etab + cur_edge * 1024 + 968, 1)
-            if str_eq(vname, "cfg") == 1:
-               copy_cstr(arena + 3232256 + cur_edge * 128, lbuf + vp, 126)
             return 0
       # Rule indented property
       if cur_rule >= 0 and cur_rule < 256:
@@ -1149,21 +1150,77 @@ fun topo_sort_dag(arena):
       store64(etab + i * 1024 + 944, 0)
       store64(etab + i * 1024 + 952, 0)
       i = i + 1
-   # Compute in-degree for each edge i by checking if any edge j produces an input/dep of i
+   # Build exact 4096-bit out_bloom (arena+3494400) & in_bloom (arena+3494912)
+   # Zero false negatives: turns 978+ independent edges from O(N^2) into O(N).
+   out_bl = arena + 3494400
+   in_bl = arena + 3494912
+   bi = 0
+   cyc bi < 512:
+      store8(out_bl + bi, 0)
+      store8(in_bl + bi, 0)
+      bi = bi + 1
+   i = 0
+   cyc i < ecnt:
+      ei = etab + i * 1024
+      bh = fnv1a_32(ei) & 4095
+      store8(out_bl + (bh >> 3), load8(out_bl + (bh >> 3)) | (1 << (bh & 7)))
+      li = 0
+      cyc li < 2:
+         lp = ei + 256
+         if li == 1:
+            lp = ei + 640
+         pos = 0
+         cyc load8(lp + pos) != 0:
+            cyc load8(lp + pos) == 32:
+               pos = pos + 1
+            if load8(lp + pos) != 0:
+               ti = 0
+               cyc load8(lp + pos) != 0 and load8(lp + pos) != 32 and ti < 510:
+                  store8(tmp + ti, load8(lp + pos))
+                  ti = ti + 1
+                  pos = pos + 1
+               store8(tmp + ti, 0)
+               ih = fnv1a_32(tmp) & 4095
+               store8(in_bl + (ih >> 3), load8(in_bl + (ih >> 3)) | (1 << (ih & 7)))
+         li = li + 1
+      i = i + 1
+   # Compute in-degree for each edge i (skip j-scan if no input/dep hash hits out_bloom)
    i = 0
    cyc i < ecnt:
       ei = etab + i * 1024
       deg = 0
-      j = 0
-      cyc j < ecnt:
-         if j != i:
-            ej = etab + j * 1024
-            if list_has_tok(ei + 256, ej, tmp) == 1 or list_has_tok(ei + 640, ej, tmp) == 1:
-               deg = deg + 1
-         j = j + 1
+      any_hit = 0
+      li = 0
+      cyc li < 2 and any_hit == 0:
+         lp = ei + 256
+         if li == 1:
+            lp = ei + 640
+         pos = 0
+         cyc load8(lp + pos) != 0 and any_hit == 0:
+            cyc load8(lp + pos) == 32:
+               pos = pos + 1
+            if load8(lp + pos) != 0:
+               ti = 0
+               cyc load8(lp + pos) != 0 and load8(lp + pos) != 32 and ti < 510:
+                  store8(tmp + ti, load8(lp + pos))
+                  ti = ti + 1
+                  pos = pos + 1
+               store8(tmp + ti, 0)
+               ih = fnv1a_32(tmp) & 4095
+               if (load8(out_bl + (ih >> 3)) & (1 << (ih & 7))) != 0:
+                  any_hit = 1
+         li = li + 1
+      if any_hit == 1:
+         j = 0
+         cyc j < ecnt:
+            if j != i:
+               ej = etab + j * 1024
+               if list_has_tok(ei + 256, ej, tmp) == 1 or list_has_tok(ei + 640, ej, tmp) == 1:
+                  deg = deg + 1
+            j = j + 1
       store64(ei + 944, deg)
       i = i + 1
-   # Iteratively pop ready (indeg == 0, done == 0) nodes
+   # Iteratively pop ready (indeg == 0, done == 0) nodes (skip k-scan if out hash not in in_bloom)
    out_n = 0
    progress = 1
    cyc out_n < ecnt and progress == 1:
@@ -1176,14 +1233,15 @@ fun topo_sort_dag(arena):
             store64(order + out_n * 8, i)
             out_n = out_n + 1
             progress = 1
-            # Decrement in-degree of edges depending on ei
-            k = 0
-            cyc k < ecnt:
-               ek = etab + k * 1024
-               if load64(ek + 952) == 0:
-                  if list_has_tok(ek + 256, ei, tmp) == 1 or list_has_tok(ek + 640, ei, tmp) == 1:
-                     store64(ek + 944, load64(ek + 944) - 1)
-               k = k + 1
+            oh = fnv1a_32(ei) & 4095
+            if (load8(in_bl + (oh >> 3)) & (1 << (oh & 7))) != 0:
+               k = 0
+               cyc k < ecnt:
+                  ek = etab + k * 1024
+                  if load64(ek + 952) == 0:
+                     if list_has_tok(ek + 256, ei, tmp) == 1 or list_has_tok(ek + 640, ei, tmp) == 1:
+                        store64(ek + 944, load64(ek + 944) - 1)
+                  k = k + 1
          i = i + 1
    if out_n < ecnt:
       say("proar_ninja: dependency cycle detected")
@@ -1939,7 +1997,7 @@ cmd = load64(tbl + 8)
 sp = pairbuf + 32
 
 if is_cmd_version(cmd, sp) == 1:
-   say("proar_ninja 1.14.0-proar v5.4 (Apache-2.0, zero-GC DAG + HCID v2)")
+   say("proar_ninja 1.14.0-proar v5.4.2 (Apache-2.0, zero-GC DAG + HCID v2 + O(N) bloom)")
    arm = is_arm_host(arena + 660000)
    if arm == 1:
       say("scheduler: ARM64 sequential (jobs=1)")

@@ -141,7 +141,7 @@ mkdir -p "$(dirname "$ERR_DUMP")" 2>/dev/null || true
 : > "$ERR_DUMP"
 
 echo "=========================================="
-echo "P-Roar KERNEL SWEEP v9 (INFERNO v41i) (ARCH=$ARCH, ARM64_ONLY=$ARM64_ONLY, BENCH=$BENCH)"
+echo "P-Roar KERNEL SWEEP v9 (INFERNO v41i+ninja978) (ARCH=$ARCH, ARM64_ONLY=$ARM64_ONLY, BENCH=$BENCH)"
 echo "Branch: $BRANCH"
 echo "Subdirs: $SUBDIRS | STD: $STD"
 echo "Cap: $MAX_FILES files (0 = all)"
@@ -474,6 +474,93 @@ fi
 
 WALL_START=$(now_ms)
 
+if [ -n "${NINJA_BIN:-}" ] && [ -x "$NINJA_BIN" ]; then
+  SH_RUN="$(command -v sh || echo /bin/sh)"
+  RES_DIR="$RUN/res"
+  rm -rf "$RES_DIR"
+  mkdir -p "$RES_DIR"
+  ONE_SH="$RUN/compile_one.sh"
+  cat > "$ONE_SH" << ONE_EOF
+#!/bin/sh
+export PATH="$(dirname "$(command -v wc || echo /usr/bin/wc)"):/usr/bin:/bin"
+F="\$1"
+OUT_OK="\$2"
+RUN="$RUN"
+SRC="$SRC"
+ARM64_PREFIX="$ARM64_PREFIX"
+PP="$PP"
+CC="$CC"
+LOG="$LOG"
+SIG="$SIG"
+ERR_DUMP="$ERR_DUMP"
+REL="\${F#\$SRC/}"
+SZ=\$(wc -c < "\$F")
+rm -f "\$RUN/in.c" "\$RUN/stage_a.i" "\$RUN/out.bin" "\$RUN/text.tmp" "\$RUN/rel.tmp" "\$RUN/dbg.tmp"
+cat "\$ARM64_PREFIX" "\$F" > "\$RUN/in.c"
+(cd "\$RUN" && "\$PP" > "\$RUN/.last_out" 2>&1)
+PP_RC=\$?
+if [ "\$PP_RC" -ne 0 ] || [ ! -s "\$RUN/stage_a.i" ]; then
+  printf "%s\t%s\tPP_FAIL(%s)\t0\t0\t0\t0\t0\n" "\$REL" "\$SZ" "\$PP_RC" >> "\$LOG"
+  echo "PP_FAIL:rc=\$PP_RC" >> "\$SIG"
+  echo "PP_FAIL:rc=\$PP_RC|\$REL|" >> "\$ERR_DUMP"
+  echo "PP_FAIL" > "\$OUT_OK"
+  exit 0
+fi
+cp "\$RUN/stage_a.i" "\$RUN/in.c"
+(cd "\$RUN" && "\$CC" > "\$RUN/.last_out" 2>&1)
+CC_RC=\$?
+if [ "\$CC_RC" -eq 0 ] && [ -s "\$RUN/out.bin" ]; then
+  BSZ=\$(wc -c < "\$RUN/out.bin")
+  printf "%s\t%s\tPASS\t%s\t0\t0\t0\t0\n" "\$REL" "\$SZ" "\$BSZ" >> "\$LOG"
+  echo "\$BSZ" > "\$OUT_OK"
+else
+  printf "%s\t%s\tCC_FAIL(%s)\t0\t0\t0\t0\t0\n" "\$REL" "\$SZ" "\$CC_RC" >> "\$LOG"
+  MISS=\$(awk '/^MISS:/{getline; gsub(/^[ \t\r]+|[ \t\r]+$/,""); print "MISS:"\$0; exit}' "\$RUN/.last_out")
+  if [ -n "\$MISS" ]; then
+    echo "\$MISS" >> "\$SIG"
+    CTX=\$(grep -A2 '^MISS:' "\$RUN/.last_out" | tr '\r\n' ' ')
+    echo "\${MISS}|\${REL}|\${CTX}" >> "\$ERR_DUMP"
+  else
+    SITE=\$(grep -m1 '^SITE:' "\$RUN/.last_out" | tr -d '\r')
+    if [ -n "\$SITE" ]; then
+      echo "\$SITE" >> "\$SIG"
+      CTX=\$(grep -A10 '^SITE:' "\$RUN/.last_out" | tr '\r\n' ' ')
+      echo "\${SITE}|\${REL}|\${CTX}" >> "\$ERR_DUMP"
+    else
+      echo "CC_RC:\$CC_RC" >> "\$SIG"
+      echo "CC_RC:\$CC_RC|\${REL}|" >> "\$ERR_DUMP"
+    fi
+  fi
+  echo "CC_FAIL" > "\$OUT_OK"
+fi
+exit 0
+ONE_EOF
+  chmod +x "$ONE_SH"
+  SWEEP_NINJA="$RUN/kernel_sweep.ninja"
+  {
+    echo "ninja_required_version = 1.12"
+    if [ -f "$HCACHE_DIR/hcache_idx.bin" ]; then
+      echo "hcache = $HCACHE_DIR/hcache_idx.bin"
+    fi
+    echo "rule cc_one"
+    echo "  command = $SH_RUN $ONE_SH \$in \$out"
+    N_I=0
+    while IFS= read -r f; do
+      N_I=$((N_I + 1))
+      printf "build %s/%04d.ok: cc_one %s\n" "$RES_DIR" "$N_I" "$f"
+    done < "$RUN_LIST"
+  } > "$SWEEP_NINJA"
+  echo "[STEP] Dispatching $TOTAL edges directly through proar_ninja (-k0)..."
+  "$NINJA_BIN" build "$SWEEP_NINJA" -k0 >/dev/null
+  PASS=$(awk -F'\t' '$3=="PASS"{c++} END{print c+0}' "$LOG")
+  PP_FAIL=$(awk -F'\t' '$3~/^PP_FAIL/{c++} END{print c+0}' "$LOG")
+  CC_FAIL=$(awk -F'\t' '$3~/^CC_FAIL/{c++} END{print c+0}' "$LOG")
+  TIMEOUT_N=$(awk -F'\t' '$3~/TIMEOUT/{c++} END{print c+0}' "$LOG")
+  TOTAL_IMG=$(awk -F'\t' '$3=="PASS"{s+=$4} END{print s+0}' "$LOG")
+  IDX="$TOTAL"
+  WALL_END=$(now_ms)
+  echo "  [$IDX/$TOTAL] pass=$PASS cc_fail=$CC_FAIL img=${TOTAL_IMG}B | t=$((WALL_END - WALL_START))ms (via proar_ninja)"
+else
 while IFS= read -r f; do
   IDX=$((IDX + 1))
   REL="${f#$SRC/}"
@@ -564,8 +651,8 @@ while IFS= read -r f; do
     fi
   fi
 done < "$RUN_LIST"
-
-WALL_END=$(now_ms)
+  WALL_END=$(now_ms)
+fi
 WALL_MS=$((WALL_END - WALL_START))
 [ "$WALL_MS" -le 0 ] && WALL_MS=1
 WALL_S=$((WALL_MS / 1000))
