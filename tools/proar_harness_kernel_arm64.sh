@@ -79,6 +79,12 @@ PYEOF
 
 mkdir -p "$WORK" "$RUN"
 TOOLS_DIR="$(dirname "$0")"
+STD="${STD:-gnu11}"
+STD_FILE="$TOOLS_DIR/standards/${STD}.std"
+if [ ! -f "$STD_FILE" ]; then
+  echo "[FAIL] Unknown C dialect STD=${STD} (missing $STD_FILE)"
+  exit 1
+fi
 TARGET_FILE="$TOOLS_DIR/targets/${ARCH}.target"
 ARM64_PREFIX="$WORK/${ARCH}_prefix.h"
 if [ -f "$TARGET_FILE" ]; then
@@ -118,6 +124,16 @@ else
 #undef __s390x__
 HEOF
 fi
+{
+  echo "/* P-Roar STD=${STD} dialect defines (from standards/${STD}.std) */"
+  while IFS='=' read -r sk sv; do
+    case "$sk" in
+      DEFINE)
+        dk="${sv%%=*}"; dv="${sv#*=}"
+        echo "#define $dk $dv" ;;
+    esac
+  done < "$STD_FILE"
+} >> "$ARM64_PREFIX"
 
 printf "file\tsrc_bytes\tstatus\tout_bytes\tpp_ms\tcc_ms\tpp_rss_kb\tcc_rss_kb\n" > "$LOG"
 : > "$SIG"
@@ -125,9 +141,9 @@ mkdir -p "$(dirname "$ERR_DUMP")" 2>/dev/null || true
 : > "$ERR_DUMP"
 
 echo "=========================================="
-echo "P-Roar KERNEL SWEEP v9 (INFERNO v37i) (ARCH=$ARCH, ARM64_ONLY=$ARM64_ONLY, BENCH=$BENCH)"
+echo "P-Roar KERNEL SWEEP v9 (INFERNO v40i) (ARCH=$ARCH, ARM64_ONLY=$ARM64_ONLY, BENCH=$BENCH)"
 echo "Branch: $BRANCH"
-echo "Subdirs: $SUBDIRS"
+echo "Subdirs: $SUBDIRS | STD: $STD"
 echo "Cap: $MAX_FILES files (0 = all)"
 echo "Error dump: $ERR_DUMP"
 echo "=========================================="

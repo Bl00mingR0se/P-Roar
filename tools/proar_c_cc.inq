@@ -1544,6 +1544,20 @@ fun c_atom(st):
    if c == 40:
       adv(st)
       skip_ws(st)
+      if peek(st) == 123:
+         adv(st)
+         skip_ws(st)
+         cyc peek(st) != 0 and peek(st) != 125 and load64(st + 136) == 0:
+            c_stmt(st)
+            skip_ws(st)
+         if peek(st) == 125:
+            adv(st)
+         skip_ws(st)
+         if peek(st) == 41:
+            adv(st)
+         emit_push_imm(st, 0)
+         c_postfix_val(st)
+         return 0
       sv = load64(st + 16)
       cyc is_alnum(peek(st)):
          adv(st)
@@ -2745,7 +2759,7 @@ fun c_atom(st):
          if match_kw(nptr, nlen, "u128"):
             emit_push_imm(st, 0)
             return 0
-         if match_kw(nptr, nlen, "U32"):
+         if match_kw(nptr, nlen, "U32") or match_kw(nptr, nlen, "u32") or match_kw(nptr, nlen, "s64") or match_kw(nptr, nlen, "long") or match_kw(nptr, nlen, "union"):
             emit_push_imm(st, 0)
             return 0
          if match_kw(nptr, nlen, "list"):
@@ -2792,7 +2806,7 @@ fun c_atom(st):
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v39i")
+         say("SITE:c_atom:L718:RC13:v40i")
          dump_at(st, 13)
          return 0
       if c_postfix_queue(st, slot, 0) == 1:
@@ -2880,7 +2894,7 @@ fun c_atom(st):
    if c == 0 or c == 41 or c == 44 or c == 59:
       emit_push_imm(st, 0)
       return 0
-   say("SITE:c_atom:L807:RC14:v39i")
+   say("SITE:c_atom:L807:RC14:v40i")
    dump_at(st, 14)
    return 0
 
@@ -4673,7 +4687,7 @@ fun c_stmt(st):
          return 0
    if c == 0 or c == 125:
       return 0
-   say("SITE:c_stmt:L1599:RC31:v39i")
+   say("SITE:c_stmt:L1599:RC31:v40i")
    dump_at(st, 31)
    pfx_sniff(st)
    return 0
