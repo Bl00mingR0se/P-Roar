@@ -1,0 +1,107 @@
+# P-Roar .ptool Module: tools/proar_fs.inq (mod_id = 256)
+# License: Apache-2.0
+# Purpose: Partition filesystem image validator & block-layout helper (ext4 / erofs).
+# Used for Microdroid & AOSP system.img / vendor.img / product.img generation.
+# Zero heap allocation; pure Stage-0 .inq.
+
+fun mod_id_fs():
+   return 256
+
+fun fs_kind_unknown():
+   return 0
+
+fun fs_kind_ext4():
+   return 1
+
+fun fs_kind_erofs():
+   return 2
+
+fun fs_block_size():
+   return 4096
+
+# --- Little-Endian Readers/Writers ---
+fun read_u16_le(buf, off):
+   b0 = load8(buf + off)
+   b1 = load8(buf + off + 1)
+   return b0 + b1 * 256
+
+fun write_u16_le(buf, off, val):
+   hi = val / 256
+   lo = val - hi * 256
+   store8(buf + off, lo)
+   store8(buf + off + 1, hi)
+   return 0
+
+fun write_u32_le(buf, off, val):
+   hi = val / 65536
+   lo = val - hi * 65536
+   write_u16_le(buf, off, lo)
+   write_u16_le(buf, off + 2, hi)
+   return 0
+
+# --- ext4 Superblock Magic Check: 0xEF53 at byte offset 1080 (1024 + 56) ---
+fun is_ext4_image(buf, len):
+   if len < 1082:
+      return 0
+   m0 = load8(buf + 1080)
+   m1 = load8(buf + 1081)
+   if m0 == 83:
+      if m1 == 239:
+         return 1
+   return 0
+
+# --- erofs Superblock Magic Check: 0xE0F5E1E2 LE at byte offset 1024 ---
+# Bytes in LE order: E2 (226), E1 (225), F5 (245), E0 (224)
+fun is_erofs_image(buf, len):
+   if len < 1028:
+      return 0
+   b0 = load8(buf + 1024)
+   b1 = load8(buf + 1025)
+   b2 = load8(buf + 1026)
+   b3 = load8(buf + 1027)
+   if b0 == 226:
+      if b1 == 225:
+         if b2 == 245:
+            if b3 == 224:
+               return 1
+   return 0
+
+# --- Detect Partition Filesystem Type ---
+fun detect_fs_kind(buf, len):
+   e4 = is_ext4_image(buf, len)
+   if e4 == 1:
+      return 1
+   er = is_erofs_image(buf, len)
+   if er == 1:
+      return 2
+   return 0
+
+# --- 4KB Block Alignment & Rounding ---
+fun fs_align_4k(cur_off):
+   q = cur_off / 4096
+   rem = cur_off - q * 4096
+   if rem == 0:
+      return cur_off
+   return cur_off + 4096 - rem
+
+fun fs_blocks_needed(data_bytes):
+   if data_bytes <= 0:
+      return 0
+   q = data_bytes / 4096
+   rem = data_bytes - q * 4096
+   if rem == 0:
+      return q
+   return q + 1
+
+# --- Write Minimal ext4 Superblock Magic + Block Size Log ---
+# Sets s_magic (0xEF53) at 1080 and s_log_block_size=2 (4KB) at 1048.
+fun fs_stamp_ext4_magic(buf, cap):
+   if cap < 1082:
+      return 0
+   write_u32_le(buf, 1048, 2)
+   write_u16_le(buf, 1080, 61267)
+   return 1082
+
+fun main():
+   say("PROAR_FS PTOOL_256 READY")
+   return 0
