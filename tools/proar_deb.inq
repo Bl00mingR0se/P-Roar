@@ -1,0 +1,183 @@
+# Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
+# tools/proar_deb.inq - Streaming pure-.inq Debian .deb archive emitter (Wave 1)
+# Single 64 KiB fixed mmap arena | Zero tar/dpkg/ar external dependencies
+# Emits a valid Unix ar archive: debian-binary + control.tar + data.tar
+# Uses 512-byte POSIX ustar headers with verified octal checksums.
+#
+# Arena layout (65536 bytes):
+#       0 ..   512 : 512-byte POSIX tar header scratch
+#     512 ..  1024 : 60-byte ar member header + padding scratch
+#    1024 ..  8192 : control payload & tar block buffer
+#    8192 .. 16384 : data payload & tar block buffer
+#   16384 .. 16896 : numeric / octal formatting scratch
+
+fun deb_write_all(fd, buf, len):
+   sent = 0
+   cyc sent < len:
+      n = syscall(64, fd, buf + sent, len - sent)
+      if n <= 0:
+         return sent
+      sent = sent + n
+   return sent
+
+fun deb_cstr_len(p):
+   i = 0
+   cyc load8(p + i) != 0:
+      i = i + 1
+   return i
+
+fun deb_zero(buf, len):
+   i = 0
+   cyc i < len:
+      store8(buf + i, 0)
+      i = i + 1
+   return 0
+
+fun deb_space(buf, len):
+   i = 0
+   cyc i < len:
+      store8(buf + i, 32)
+      i = i + 1
+   return 0
+
+fun deb_copy(dst, src, len):
+   i = 0
+   cyc i < len:
+      store8(dst + i, load8(src + i))
+      i = i + 1
+   return len
+
+fun deb_put_oct(buf, off, width, val):
+   i = width - 1
+   n = val
+   cyc i >= 0:
+      d = n - (n / 8) * 8
+      store8(buf + off + i, 48 + d)
+      n = n / 8
+      i = i - 1
+   return 0
+
+fun deb_put_dec_pad(buf, off, width, val):
+   deb_space(buf + off, width)
+   if val == 0:
+      store8(buf + off, 48)
+      return 0
+   tmp = buf + 60
+   i = 0
+   n = val
+   cyc n > 0:
+      d = n - (n / 10) * 10
+      store8(tmp + i, 48 + d)
+      n = n / 10
+      i = i + 1
+   j = 0
+   cyc j < i:
+      store8(buf + off + j, load8(tmp + (i - 1 - j)))
+      j = j + 1
+   return 0
+
+fun deb_write_ar_hdr(fd, hbuf, name, nlen, size):
+   deb_space(hbuf, 60)
+   deb_copy(hbuf, name, nlen)
+   deb_put_dec_pad(hbuf, 16, 12, 0)
+   deb_put_dec_pad(hbuf, 28, 6, 0)
+   deb_put_dec_pad(hbuf, 34, 6, 0)
+   deb_put_dec_pad(hbuf, 40, 8, 100644)
+   deb_put_dec_pad(hbuf, 48, 10, size)
+   store8(hbuf + 58, 96)
+   store8(hbuf + 59, 10)
+   return deb_write_all(fd, hbuf, 60)
+
+fun deb_build_tar_file(hdr, name, nlen, size, mode):
+   deb_zero(hdr, 512)
+   deb_copy(hdr, name, nlen)
+   deb_put_oct(hdr, 100, 7, mode)
+   store8(hdr + 107, 0)
+   deb_put_oct(hdr, 108, 7, 0)
+   deb_put_oct(hdr, 116, 7, 0)
+   deb_put_oct(hdr, 124, 11, size)
+   deb_put_oct(hdr, 136, 11, 0)
+   deb_space(hdr + 148, 8)
+   store8(hdr + 156, 48)
+   ust = "ustar"
+   deb_copy(hdr + 257, ust, 5)
+   store8(hdr + 263, 48)
+   store8(hdr + 264, 48)
+   sum = 0
+   i = 0
+   cyc i < 512:
+      sum = sum + load8(hdr + i)
+      i = i + 1
+   deb_put_oct(hdr, 148, 6, sum)
+   store8(hdr + 154, 0)
+   store8(hdr + 155, 32)
+   return 512
+
+fun deb_emit_tar_pad(fd, zbuf, size):
+   rem = size - (size / 512) * 512
+   if rem == 0:
+      return 0
+   pad = 512 - rem
+   deb_zero(zbuf, pad)
+   return deb_write_all(fd, zbuf, pad)
+
+fun deb_main():
+   ar = syscall(222, 0, 65536, 3, 34, 0 - 1, 0)
+   if ar == 0:
+      return 1
+   hdr = ar
+   ahdr = ar + 512
+   cbuf = ar + 1024
+   dbuf = ar + 8192
+   zbuf = ar + 16384
+
+   out_path = "proar_hello.deb"
+   fd = syscall(56, 0 - 100, out_path, 577, 420)
+   if fd < 0:
+      return 2
+
+   # Unix ar magic: !<arch>\n
+   magic = "!<arch>\n"
+   deb_write_all(fd, magic, 8)
+
+   # 1. debian-binary (4 bytes: "2.0\n")
+   nm1 = "debian-binary/"
+   p1 = "2.0\n"
+   deb_write_ar_hdr(fd, ahdr, nm1, 14, 4)
+   deb_write_all(fd, p1, 4)
+
+   # 2. control.tar (1x ./control entry + 1024-byte EOF trailer)
+   ctrl = "Package: proar-hello\nVersion: 1.0.0\nArchitecture: arm64\nMaintainer: Bl00mingR0se\nDescription: P-Roar Wave 1 streaming .deb smoke package\n"
+   clen = deb_cstr_len(ctrl)
+   ctar_sz = 512 + ((clen + 511) / 512) * 512 + 1024
+   nm2 = "control.tar/"
+   deb_write_ar_hdr(fd, ahdr, nm2, 12, ctar_sz)
+   cname = "./control"
+   deb_build_tar_file(hdr, cname, 9, clen, 420)
+   deb_write_all(fd, hdr, 512)
+   deb_write_all(fd, ctrl, clen)
+   deb_emit_tar_pad(fd, zbuf, clen)
+   deb_zero(cbuf, 1024)
+   deb_write_all(fd, cbuf, 1024)
+
+   # 3. data.tar (1x ./usr/share/proar/README.txt + 1024-byte EOF trailer)
+   dtxt = "Built by P-Roar pure-.inq streaming .deb emitter.\n"
+   dlen = deb_cstr_len(dtxt)
+   dtar_sz = 512 + ((dlen + 511) / 512) * 512 + 1024
+   nm3 = "data.tar/"
+   deb_write_ar_hdr(fd, ahdr, nm3, 9, dtar_sz)
+   dname = "./usr/share/proar/README.txt"
+   deb_build_tar_file(hdr, dname, 28, dlen, 420)
+   deb_write_all(fd, hdr, 512)
+   deb_write_all(fd, dtxt, dlen)
+   deb_emit_tar_pad(fd, zbuf, dlen)
+   deb_zero(dbuf, 1024)
+   deb_write_all(fd, dbuf, 1024)
+
+   syscall(57, fd)
+   ok = "PROAR_DEB OK proar_hello.deb\n"
+   deb_write_all(1, ok, deb_cstr_len(ok))
+   return 0
+
+rc = deb_main()
+syscall(93, rc)
