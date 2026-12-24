@@ -502,11 +502,14 @@ def cmd_scan(args: argparse.Namespace) -> int:
     if _cfg_defs:
         all_defs.update(_cfg_defs)
         print(f"[hcache] defconfig: {','.join(_cfg_used)} (+{len(_cfg_defs)} CONFIG_ defs)")
-    _lmac = os.path.join(os.path.dirname(os.path.abspath(__file__)), "linux_macros.def")
-    _lmac_added = 0
-    if os.path.isfile(_lmac):
-        with open(_lmac, "r", encoding="utf-8", errors="replace") as _lf:
-            for _raw in _lf:
+    _tools_dir = os.path.dirname(os.path.abspath(__file__))
+    for _def_name in ("kernel.def", "linux_macros.def"):
+        _dp = os.path.join(_tools_dir, _def_name)
+        if not os.path.isfile(_dp):
+            continue
+        _added = 0
+        with open(_dp, "r", encoding="utf-8", errors="replace") as _df:
+            for _raw in _df:
                 _ln = _raw.strip()
                 if not _ln or _ln.startswith("#") or "=" not in _ln:
                     continue
@@ -518,8 +521,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
                     continue
                 if _k not in all_defs:
                     all_defs[_k] = _iv
-                    _lmac_added += 1
-        print(f"[hcache] linux_macros.def: +{_lmac_added} verified fallback defs")
+                    _added += 1
+        print(f"[hcache] {_def_name}: +{_added} verified fallback defs")
     all_exprs: dict[str, str] = {}
 
     hits = 0

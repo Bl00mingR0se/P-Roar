@@ -78,9 +78,29 @@ PYEOF
 }
 
 mkdir -p "$WORK" "$RUN"
-ARM64_PREFIX="$WORK/arm64_prefix.h"
-cat > "$ARM64_PREFIX" << 'HEOF'
-/* P-Roar ARCH=arm64 target defines */
+TOOLS_DIR="$(dirname "$0")"
+TARGET_FILE="$TOOLS_DIR/targets/${ARCH}.target"
+ARM64_PREFIX="$WORK/${ARCH}_prefix.h"
+if [ -f "$TARGET_FILE" ]; then
+  if ! grep -qx 'POINTER_SIZE=8' "$TARGET_FILE" || ! grep -qx 'BITS=64' "$TARGET_FILE"; then
+    echo "[FAIL] P-Roar is strictly 64-bit only (invalid target: $TARGET_FILE)"
+    exit 1
+  fi
+  {
+    echo "/* P-Roar ARCH=${ARCH} target defines (from targets/${ARCH}.target) */"
+    while IFS='=' read -r tk tv; do
+      case "$tk" in
+        DEFINE)
+          dk="${tv%%=*}"; dv="${tv#*=}"
+          echo "#define $dk $dv" ;;
+        UNDEF)
+          echo "#undef $tv" ;;
+      esac
+    done < "$TARGET_FILE"
+  } > "$ARM64_PREFIX"
+else
+  cat > "$ARM64_PREFIX" << 'HEOF'
+/* P-Roar ARCH=arm64 target defines (fallback) */
 #define __aarch64__ 1
 #define __arm64__ 1
 #define __LP64__ 1
@@ -97,6 +117,7 @@ cat > "$ARM64_PREFIX" << 'HEOF'
 #undef __i386__
 #undef __s390x__
 HEOF
+fi
 
 printf "file\tsrc_bytes\tstatus\tout_bytes\tpp_ms\tcc_ms\tpp_rss_kb\tcc_rss_kb\n" > "$LOG"
 : > "$SIG"
@@ -360,6 +381,9 @@ PEAK_CC_RSS=0
 
 if [ "$HCACHE" = "1" ] && command -v python3 >/dev/null 2>&1; then
   HCACHE_PY="$(dirname "$0")/proar_hcache.py"
+  if [ -f "$TOOLS_DIR/update_kernel_def.py" ]; then
+    python3 "$TOOLS_DIR/update_kernel_def.py" --check --src-root "$SRC" || true
+  fi
   if [ -f "$HCACHE_PY" ]; then
     echo "[STEP] Running fat-header pre-cache scan (min_files=$HCACHE_MIN_FILES)..."
     python3 "$HCACHE_PY" scan "$RUN_LIST" \

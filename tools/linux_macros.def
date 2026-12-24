@@ -1,6 +1,6 @@
-# P-Roar linux_macros.def — verified real Linux 6.18 / ARM64 integer constants
-# Loaded as fallback only (real parsed kernel headers in hcache ALWAYS take precedence).
-# Strictly NO fake zero-stubs for macros/locks/types (guard/rcu/spinlock_* handled in parser).
+# P-Roar linux_macros.def — verified Linux 6.18 / ARM64 integer macros
+# Fallback only: real parsed headers in hcache ALWAYS take precedence.
+# Strictly NO fake zero-stubs (guard/rcu/spinlock_* handled in parser).
 
 # include/linux/gfp_types.h (Linux 6.18 bit positions)
 __GFP_DMA=0x1
@@ -65,34 +65,3 @@ SLAB_HWCACHE_ALIGN=0x2000
 
 # include/linux/mm_types.h
 VM_FAULT_ERROR=0x7
-
-# arch/arm64/Kconfig (true ARM64 architectural capabilities)
-CONFIG_ARM64=1
-CONFIG_64BIT=1
-CONFIG_HAVE_EFFICIENT_UNALIGNED_ACCESS=1
-CONFIG_MMU=1
-CONFIG_HOTPLUG_CPU=1
-CONFIG_GENERIC_SCHED_CLOCK=1
-CONFIG_HAVE_ARCH_JUMP_LABEL_RELATIVE=1
-CONFIG_HAVE_MOVE_PMD=1
-CONFIG_ARCH_HAVE_NMI_SAFE_CMPXCHG=1
-CONFIG_ARCH_HAS_NON_OVERLAPPING_ADDRESS_SPACE=1
-CONFIG_ARCH_HAS_SET_DIRECT_MAP=1
-CONFIG_IRQ_WORK=1
-CONFIG_ZONE_DMA=1
-CONFIG_POSIX_CPU_TIMERS_TASK_WORK=1
-
-# Kconfig symbols explicitly disabled on standard ARM64 GKI (real Kconfig =0)
-CONFIG_MIPS=0
-CONFIG_X86=0
-CONFIG_X86_64=0
-CONFIG_X86_32=0
-CONFIG_S390=0
-CONFIG_RISCV=0
-CONFIG_PPC=0
-CONFIG_PREEMPT_RT=0
-CONFIG_KMSAN=0
-CONFIG_KASAN_GENERIC=0
-CONFIG_DEBUG_VM=0
-CONFIG_DEBUG_ENTRY=0
-CONFIG_ZSWAP_DEFAULT_ON=0

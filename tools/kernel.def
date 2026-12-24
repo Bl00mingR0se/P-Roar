@@ -1,0 +1,3 @@
+# P-Roar kernel.def — OS-agnostic target Kconfig store (blank template)
+# Populated locally by tools/update_kernel_def.py from tools/aosp.repo.
+# Run `python3 tools/update_kernel_def.py --reset` before pushing public changes.
