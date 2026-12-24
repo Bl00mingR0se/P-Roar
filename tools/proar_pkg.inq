@@ -1,0 +1,130 @@
+# P-Roar .ptool Module: tools/proar_pkg.inq (mod_id = 128)
+# License: Apache-2.0
+# Purpose: Linux .pkg (ustar tar) archive writer & .PKGINFO metadata emitter.
+# Companion to proar_deb.inq; zero heap allocation, 512-byte fixed block streaming.
+
+fun mod_id_pkg():
+   return 128
+
+fun pkg_block_size():
+   return 512
+
+# --- Zero-Fill Fixed 512-Byte Block ---
+fun zero_block(buf, off):
+   i = 0
+   done = 0
+   cyc done == 0:
+      if i >= 512:
+         done = 1
+      else:
+         store8(buf + off + i, 0)
+         i = i + 1
+   return 512
+
+# --- Write ASCII Octal Field (Right-Aligned, NUL-Terminated) ---
+fun write_octal(buf, off, width, val):
+   i = 0
+   done = 0
+   cyc done == 0:
+      if i >= width:
+         done = 1
+      else:
+         store8(buf + off + i, 48)
+         i = i + 1
+   store8(buf + off + width - 1, 0)
+   pos = off + width - 2
+   v = val
+   loop = 0
+   cyc loop == 0:
+      if pos < off:
+         loop = 1
+      else:
+         q = v / 8
+         d = v - q * 8
+         store8(buf + pos, 48 + d)
+         v = q
+         if v == 0:
+            loop = 1
+         else:
+            pos = pos - 1
+   return 0
+
+# --- Compute TAR Header Unsigned Byte Checksum ---
+fun tar_checksum(buf, off):
+   sum = 0
+   i = 0
+   done = 0
+   cyc done == 0:
+      if i >= 512:
+         done = 1
+      else:
+         b = load8(buf + off + i)
+         sum = sum + b
+         i = i + 1
+   return sum
+
+# --- Write Minimal ustar 512-Byte Header ---
+# typeflag: 48='0' regular file, 53='5' directory
+fun pkg_write_tar_hdr(buf, off, file_size, typeflag):
+   zero_block(buf, off)
+   # default mode 0644 (420) for file, 0755 (493) for dir
+   mode = 420
+   if typeflag == 53:
+      mode = 493
+   write_octal(buf, off + 100, 8, mode)
+   write_octal(buf, off + 108, 8, 0)
+   write_octal(buf, off + 116, 8, 0)
+   write_octal(buf, off + 124, 12, file_size)
+   write_octal(buf, off + 136, 12, 0)
+   # checksum field initialized to 8 spaces (32)
+   j = 0
+   cd = 0
+   cyc cd == 0:
+      if j >= 8:
+         cd = 1
+      else:
+         store8(buf + off + 148 + j, 32)
+         j = j + 1
+   store8(buf + off + 156, typeflag)
+   # ustar magic "ustar\0" at 257..262 + version "00" at 263..264
+   store8(buf + off + 257, 117)
+   store8(buf + off + 258, 115)
+   store8(buf + off + 259, 116)
+   store8(buf + off + 260, 97)
+   store8(buf + off + 261, 114)
+   store8(buf + off + 262, 0)
+   store8(buf + off + 263, 48)
+   store8(buf + off + 264, 48)
+   csum = tar_checksum(buf, off)
+   write_octal(buf, off + 148, 7, csum)
+   store8(buf + off + 155, 32)
+   return off + 512
+
+# --- Compute 512-Byte Padding After Payload ---
+fun pkg_pad512(data_len):
+   q = data_len / 512
+   rem = data_len - q * 512
+   if rem == 0:
+      return 0
+   return 512 - rem
+
+# --- Validate ustar Magic at Offset 257 ---
+fun is_ustar_hdr(buf, len):
+   if len < 512:
+      return 0
+   c0 = load8(buf + 257)
+   c1 = load8(buf + 258)
+   c2 = load8(buf + 259)
+   c3 = load8(buf + 260)
+   c4 = load8(buf + 261)
+   if c0 == 117:
+      if c1 == 115:
+         if c2 == 116:
+            if c3 == 97:
+               if c4 == 114:
+                  return 1
+   return 0
+
+fun main():
+   say("PROAR_PKG PTOOL_128 READY")
+   return 0
