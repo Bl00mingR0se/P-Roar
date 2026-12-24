@@ -272,6 +272,70 @@ fun emit_cast_macro(st):
    out_b(st, 41)
    return 1
 
+fun emit_op_sig_suffix(st):
+   save = load64(st + 8)
+   nr = load64(st + 32)
+   src = load64(st + 0)
+   skip_hws(st)
+   if peek_b(st, 0) != 40:
+      store64(st + 8, save)
+      return 0
+   adv_b(st, 1)
+   done = 0
+   has_p = 0
+   has_s = 0
+   has_a = 0
+   has_n = 0
+   cyc done == 0 and load64(st + 8) < nr:
+      ch = peek_b(st, 0)
+      if ch == 41:
+         if has_p == 1:
+            out_str(st, "_p")
+         else:
+            if has_s == 1:
+               out_str(st, "_s")
+            else:
+               if has_a == 1:
+                  out_str(st, "_a")
+               else:
+                  if has_n == 1:
+                     out_str(st, "_n")
+         done = 1
+      else:
+         if ch == 44:
+            if has_p == 1:
+               out_str(st, "_p")
+            else:
+               if has_s == 1:
+                  out_str(st, "_s")
+               else:
+                  if has_a == 1:
+                     out_str(st, "_a")
+                  else:
+                     if has_n == 1:
+                        out_str(st, "_n")
+            has_p = 0
+            has_s = 0
+            has_a = 0
+            has_n = 0
+            adv_b(st, 1)
+         else:
+            if is_alpha(ch):
+               tl = read_ident(st)
+               tp = src + load64(st + 40)
+               if match_kw(tp, tl, "void"):
+                  has_p = 1
+               if match_kw(tp, tl, "size_t"):
+                  has_s = 1
+               if match_kw(tp, tl, "align_val_t"):
+                  has_a = 1
+               if match_kw(tp, tl, "nothrow_t"):
+                  has_n = 1
+            else:
+               adv_b(st, 1)
+   store64(st + 8, save)
+   return 0
+
 fun emit_operator_mangle(st):
    # operator+ -> _Zop_add, operator-> -> _Zop_arrow, etc.
    skip_line_ws(st)
@@ -328,7 +392,14 @@ fun emit_operator_mangle(st):
       return 0
    if is_alpha(c0):
       ln = read_ident(st)
-      out_buf(st, load64(st + 0) + load64(st + 40), ln)
+      nptr = load64(st + 0) + load64(st + 40)
+      out_buf(st, nptr, ln)
+      if match_kw(nptr, ln, "new") or match_kw(nptr, ln, "delete"):
+         skip_line_ws(st)
+         if peek_b(st, 0) == 91 and peek_b(st, 1) == 93:
+            out_str(st, "_arr")
+            adv_b(st, 2)
+         emit_op_sig_suffix(st)
       return 0
    out_str(st, "x")
    return 0
@@ -365,6 +436,12 @@ fun emit_itanium_mangle(st, first_ptr, first_len):
          return 0
       if starts_with(mptr, mlen, "memory_order"):
          out_b(st, 48)
+         return 0
+      if match_kw(mptr, mlen, "align_val_t"):
+         out_str(st, "size_t")
+         return 0
+      if match_kw(mptr, mlen, "nothrow_t"):
+         out_str(st, "int")
          return 0
       if match_kw(mptr, mlen, "nothrow"):
          out_b(st, 48)
@@ -600,6 +677,7 @@ store64(st + 56, 0)
 store64(st + 64, 0)
 store64(st + 72, 0)
 store64(st + 80, 0)
+store64(st + 88, 0)
 
 fd = syscall(56, 0 - 100, "in.cpp", 0, 0)
 if fd < 0:
@@ -696,7 +774,14 @@ cyc load64(st + 8) < nr and load64(st + 64) == 0:
                                              if handle_ident(st, iptr, ilen) == 0:
                                                 out_buf(st, iptr, ilen)
                                     else:
-                                       out_b(st, c)
+                                       if c == 40:
+                                          store64(st + 88, load64(st + 88) + 1)
+                                       if c == 41 and load64(st + 88) > 0:
+                                          store64(st + 88, load64(st + 88) - 1)
+                                       if c == 38 and c1 != 38 and c1 != 61 and load64(st + 56) == 0 and load64(st + 88) > 0:
+                                          out_b(st, 42)
+                                       else:
+                                          out_b(st, c)
                                        adv_b(st, 1)
 
 if load64(st + 64) != 0:
@@ -715,5 +800,5 @@ if rc < 0:
    return 7
 
 syscall(215, arena, 262144)
-say("P-Roar C++ v2.1 lower OK")
+say("P-Roar C++ v2.2 lower OK")
 return 0
