@@ -662,6 +662,19 @@ fun c_atom(st):
       emit_insn(st, 2854224864)
       emit_push(st, 0)
       return 0
+   if c == 34:
+      adv(st)
+      cyc peek(st) != 0 and peek(st) != 34:
+         if peek(st) == 92:
+            adv(st)
+            if peek(st) != 0:
+               adv(st)
+         else:
+            adv(st)
+      if peek(st) == 34:
+         adv(st)
+      emit_push_imm(st, 0)
+      return 0
    if c == 39:
       adv(st)
       ch = peek(st)
@@ -938,6 +951,18 @@ fun c_atom(st):
       if slot == 0:
          gidx = glob_find(st, nptr, nlen)
          if gidx > 0:
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "INT_MAX"):
+            emit_push_imm(st, 2147483647)
+            return 0
+         if match_kw(nptr, nlen, "INT_MIN"):
+            emit_push_imm(st, 0 - 2147483647 - 1)
+            return 0
+         if match_kw(nptr, nlen, "UINT_MAX"):
+            emit_push_imm(st, 2147483647 * 2 + 1)
+            return 0
+         if match_kw(nptr, nlen, "NULL"):
             emit_push_imm(st, 0)
             return 0
          say("MISS:")
@@ -1369,6 +1394,33 @@ fun c_stmt(st):
             emit_insn(st, 4177526816)
          else:
             emit_pop(st, 0)
+      skip_ws(st)
+      if peek(st) == 59:
+         adv(st)
+      return 0
+      if peek(st) == 43 and peek_at(st, 1) == 43:
+         is_inc = 1
+         store64(st + 16, load64(st + 16) + 2)
+      if peek(st) == 45 and peek_at(st, 1) == 45:
+         is_inc = 2
+         store64(st + 16, load64(st + 16) + 2)
+      if is_inc > 0:
+         emit_load_slot(st, slot)
+         emit_push_imm(st, 1)
+         if is_inc == 1:
+            emit_bin_alu(st, 43)
+         else:
+            emit_bin_alu(st, 45)
+         emit_store_slot(st, slot)
+      skip_ws(st)
+      if peek(st) == 61:
+         adv(st)
+         c_cmp(st)
+         emit_pop(st, 0)
+         emit_pop(st, 1)
+         emit_insn(st, 4177526816)
+      else:
+         emit_pop(st, 0)
       skip_ws(st)
       if peek(st) == 59:
          adv(st)
