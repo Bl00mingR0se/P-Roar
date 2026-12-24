@@ -23,7 +23,7 @@ jobs:
           manifest: build.manifest
           version: latest
 
-      - name: Emit all 25 P-Roar ARM64 ELF64 binaries
+      - name: Emit all 26 P-Roar ARM64 ELF64 binaries
         shell: bash
         run: |
           set -euo pipefail
