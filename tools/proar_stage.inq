@@ -1,0 +1,283 @@
+# P-Roar Core Module: tools/proar_stage.inq
+# License: Apache-2.0
+# Purpose: Sequential URL/manifest stager ("The Stager").
+#          Parses -u:<source>, enforces strict one-file-at-a-time pull-compile-drop
+#          state transitions in a single 64-byte context block (zero heap).
+# Stage-0 Inquisition v1.0 clean.
+
+# --- Stage State Constants ---
+fun stage_state_idle():
+   return 0
+
+fun stage_state_fetching():
+   return 1
+
+fun stage_state_staged():
+   return 2
+
+fun stage_state_compiling():
+   return 3
+
+fun stage_state_chunked():
+   return 4
+
+fun stage_state_dropped():
+   return 5
+
+fun stage_state_error():
+   return 6
+
+# --- URL Source Kind Constants ---
+fun stage_url_none():
+   return 0
+
+fun stage_url_local():
+   return 1
+
+fun stage_url_git():
+   return 2
+
+fun stage_url_http():
+   return 3
+
+# --- Little-Endian u32 Helpers ---
+fun stg_put_u32(buf, off, val):
+   v = val
+   q0 = v / 256
+   store8(buf + off, v - q0 * 256)
+   v = q0
+   q1 = v / 256
+   store8(buf + off + 1, v - q1 * 256)
+   v = q1
+   q2 = v / 256
+   store8(buf + off + 2, v - q2 * 256)
+   v = q2
+   q3 = v / 256
+   store8(buf + off + 3, v - q3 * 256)
+   return 0
+
+fun stg_get_u32(buf, off):
+   b0 = load8(buf + off)
+   b1 = load8(buf + off + 1)
+   b2 = load8(buf + off + 2)
+   b3 = load8(buf + off + 3)
+   return b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+
+# --- Initialize 64-Byte Stage Context Block ---
+# seq_mode: 1 = -s sequential default, 0 = -p parallel opt-in
+fun stage_init(ctx, seq_mode, queue_total):
+   i = 0
+   done = 0
+   cyc done == 0:
+      if i >= 64:
+         done = 1
+      else:
+         store8(ctx + i, 0)
+         i = i + 1
+   stg_put_u32(ctx, 0, 0)
+   stg_put_u32(ctx, 4, seq_mode)
+   stg_put_u32(ctx, 20, queue_total)
+   return 1
+
+# --- Field Getters/Setters ---
+fun stage_get_state(ctx):
+   return stg_get_u32(ctx, 0)
+
+fun stage_get_url_kind(ctx):
+   return stg_get_u32(ctx, 8)
+
+fun stage_get_queue_idx(ctx):
+   return stg_get_u32(ctx, 16)
+
+fun stage_get_dropped(ctx):
+   return stg_get_u32(ctx, 36)
+
+fun stage_set_secure_os(ctx, enabled):
+   stg_put_u32(ctx, 32, enabled)
+   return 1
+
+fun stage_set_active_mod(ctx, mod_id):
+   stg_put_u32(ctx, 12, mod_id)
+   return 1
+
+fun stage_set_bytes(ctx, nbytes):
+   stg_put_u32(ctx, 24, nbytes)
+   return 1
+
+# --- Detect "-u:" Prefix (3 bytes: 45, 117, 58) ---
+fun stage_has_u_prefix(buf, start, end):
+   if end - start < 3:
+      return 0
+   c0 = load8(buf + start)
+   c1 = load8(buf + start + 1)
+   c2 = load8(buf + start + 2)
+   if c0 != 45:
+      return 0
+   if c1 != 117:
+      return 0
+   if c2 != 58:
+      return 0
+   return 1
+
+fun stage_strip_u_prefix(buf, start, end):
+   has = stage_has_u_prefix(buf, start, end)
+   if has == 1:
+      return start + 3
+   return start
+
+# --- Classify URL After Optional "-u:" Prefix ---
+# Returns: 0=none, 1=local, 2=git://, 3=http:// or https://
+fun stage_classify_url(buf, start, end):
+   p = stage_strip_u_prefix(buf, start, end)
+   slen = end - p
+   if slen <= 0:
+      return 0
+   # Check "git://" (6 bytes: 103,105,116,58,47,47)
+   if slen >= 6:
+      g0 = load8(buf + p)
+      g1 = load8(buf + p + 1)
+      g2 = load8(buf + p + 2)
+      g3 = load8(buf + p + 3)
+      g4 = load8(buf + p + 4)
+      g5 = load8(buf + p + 5)
+      if g0 == 103:
+         if g1 == 105:
+            if g2 == 116:
+               if g3 == 58:
+                  if g4 == 47:
+                     if g5 == 47:
+                        return 2
+   # Check "http://" (7 bytes)
+   if slen >= 7:
+      h0 = load8(buf + p)
+      h1 = load8(buf + p + 1)
+      h2 = load8(buf + p + 2)
+      h3 = load8(buf + p + 3)
+      h4 = load8(buf + p + 4)
+      h5 = load8(buf + p + 5)
+      h6 = load8(buf + p + 6)
+      if h0 == 104:
+         if h1 == 116:
+            if h2 == 116:
+               if h3 == 112:
+                  if h4 == 58:
+                     if h5 == 47:
+                        if h6 == 47:
+                           return 3
+   # Check "https://" (8 bytes)
+   if slen >= 8:
+      s0 = load8(buf + p)
+      s1 = load8(buf + p + 1)
+      s2 = load8(buf + p + 2)
+      s3 = load8(buf + p + 3)
+      s4 = load8(buf + p + 4)
+      s5 = load8(buf + p + 5)
+      s6 = load8(buf + p + 6)
+      s7 = load8(buf + p + 7)
+      if s0 == 104:
+         if s1 == 116:
+            if s2 == 116:
+               if s3 == 112:
+                  if s4 == 115:
+                     if s5 == 58:
+                        if s6 == 47:
+                           if s7 == 47:
+                              return 3
+   return 1
+
+fun stage_bind_url(ctx, buf, start, end):
+   kind = stage_classify_url(buf, start, end)
+   stg_put_u32(ctx, 8, kind)
+   return kind
+
+# --- One-File-At-A-Time Manifest Line Cursor ---
+fun stage_skip_newlines(list_buf, list_len, pos):
+   p = pos
+   done = 0
+   cyc done == 0:
+      if p >= list_len:
+         done = 1
+      else:
+         ch = load8(list_buf + p)
+         if ch == 10:
+            p = p + 1
+         else:
+            if ch == 13:
+               p = p + 1
+            else:
+               done = 1
+   return p
+
+fun stage_next_line_end(list_buf, list_len, start):
+   p = start
+   done = 0
+   cyc done == 0:
+      if p >= list_len:
+         done = 1
+      else:
+         ch = load8(list_buf + p)
+         if ch == 10:
+            done = 1
+         else:
+            if ch == 13:
+               done = 1
+            else:
+               p = p + 1
+   return p
+
+fun stage_copy_line(dst, src, start, end):
+   len = end - start
+   i = 0
+   done = 0
+   cyc done == 0:
+      if i >= len:
+         done = 1
+      else:
+         b = load8(src + start + i)
+         store8(dst + i, b)
+         i = i + 1
+   store8(dst + len, 0)
+   return len
+
+# --- Strict State-Machine Transition Gate ---
+# Returns 1 if transition succeeded, 0 on illegal transition (sets last_err=1).
+fun stage_transition(ctx, expected, next_state):
+   cur = stg_get_u32(ctx, 0)
+   if cur != expected:
+      stg_put_u32(ctx, 28, 1)
+      return 0
+   stg_put_u32(ctx, 0, next_state)
+   return 1
+
+# --- Drop Current Temp File & Advance Sequential Cursor ---
+fun stage_drop_current(ctx):
+   cur = stg_get_u32(ctx, 0)
+   ok = 0
+   if cur == 4:
+      ok = 1
+   if cur == 6:
+      ok = 1
+   if ok == 0:
+      stg_put_u32(ctx, 28, 2)
+      return 0
+   stg_put_u32(ctx, 24, 0)
+   idx = stg_get_u32(ctx, 16)
+   drp = stg_get_u32(ctx, 36)
+   stg_put_u32(ctx, 16, idx + 1)
+   stg_put_u32(ctx, 36, drp + 1)
+   stg_put_u32(ctx, 0, 0)
+   return 1
+
+fun stage_is_done(ctx):
+   cur = stg_get_u32(ctx, 0)
+   if cur != 0:
+      return 0
+   idx = stg_get_u32(ctx, 16)
+   tot = stg_get_u32(ctx, 20)
+   if idx >= tot:
+      return 1
+   return 0
+
+fun main():
+   say("PROAR_STAGE CORE READY")
+   return 0
