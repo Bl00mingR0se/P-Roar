@@ -4,7 +4,7 @@
 - tools/aosp.repo holds all target metadata (name, source_uri, branch, source_sha256, cfg_dir).
 - tools/kernel.def holds strictly clean [TARGET: ...] / === [config] === sections and CONFIG_* defs.
 """
-import argparse, hashlib, os, sys
+import argparse, hashlib, os, shutil, sys
 
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_FILE = os.path.join(TOOLS_DIR, "aosp.repo")
@@ -146,6 +146,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo-file", default=REPO_FILE)
     ap.add_argument("--kdef-file", default=KDEF_FILE)
+    ap.add_argument("--cache-dir", default=os.environ.get("HCACHE_DIR", os.path.expanduser("~/proar_hcache")))
     ap.add_argument("--target", default="")
     ap.add_argument("--source", default="")
     ap.add_argument("--branch", default="main")
@@ -160,7 +161,18 @@ def main():
             f.write(BLANK_REPO)
         with open(args.kdef_file, "w", encoding="utf-8") as f:
             f.write(BLANK_KDEF)
-        print("[kernel.def] reset aosp.repo and kernel.def to blank OS-agnostic templates")
+        cache_msg = "cache already empty"
+        if args.cache_dir and os.path.isdir(args.cache_dir):
+            removed = 0
+            for entry in os.listdir(args.cache_dir):
+                ep = os.path.join(args.cache_dir, entry)
+                if os.path.isdir(ep) and not os.path.islink(ep):
+                    shutil.rmtree(ep)
+                else:
+                    os.unlink(ep)
+                removed += 1
+            cache_msg = f"cleared {removed} item(s) from {args.cache_dir}"
+        print(f"[kernel.def] reset aosp.repo and kernel.def to blank OS-agnostic templates ({cache_msg})")
         return 0
 
     entries = read_repos(args.repo_file)
