@@ -1127,6 +1127,9 @@ fun c_atom(st):
          if match_kw(nptr, nlen, "PROPERTY_KEY_MAX"):
             emit_push_imm(st, 32)
             return 0
+         if match_kw(nptr, nlen, "errno"):
+            emit_push_imm(st, 0)
+            return 0
          if match_kw(nptr, nlen, "CONFIG_KMSAN"):
             emit_push_imm(st, 0)
             return 0
@@ -1136,7 +1139,7 @@ fun c_atom(st):
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v9")
+         say("SITE:c_atom:L718:RC13:v10")
          dump_at(st, 13)
          return 0
       if peek(st) == 91:
@@ -1195,7 +1198,24 @@ fun c_atom(st):
                   if foff2 > 0 and foff2 <= 4095:
                      emit_insn(st, 2432696617 | ((foff2 & 4095) << 10))
                else:
-                  mdone = 1
+                  if peek(st) == 40:
+                     adv(st)
+                     emit_push(st, 9)
+                     skip_ws(st)
+                     if peek(st) != 41 and peek(st) != 0:
+                        c_cmp(st)
+                        emit_pop(st, 1)
+                        skip_ws(st)
+                        cyc peek(st) == 44 and load64(st + 136) == 0:
+                           adv(st)
+                           c_cmp(st)
+                           emit_pop(st, 1)
+                           skip_ws(st)
+                     if peek(st) == 41:
+                        adv(st)
+                     emit_pop(st, 9)
+                  else:
+                     mdone = 1
          if peek(st) == 91:
             adv(st)
             emit_push(st, 9)
@@ -1662,7 +1682,23 @@ fun c_stmt(st):
          adv(st)
       nlen = load64(st + 16) - s
       nptr = load64(st + 0) + s
-      if is_c_type_td(st, nptr, nlen) or match_kw(nptr, nlen, "struct") or match_kw(nptr, nlen, "union") or match_kw(nptr, nlen, "enum"):
+      is_ptr_decl = 0
+      ps_save = load64(st + 16)
+      skip_ws(st)
+      if peek(st) == 42:
+         adv(st)
+         skip_ws(st)
+         cyc peek(st) == 42:
+            adv(st)
+            skip_ws(st)
+         if is_alpha(peek(st)):
+            cyc is_alnum(peek(st)):
+               adv(st)
+            skip_ws(st)
+            if peek(st) == 61 or peek(st) == 59 or peek(st) == 44:
+               is_ptr_decl = 1
+      store64(st + 16, ps_save)
+      if is_ptr_decl == 1 or is_c_type_td(st, nptr, nlen) or match_kw(nptr, nlen, "struct") or match_kw(nptr, nlen, "union") or match_kw(nptr, nlen, "enum"):
          if match_kw(nptr, nlen, "struct") or match_kw(nptr, nlen, "union") or match_kw(nptr, nlen, "enum"):
             skip_ws(st)
             cyc is_alnum(peek(st)):
@@ -2309,7 +2345,7 @@ fun c_stmt(st):
          if peek(st) == 59:
             adv(st)
          return 0
-   say("SITE:c_stmt:L1599:RC31:v9")
+   say("SITE:c_stmt:L1599:RC31:v10")
    dump_at(st, 31)
    return 0
 
