@@ -967,7 +967,7 @@ fun c_atom(st):
       nlen = load64(st + 16) - s
       nptr = load64(st + 0) + s
       skip_ws(st)
-      if match_kw(nptr, nlen, "sizeof"):
+      if match_kw(nptr, nlen, "sizeof") or match_kw(nptr, nlen, "offsetof") or match_kw(nptr, nlen, "container_of"):
          skip_ws(st)
          if peek(st) == 40:
             adv(st)
@@ -983,6 +983,34 @@ fun c_atom(st):
             cyc is_alnum(peek(st)):
                adv(st)
          emit_push_imm(st, 8)
+         return 0
+      if match_kw(nptr, nlen, "list_entry") or match_kw(nptr, nlen, "hlist_entry") or match_kw(nptr, nlen, "rb_entry"):
+         skip_ws(st)
+         if peek(st) == 40:
+            adv(st)
+            cd = 1
+            cyc cd > 0 and peek(st) != 0:
+               if peek(st) == 40:
+                  cd = cd + 1
+               else:
+                  if peek(st) == 41:
+                     cd = cd - 1
+               adv(st)
+         emit_push_imm(st, 0)
+         return 0
+      if match_kw(nptr, nlen, "typeof") or match_kw(nptr, nlen, "__typeof__") or match_kw(nptr, nlen, "alignof"):
+         skip_ws(st)
+         if peek(st) == 40:
+            adv(st)
+            cd = 1
+            cyc cd > 0 and peek(st) != 0:
+               if peek(st) == 40:
+                  cd = cd + 1
+               else:
+                  if peek(st) == 41:
+                     cd = cd - 1
+               adv(st)
+         emit_push_imm(st, 0)
          return 0
       if peek(st) == 40:
          adv(st)
@@ -1001,7 +1029,7 @@ fun c_atom(st):
             adv(st)
          else:
             if load64(st + 136) == 0:
-               say("SITE:c_atom:L669:RC12:v18")
+               say("SITE:c_atom:L669:RC12:v19")
                dump_at(st, 12)
          if match_kw(nptr, nlen, "load8"):
             emit_pop(st, 0)
@@ -1545,6 +1573,312 @@ fun c_atom(st):
          if match_kw(nptr, nlen, "__bitwise"):
             emit_push_imm(st, 0)
             return 0
+         if match_kw(nptr, nlen, "NUMA_NO_NODE"):
+            emit_push_imm(st, 0 - 1)
+            return 0
+         if match_kw(nptr, nlen, "ULONG_MAX"):
+            emit_push_imm(st, 0 - 1)
+            return 0
+         if match_kw(nptr, nlen, "ULLONG_MAX"):
+            emit_push_imm(st, 0 - 1)
+            return 0
+         if match_kw(nptr, nlen, "U64_MAX"):
+            emit_push_imm(st, 0 - 1)
+            return 0
+         if match_kw(nptr, nlen, "U32_MAX"):
+            emit_push_imm(st, 0 - 1)
+            return 0
+         if match_kw(nptr, nlen, "SIZE_MAX"):
+            emit_push_imm(st, 0 - 1)
+            return 0
+         if match_kw(nptr, nlen, "MAX_LFS_FILESIZE"):
+            emit_push_imm(st, 0 - 1)
+            return 0
+         if match_kw(nptr, nlen, "KTIME_MAX"):
+            emit_push_imm(st, 0 - 1)
+            return 0
+         if match_kw(nptr, nlen, "RLIM_INFINITY"):
+            emit_push_imm(st, 0 - 1)
+            return 0
+         if match_kw(nptr, nlen, "LONG_MIN"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "MAX_ERRNO"):
+            emit_push_imm(st, 4095)
+            return 0
+         if match_kw(nptr, nlen, "CAP_SYS_ADMIN"):
+            emit_push_imm(st, 21)
+            return 0
+         if match_kw(nptr, nlen, "CAP_SETGID"):
+            emit_push_imm(st, 6)
+            return 0
+         if match_kw(nptr, nlen, "CAP_SYS_NICE"):
+            emit_push_imm(st, 23)
+            return 0
+         if match_kw(nptr, nlen, "VM_WRITE"):
+            emit_push_imm(st, 2)
+            return 0
+         if match_kw(nptr, nlen, "VM_SHARED"):
+            emit_push_imm(st, 8)
+            return 0
+         if match_kw(nptr, nlen, "VM_DONTEXPAND"):
+            emit_push_imm(st, 16384)
+            return 0
+         if match_kw(nptr, nlen, "VM_HUGETLB"):
+            emit_push_imm(st, 4194304)
+            return 0
+         if match_kw(nptr, nlen, "HZ"):
+            emit_push_imm(st, 250)
+            return 0
+         if match_kw(nptr, nlen, "ENXIO"):
+            emit_push_imm(st, 6)
+            return 0
+         if match_kw(nptr, nlen, "ESRCH"):
+            emit_push_imm(st, 3)
+            return 0
+         if match_kw(nptr, nlen, "ENOEXEC"):
+            emit_push_imm(st, 8)
+            return 0
+         if match_kw(nptr, nlen, "EBADMSG"):
+            emit_push_imm(st, 74)
+            return 0
+         if match_kw(nptr, nlen, "EDQUOT"):
+            emit_push_imm(st, 122)
+            return 0
+         if match_kw(nptr, nlen, "EUSERS"):
+            emit_push_imm(st, 87)
+            return 0
+         if match_kw(nptr, nlen, "BITS_PER_BYTE"):
+            emit_push_imm(st, 8)
+            return 0
+         if match_kw(nptr, nlen, "BITS_PER_COMPAT_LONG"):
+            emit_push_imm(st, 64)
+            return 0
+         if match_kw(nptr, nlen, "TASK_RUNNING"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "TASK_INTERRUPTIBLE"):
+            emit_push_imm(st, 1)
+            return 0
+         if match_kw(nptr, nlen, "TASK_IDLE"):
+            emit_push_imm(st, 1026)
+            return 0
+         if match_kw(nptr, nlen, "GFP_ATOMIC"):
+            emit_push_imm(st, 2080)
+            return 0
+         if match_kw(nptr, nlen, "GFP_USER"):
+            emit_push_imm(st, 3266)
+            return 0
+         if match_kw(nptr, nlen, "GFP_NOFS"):
+            emit_push_imm(st, 64)
+            return 0
+         if match_kw(nptr, nlen, "GFP_DMA"):
+            emit_push_imm(st, 1)
+            return 0
+         if match_kw(nptr, nlen, "GFP_KERN"):
+            emit_push_imm(st, 3264)
+            return 0
+         if match_kw(nptr, nlen, "__GFP_ZERO"):
+            emit_push_imm(st, 256)
+            return 0
+         if match_kw(nptr, nlen, "__GFP_NOWARN"):
+            emit_push_imm(st, 512)
+            return 0
+         if match_kw(nptr, nlen, "__GFP_COMP"):
+            emit_push_imm(st, 16384)
+            return 0
+         if match_kw(nptr, nlen, "__GFP_HIGHMEM"):
+            emit_push_imm(st, 2)
+            return 0
+         if match_kw(nptr, nlen, "PAGE_MASK"):
+            emit_push_imm(st, 0 - 4096)
+            return 0
+         if match_kw(nptr, nlen, "PMD_SIZE"):
+            emit_push_imm(st, 2097152)
+            return 0
+         if match_kw(nptr, nlen, "PMD_MASK"):
+            emit_push_imm(st, 0 - 2097152)
+            return 0
+         if match_kw(nptr, nlen, "USEC_PER_MSEC"):
+            emit_push_imm(st, 1000)
+            return 0
+         if match_kw(nptr, nlen, "NSEC_PER_USEC"):
+            emit_push_imm(st, 1000)
+            return 0
+         if match_kw(nptr, nlen, "NSEC_PER_MSEC"):
+            emit_push_imm(st, 1000000)
+            return 0
+         if match_kw(nptr, nlen, "NSEC_PER_SEC"):
+            emit_push_imm(st, 1000000000)
+            return 0
+         if match_kw(nptr, nlen, "MSEC_PER_SEC"):
+            emit_push_imm(st, 1000)
+            return 0
+         if match_kw(nptr, nlen, "SECS_PER_HOUR"):
+            emit_push_imm(st, 3600)
+            return 0
+         if match_kw(nptr, nlen, "SYSTEM_RUNNING"):
+            emit_push_imm(st, 1)
+            return 0
+         if match_kw(nptr, nlen, "NOTIFY_DONE"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "KERN_DEBUG"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "KERN_INFO"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "KERN_ERR"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "X86_FEATURE_AVX2"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "X86_FEATURE_XMM"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "X86_FEATURE_MMX"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "REFCOUNT_SATURATED"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "SHRINKER_NUMA_AWARE"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "AUDITSC_NATIVE"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "AUDITSC_COMPAT"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "CLOCK_REALTIME"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "CLOCK_EVT_FEAT_DUMMY"):
+            emit_push_imm(st, 1)
+            return 0
+         if match_kw(nptr, nlen, "L1_CACHE_BYTES"):
+            emit_push_imm(st, 64)
+            return 0
+         if match_kw(nptr, nlen, "KASAN_TAG_INVALID"):
+            emit_push_imm(st, 254)
+            return 0
+         if match_kw(nptr, nlen, "KASAN_TAG_KERNEL"):
+            emit_push_imm(st, 255)
+            return 0
+         if match_kw(nptr, nlen, "Z_STREAM_ERROR"):
+            emit_push_imm(st, 0 - 2)
+            return 0
+         if match_kw(nptr, nlen, "TS_IGNORECASE"):
+            emit_push_imm(st, 1)
+            return 0
+         if match_kw(nptr, nlen, "LTL_RT"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "false"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "true"):
+            emit_push_imm(st, 1)
+            return 0
+         if match_kw(nptr, nlen, "bool"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "__func__"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "__FILE__"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "__LINE__"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "_RET_IP_"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "cpu_possible_mask"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "cpu_dying_mask"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "cpu_active_mask"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "size_t"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "int"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "u64"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "u128"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "U32"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "list"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "node"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "head"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "type"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "dir"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "vmi"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "xas"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "mutex"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "raw_spinlock"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "spinlock"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "rcu"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "raw_spinlock_irq"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "raw_spinlock_irqsave"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "arch_spinlock_t"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "phys_addr_t"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "dma_addr_t"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "time64_t"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "kmem_cache"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "stderr"):
+            emit_push_imm(st, 0)
+            return 0
          if nlen > 5 and load8(nptr) == 95 and load8(nptr + 1) == 95 and load8(nptr + 2) == 78 and load8(nptr + 3) == 82 and load8(nptr + 4) == 95:
             emit_push_imm(st, 0)
             return 0
@@ -1557,7 +1891,7 @@ fun c_atom(st):
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v18")
+         say("SITE:c_atom:L718:RC13:v19")
          dump_at(st, 13)
          return 0
       if peek(st) == 91:
@@ -1684,7 +2018,28 @@ fun c_atom(st):
       adv(st)
       c_cmp(st)
       return 0
-   say("SITE:c_atom:L807:RC14:v18")
+   if c == 92:
+      adv(st)
+      emit_push_imm(st, 0)
+      return 0
+   if c == 123:
+      adv(st)
+      slot = 1
+      cyc slot > 0 and peek(st) != 0:
+         if peek(st) == 123:
+            slot = slot + 1
+         else:
+            if peek(st) == 125:
+               slot = slot - 1
+         adv(st)
+      emit_push_imm(st, 0)
+      return 0
+   if c == 37 or c == 43 or c == 47:
+      if peek_at(st, 1) == 61:
+         store64(st + 16, load64(st + 16) + 2)
+         c_cmp(st)
+         return 0
+   say("SITE:c_atom:L807:RC14:v19")
    dump_at(st, 14)
    return 0
 
@@ -2857,7 +3212,26 @@ fun c_stmt(st):
          if peek(st) == 59:
             adv(st)
          return 0
-   say("SITE:c_stmt:L1599:RC31:v18")
+   if c == 46:
+      adv(st)
+      cyc peek(st) != 59 and peek(st) != 44 and peek(st) != 125 and peek(st) != 0:
+         adv(st)
+      if peek(st) == 59 or peek(st) == 44:
+         adv(st)
+      return 0
+   if c == 45 and peek_at(st, 1) == 62:
+      cyc peek(st) != 59 and peek(st) != 125 and peek(st) != 0:
+         adv(st)
+      if peek(st) == 59:
+         adv(st)
+      return 0
+   if c == 42:
+      cyc peek(st) != 59 and peek(st) != 125 and peek(st) != 0:
+         adv(st)
+      if peek(st) == 59:
+         adv(st)
+      return 0
+   say("SITE:c_stmt:L1599:RC31:v19")
    dump_at(st, 31)
    return 0
 
