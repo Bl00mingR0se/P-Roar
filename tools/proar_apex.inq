@@ -1,8 +1,8 @@
 # P-Roar .ptool Module: tools/proar_apex.inq (mod_id = 512)
 # License: Apache-2.0
-# Purpose: Android APEX container descriptor & layout validator (Microdroid/AOSP).
+# Purpose: Android APEX container framing, apex_manifest.pb emitter & payload validator.
 # Tracks required entries (apex_manifest.pb, apex_payload.img, apex_pubkey)
-# using a single bitmask with zero heap allocation.
+# with zero heap allocation; Stage-0 Inquisition v1.0 clean.
 
 fun mod_id_apex():
    return 512
@@ -24,7 +24,7 @@ fun apex_required_mask():
    # manifest (1) + payload (2) + pubkey (4) = 7
    return 7
 
-# --- Pure Integer Bit Helper ---
+# --- Pure Integer Bit Helpers ---
 fun is_odd(v):
    q = v / 2
    rem = v - q * 2
@@ -76,6 +76,78 @@ fun apex_page_pad(cur_off):
       return 0
    return 4096 - rem
 
+# --- Zero-Fill Padding Bytes Up to 4096-Byte Page Boundary ---
+fun apex_write_page_pad(buf, off, cap):
+   pad = apex_page_pad(off)
+   if off + pad > cap:
+      return 0
+   i = 0
+   done = 0
+   cyc done == 0:
+      if i >= pad:
+         done = 1
+      else:
+         store8(buf + off + i, 0)
+         i = i + 1
+   return off + pad
+
+# --- Base-128 Protobuf Varint Writer (Zero Modulo) ---
+fun apex_write_varint(buf, off, cap, val):
+   v = val
+   p = off
+   done = 0
+   cyc done == 0:
+      if p >= cap:
+         return 0
+      q = v / 128
+      b = v - q * 128
+      if q > 0:
+         store8(buf + p, b + 128)
+         p = p + 1
+         v = q
+      else:
+         store8(buf + p, b)
+         p = p + 1
+         done = 1
+   return p
+
+# --- Encode Protobuf Varint Field (wire type 0) ---
+fun apex_write_pb_varint_field(buf, off, cap, field_num, val):
+   tag = field_num * 8
+   p = apex_write_varint(buf, off, cap, tag)
+   if p == 0:
+      return 0
+   return apex_write_varint(buf, p, cap, val)
+
+# --- Encode Protobuf Length-Delimited String Field (wire type 2) ---
+fun apex_write_pb_string(buf, off, cap, field_num, s_buf, s_len):
+   tag = field_num * 8 + 2
+   p = apex_write_varint(buf, off, cap, tag)
+   if p == 0:
+      return 0
+   p = apex_write_varint(buf, p, cap, s_len)
+   if p == 0:
+      return 0
+   if p + s_len > cap:
+      return 0
+   i = 0
+   done = 0
+   cyc done == 0:
+      if i >= s_len:
+         done = 1
+      else:
+         b = load8(s_buf + i)
+         store8(buf + p + i, b)
+         i = i + 1
+   return p + s_len
+
+# --- Emit Minimal Binary apex_manifest.pb (name = field 1, version = field 2) ---
+fun apex_write_manifest_pb(buf, off, cap, name_buf, name_len, ver_code):
+   p = apex_write_pb_string(buf, off, cap, 1, name_buf, name_len)
+   if p == 0:
+      return 0
+   return apex_write_pb_varint_field(buf, p, cap, 2, ver_code)
+
 # --- Simple ASCII Prefix Match for "apex_" (5 bytes) ---
 fun is_apex_entry_prefix(buf, start, end):
    if end - start < 5:
@@ -93,7 +165,7 @@ fun is_apex_entry_prefix(buf, start, end):
                   return 1
    return 0
 
-# --- Check APEX Payload Magic (ext4 superblock 0xEF53 at offset 1080) ---
+# --- Check APEX Payload Magic: ext4 superblock 0xEF53 at offset 1080 ---
 fun is_ext4_payload(buf, len):
    if len < 1082:
       return 0
@@ -102,6 +174,31 @@ fun is_ext4_payload(buf, len):
    if m0 == 83:
       if m1 == 239:
          return 1
+   return 0
+
+# --- Check APEX Payload Magic: EROFS superblock 0xE0F5E1E2 at offset 1024 ---
+fun is_erofs_payload(buf, len):
+   if len < 1028:
+      return 0
+   m0 = load8(buf + 1024)
+   m1 = load8(buf + 1025)
+   m2 = load8(buf + 1026)
+   m3 = load8(buf + 1027)
+   if m0 == 226:
+      if m1 == 225:
+         if m2 == 245:
+            if m3 == 224:
+               return 1
+   return 0
+
+# --- Detect APEX Payload Filesystem: 1=ext4, 2=erofs, 0=unknown ---
+fun apex_detect_payload_fs(buf, len):
+   ext_ok = is_ext4_payload(buf, len)
+   if ext_ok == 1:
+      return 1
+   erofs_ok = is_erofs_payload(buf, len)
+   if erofs_ok == 1:
+      return 2
    return 0
 
 fun main():
