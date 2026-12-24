@@ -1459,7 +1459,8 @@ fun exec_single_edge(arena, eidx):
    expand_vars_v4(cmd_out, rp + 32, arena, ep, 1022)
    if hcache_cfg_ok(arena, eidx, tok_p) == 0:
       syscall(64, 1, "[skip:cfg] ", 11)
-      say(ep)
+      syscall(64, 1, ep, c_strlen(ep))
+      say("")
       store64(state + 24, load64(state + 24) + 1)
       return 0
    hval = fnv1a_32(cmd_out)
@@ -1735,7 +1736,9 @@ fun run_dag_build(path, arena, req_jobs, keep_going):
                slot_p = slots + fs * 64
                if hcache_cfg_ok(arena, eidx, work + 3840) == 0:
                   syscall(64, 1, "[skip:cfg] ", 11)
-                  say(etab + eidx * 1024)
+                  sep = etab + eidx * 1024
+                  syscall(64, 1, sep, c_strlen(sep))
+                  say("")
                   store64(state + 24, load64(state + 24) + 1)
                   spid = 0
                else:
