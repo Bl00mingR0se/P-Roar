@@ -1,6 +1,11 @@
-# P-Roar .ptool Module: tools/proar_dex.inq (mod_id = 8)
+# P-Roar .ptool Module: tools/proar_dex.inq (mod_id = 8) - CORE BATCH 2
 # License: Apache-2.0
-# Purpose: Android DEX 035 header writer, magic validator & checksum/layout skeleton.
+# Includes:
+#   - DEX 035 112-byte header writer/validator
+#   - Real Adler-32 checksum over bytes [12..file_size) (zero modulo operator)
+#   - Real ULEB128 encoder & decoder
+#   - string_ids / string_data_item / map_list section emitters
+#   - Core JVM -> DEX 035 opcode mapper + code_item header writer
 # Zero heap allocation; pure Stage-0 .inq.
 
 fun mod_id_dex():
@@ -12,6 +17,11 @@ fun dex_header_size():
 fun dex_endian_constant():
    # 0x12345678
    return 305419896
+
+# --- Pure Integer Modulo Helper (Zero % operator dependency) ---
+fun mod_u(val, m):
+   q = val / m
+   return val - q * m
 
 # --- Little-Endian Writers/Readers ---
 fun write_u16_le(buf, off, val):
@@ -52,7 +62,7 @@ fun dex_zero_hdr(buf, cap):
          i = i + 1
    return 112
 
-# --- Check DEX 035 Magic: "dex\n035\0" (100,101,120,10,48,51,53,0) ---
+# --- Check DEX 035 Magic: "dex\n035\0" ---
 fun is_dex035_magic(buf, len):
    if len < 112:
       return 0
@@ -80,7 +90,6 @@ fun dex_write_header(buf, cap, file_size, map_off):
    z = dex_zero_hdr(buf, cap)
    if z == 0:
       return 0
-   # magic "dex\n035\0"
    store8(buf, 100)
    store8(buf + 1, 101)
    store8(buf + 2, 120)
@@ -89,22 +98,214 @@ fun dex_write_header(buf, cap, file_size, map_off):
    store8(buf + 5, 51)
    store8(buf + 6, 53)
    store8(buf + 7, 0)
-   # file_size at 32, header_size=112 at 36, endian_tag at 40, map_off at 52
    write_u32_le(buf, 32, file_size)
    write_u32_le(buf, 36, 112)
    write_u32_le(buf, 40, 305419896)
    write_u32_le(buf, 52, map_off)
    return 112
 
-# --- Read file_size Field From DEX Header ---
+# --- Section Header Setters (DEX 035 Header Offsets) ---
+fun dex_set_string_ids_hdr(buf, count, off):
+   write_u32_le(buf, 56, count)
+   write_u32_le(buf, 60, off)
+   return 0
+
+fun dex_set_type_ids_hdr(buf, count, off):
+   write_u32_le(buf, 64, count)
+   write_u32_le(buf, 68, off)
+   return 0
+
+fun dex_set_proto_ids_hdr(buf, count, off):
+   write_u32_le(buf, 72, count)
+   write_u32_le(buf, 76, off)
+   return 0
+
+fun dex_set_method_ids_hdr(buf, count, off):
+   write_u32_le(buf, 88, count)
+   write_u32_le(buf, 92, off)
+   return 0
+
+fun dex_set_class_defs_hdr(buf, count, off):
+   write_u32_le(buf, 96, count)
+   write_u32_le(buf, 100, off)
+   return 0
+
+# --- Real Adler-32 Checksum (MOD 65521, Over Bytes [start..end)) ---
+fun dex_adler32(buf, start, end):
+   s1 = 1
+   s2 = 0
+   pos = start
+   done = 0
+   cyc done == 0:
+      if pos >= end:
+         done = 1
+      else:
+         b = load8(buf + pos)
+         s1 = mod_u(s1 + b, 65521)
+         s2 = mod_u(s2 + s1, 65521)
+         pos = pos + 1
+   return s2 * 65536 + s1
+
+# Compute and stamp Adler-32 checksum over [12..file_size) into header [8..11]
+fun dex_stamp_checksum(buf, file_size):
+   if file_size < 112:
+      return 0
+   csum = dex_adler32(buf, 12, file_size)
+   write_u32_le(buf, 8, csum)
+   return csum
+
+# --- Real ULEB128 Encoder (Up to 5 Bytes, Non-Negative 32-Bit Values) ---
+# Returns number of bytes written at buf + off.
+fun uleb128_encode(buf, off, val):
+   v = val
+   n = 0
+   done = 0
+   cyc done == 0:
+      next_v = v / 128
+      byte_val = v - next_v * 128
+      if next_v > 0:
+         byte_val = byte_val + 128
+      store8(buf + off + n, byte_val)
+      n = n + 1
+      v = next_v
+      if v == 0:
+         done = 1
+   return n
+
+# Decode ULEB128 integer value starting at buf + off
+fun uleb128_decode_val(buf, off, max_len):
+   result = 0
+   mult = 1
+   pos = off
+   done = 0
+   cyc done == 0:
+      if pos >= max_len:
+         done = 1
+      else:
+         b = load8(buf + pos)
+         pos = pos + 1
+         if b >= 128:
+            low = b - 128
+            result = result + low * mult
+            mult = mult * 128
+         else:
+            result = result + b * mult
+            done = 1
+   return result
+
+# Return byte count consumed by ULEB128 starting at buf + off
+fun uleb128_decode_len(buf, off, max_len):
+   pos = off
+   done = 0
+   cyc done == 0:
+      if pos >= max_len:
+         return pos - off
+      b = load8(buf + pos)
+      pos = pos + 1
+      if b < 128:
+         done = 1
+   return pos - off
+
+# --- Write One string_data_item (ULEB128 utf16_size + raw bytes + NUL) ---
+# Returns next byte offset after NUL terminator, or 0 if buffer too small.
+fun dex_write_string_data(buf, cap, off, src):
+   # Caller passes length via separate helper; here we scan src until NUL
+   slen = 0
+   sd = 0
+   cyc sd == 0:
+      ch = load8(src + slen)
+      if ch == 0:
+         sd = 1
+      else:
+         slen = slen + 1
+   if off + slen + 6 > cap:
+      return 0
+   ul = uleb128_encode(buf, off, slen)
+   pos = off + ul
+   i = 0
+   cd = 0
+   cyc cd == 0:
+      if i >= slen:
+         cd = 1
+      else:
+         cb = load8(src + i)
+         store8(buf + pos + i, cb)
+         i = i + 1
+   store8(buf + pos + slen, 0)
+   return pos + slen + 1
+
+# --- DEX map_list Emitters ---
+# Each map_item is 12 bytes: type u16, unused u16, size u32, offset u32
+fun dex_write_map_list_hdr(buf, off, count):
+   write_u32_le(buf, off, count)
+   return off + 4
+
+fun dex_write_map_item(buf, off, item_type, item_size):
+   write_u16_le(buf, off, item_type)
+   write_u16_le(buf, off + 2, 0)
+   write_u32_le(buf, off + 4, item_size)
+   return off
+
+fun dex_set_map_item_off(buf, item_off, sec_off):
+   write_u32_le(buf, item_off + 8, sec_off)
+   return item_off + 12
+
+# --- Minimal Dalvik code_item Header Writer (16 bytes) ---
+fun dex_write_code_item_hdr(buf, off, regs, ins):
+   write_u16_le(buf, off, regs)
+   write_u16_le(buf, off + 2, ins)
+   write_u16_le(buf, off + 4, 0)
+   write_u16_le(buf, off + 6, 0)
+   write_u32_le(buf, off + 8, 0)
+   return off
+
+fun dex_set_code_insns_len(buf, item_off, insns_units):
+   write_u32_le(buf, item_off + 12, insns_units)
+   return item_off + 16
+
+# --- Core JVM Bytecode -> DEX 035 Opcode Mapper ---
+# Returns DEX opcode (0..255) for supported core stack ops, or 0 - 1 if unmapped.
+fun jvm_to_dex_op(jvm_op):
+   # nop (0x00 -> 0x00)
+   if jvm_op == 0:
+      return 0
+   # iconst_0..iconst_5 (0x03..0x08 -> const/4 = 0x12 / 18)
+   if jvm_op >= 3:
+      if jvm_op <= 8:
+         return 18
+   # iadd (0x60/96 -> add-int = 0x90/144)
+   if jvm_op == 96:
+      return 144
+   # isub (0x64/100 -> sub-int = 0x91/145)
+   if jvm_op == 100:
+      return 145
+   # imul (0x68/104 -> mul-int = 0x92/146)
+   if jvm_op == 104:
+      return 146
+   # idiv (0x6c/108 -> div-int = 0x93/147)
+   if jvm_op == 108:
+      return 147
+   # goto (0xa7/167 -> goto = 0x28/40)
+   if jvm_op == 167:
+      return 40
+   # ireturn (0xac/172 -> return = 0x0f/15)
+   if jvm_op == 172:
+      return 15
+   # areturn (0xb0/176 -> return-object = 0x11/17)
+   if jvm_op == 176:
+      return 17
+   # return (0xb1/177 -> return-void = 0x0e/14)
+   if jvm_op == 177:
+      return 14
+   return 0 - 1
+
+# --- Read file_size & Bounds Check ---
 fun dex_get_file_size(buf, len):
    ok = is_dex035_magic(buf, len)
    if ok == 0:
       return 0
    return read_u32_le(buf, 32)
 
-# --- Adler32-Style Header Checksum Bounds Stub (offsets 12..len) ---
-# Returns 1 when file_size >= 112 and <= buf len.
 fun dex_check_bounds(buf, len):
    fs = dex_get_file_size(buf, len)
    if fs < 112:
@@ -113,6 +314,96 @@ fun dex_check_bounds(buf, len):
       return 0
    return 1
 
+# =====================================================================
+# CORE BATCH 2: DEX 035 Type / Proto / Field / Method / Class Emitters
+# =====================================================================
+
+# --- 4-Byte type_id_item (descriptor_idx u32) ---
+fun dex_write_type_id(buf, off, desc_idx):
+   write_u32_le(buf, off, desc_idx)
+   return off + 4
+
+# --- 12-Byte proto_id_item (shorty_idx, return_type_idx, parameters_off) ---
+fun dex_write_proto_id(buf, off, shorty_idx, ret_type_idx, params_off):
+   write_u32_le(buf, off, shorty_idx)
+   write_u32_le(buf, off + 4, ret_type_idx)
+   write_u32_le(buf, off + 8, params_off)
+   return off + 12
+
+# --- 8-Byte field_id_item (class_idx u16, type_idx u16, name_idx u32) ---
+fun dex_write_field_id(buf, off, class_idx, type_idx, name_idx):
+   write_u16_le(buf, off, class_idx)
+   write_u16_le(buf, off + 2, type_idx)
+   write_u32_le(buf, off + 4, name_idx)
+   return off + 8
+
+# --- 8-Byte method_id_item (class_idx u16, proto_idx u16, name_idx u32) ---
+fun dex_write_method_id(buf, off, class_idx, proto_idx, name_idx):
+   write_u16_le(buf, off, class_idx)
+   write_u16_le(buf, off + 2, proto_idx)
+   write_u32_le(buf, off + 4, name_idx)
+   return off + 8
+
+# --- 32-Byte class_def_item ---
+# Sets NO_INDEX (0xFFFFFFFF) for source_file_idx safely via two u16 writes (65535).
+fun dex_write_class_def(buf, off, class_idx, access_flags, super_idx, data_off):
+   i = 0
+   done = 0
+   cyc done == 0:
+      if i >= 32:
+         done = 1
+      else:
+         store8(buf + off + i, 0)
+         i = i + 1
+   write_u32_le(buf, off, class_idx)
+   write_u32_le(buf, off + 4, access_flags)
+   write_u32_le(buf, off + 8, super_idx)
+   # source_file_idx = NO_INDEX (0xFFFFFFFF) at off+16
+   write_u16_le(buf, off + 16, 65535)
+   write_u16_le(buf, off + 18, 65535)
+   # class_data_off at off+24
+   write_u32_le(buf, off + 24, data_off)
+   return off + 32
+
+# --- class_data_item Header (4 ULEB128 Counts) ---
+fun dex_write_class_data_hdr(buf, off, sfields, ifields, dmethods, vmethods):
+   n0 = uleb128_encode(buf, off, sfields)
+   p = off + n0
+   n1 = uleb128_encode(buf, p, ifields)
+   p = p + n1
+   n2 = uleb128_encode(buf, p, dmethods)
+   p = p + n2
+   n3 = uleb128_encode(buf, p, vmethods)
+   return p + n3
+
+# --- encoded_method Entry (3 ULEB128 Values) ---
+fun dex_write_encoded_method(buf, off, method_idx_diff, access_flags, code_off):
+   n0 = uleb128_encode(buf, off, method_idx_diff)
+   p = off + n0
+   n1 = uleb128_encode(buf, p, access_flags)
+   p = p + n1
+   n2 = uleb128_encode(buf, p, code_off)
+   return p + n2
+
+# --- Concrete Dalvik 16-Bit Code Unit Emitters ---
+fun dex_write_insn_return_void(buf, off):
+   store8(buf + off, 14)
+   store8(buf + off + 1, 0)
+   return off + 2
+
+fun dex_write_insn_const4(buf, off, reg, val_nib):
+   # format 11n: op=0x12 (18), byte1=(val_nib << 4) | (reg & 0xF)
+   r = mod_u(reg, 16)
+   v = mod_u(val_nib, 16)
+   store8(buf + off, 18)
+   store8(buf + off + 1, v * 16 + r)
+   return off + 2
+
+fun dex_write_insn_return(buf, off, reg):
+   store8(buf + off, 15)
+   store8(buf + off + 1, mod_u(reg, 256))
+   return off + 2
+
 fun main():
-   say("PROAR_DEX PTOOL_8 (DEX035) READY")
+   say("PROAR_DEX PTOOL_8 CORE_2 READY")
    return 0
