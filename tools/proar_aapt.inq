@@ -1,7 +1,8 @@
-# P-Roar Core Group 3 (4/4): tools/proar_aapt.inq
+# P-Roar Core Group 3 (4/4): tools/proar_aapt.inq - CORE BATCH 1
 # License: Apache-2.0
 # Purpose: Android binary resource chunk (ResChunk_header, ResTable_header,
-#          ResStringPool_header, ResTable_package, Res_value) emitter/validator
+#          ResStringPool_header + full UTF-8 string pool builder,
+#          ResTable_package, ResTable_typeSpec, ResTable_type, Res_value)
 #          & split-16-bit resource ID packer (0xPPTTNNNN).
 # Zero heap allocation; Stage-0 Inquisition v1.0 clean.
 
@@ -95,6 +96,108 @@ fun aapt_write_string_pool_hdr(buf, off, total_size, str_count, str_start):
    write_u32_le(buf, off + 24, 0)
    return off + 28
 
+# --- Write AAPT UTF-8 Pool Length Prefix (1B if < 128, 2B high-bit if >= 128) ---
+fun aapt_write_utf8_len(buf, off, slen):
+   if slen < 128:
+      store8(buf + off, slen)
+      return off + 1
+   hi = slen / 256
+   lo = slen - hi * 256
+   store8(buf + off, hi + 128)
+   store8(buf + off + 1, lo)
+   return off + 2
+
+# --- Emit One UTF-8 String Pool Entry: [u16_len][u8_len][bytes][0x00] ---
+fun aapt_write_utf8_pool_str(buf, off, src, src_len):
+   p = aapt_write_utf8_len(buf, off, src_len)
+   p = aapt_write_utf8_len(buf, p, src_len)
+   i = 0
+   done = 0
+   cyc done == 0:
+      if i >= src_len:
+         done = 1
+      else:
+         b = load8(src + i)
+         store8(buf + p + i, b)
+         i = i + 1
+   p = p + src_len
+   store8(buf + p, 0)
+   return p + 1
+
+# --- Build Complete ResStringPool Chunk (Header + Offsets + Aligned UTF-8 Data) ---
+fun aapt_build_string_pool(buf, off, offsets_buf, str_count, data_buf, data_len):
+   strings_start = 28 + str_count * 4
+   raw_total = strings_start + data_len
+   total_size = aapt_align4(raw_total)
+   aapt_write_string_pool_hdr(buf, off, total_size, str_count, strings_start)
+   # Copy u32 offset table (4 bytes per string)
+   tbl_bytes = str_count * 4
+   i = 0
+   d1 = 0
+   cyc d1 == 0:
+      if i >= tbl_bytes:
+         d1 = 1
+      else:
+         b = load8(offsets_buf + i)
+         store8(buf + off + 28 + i, b)
+         i = i + 1
+   # Copy UTF-8 string bytes
+   p = off + strings_start
+   j = 0
+   d2 = 0
+   cyc d2 == 0:
+      if j >= data_len:
+         d2 = 1
+      else:
+         b = load8(data_buf + j)
+         store8(buf + p + j, b)
+         j = j + 1
+   # Zero-pad to 4-byte chunk boundary
+   pad = total_size - raw_total
+   k = 0
+   d3 = 0
+   cyc d3 == 0:
+      if k >= pad:
+         d3 = 1
+      else:
+         store8(buf + p + data_len + k, 0)
+         k = k + 1
+   return off + total_size
+
+# --- Write 16-Byte ResTable_typeSpec Header (type=0x0202) ---
+fun aapt_write_type_spec(buf, off, type_id, entry_count):
+   total = 16 + entry_count * 4
+   write_u16_le(buf, off, 514)
+   write_u16_le(buf, off + 2, 16)
+   write_u32_le(buf, off + 4, total)
+   store8(buf + off + 8, type_id)
+   store8(buf + off + 9, 0)
+   write_u16_le(buf, off + 10, 0)
+   write_u32_le(buf, off + 12, entry_count)
+   return off + 16
+
+# --- Write ResTable_type Header (type=0x0201) With Zeroed ResTable_config ---
+fun aapt_write_type_hdr(buf, off, type_id, entry_count, entries_start, cfg_size):
+   hdr_size = 20 + cfg_size
+   i = 0
+   done = 0
+   cyc done == 0:
+      if i >= hdr_size:
+         done = 1
+      else:
+         store8(buf + off + i, 0)
+         i = i + 1
+   write_u16_le(buf, off, 513)
+   write_u16_le(buf, off + 2, hdr_size)
+   store8(buf + off + 8, type_id)
+   store8(buf + off + 9, 0)
+   write_u16_le(buf, off + 10, 0)
+   write_u32_le(buf, off + 12, entry_count)
+   write_u32_le(buf, off + 16, entries_start)
+   # ResTable_config.size at off+20
+   write_u32_le(buf, off + 20, cfg_size)
+   return off + hdr_size
+
 # --- Write 288-Byte ResTable_package Header Stub (Zero-Filled + UTF-16LE Name) ---
 fun aapt_write_package_hdr(buf, off, total_size, pkg_id, name_buf, name_len):
    i = 0
@@ -151,5 +254,5 @@ fun aapt_resid_lo(entry_id):
    return entry_id
 
 fun main():
-   say("PROAR_AAPT CORE READY")
+   say("PROAR_AAPT CORE_1 READY")
    return 0
