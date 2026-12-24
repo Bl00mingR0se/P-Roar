@@ -888,6 +888,8 @@ fun parse_manifest_line(lbuf, llen, arena):
                store64(state + 80, ev_cnt + 1)
             if str_eq(vname, "dyndep") == 1:
                store64(etab + cur_edge * 1024 + 968, 1)
+            if str_eq(vname, "cfg") == 1:
+               copy_cstr(arena + 3232256 + cur_edge * 128, lbuf + vp, 126)
             return 0
       # Rule indented property
       if cur_rule >= 0 and cur_rule < 256:
@@ -933,6 +935,7 @@ fun parse_manifest_line(lbuf, llen, arena):
       store64(ep + 952, 0)
       store64(ep + 960, ecnt)
       store64(ep + 968, 0)
+      store8(arena + 3232256 + ecnt * 128, 0)
       p = 6
       cyc p < llen and load8(lbuf + p) == 32:
          p = p + 1
@@ -1135,6 +1138,10 @@ fun topo_sort_dag(arena):
    state = arena + 283776
    etab = arena + 1048576
    order = arena + 3145728
+   hc_var = var_find_in(arena + 152704, load64(state + 32), "hcache")
+   store64(arena + 3232000 + 32, 0)
+   if hc_var != 0:
+      hcache_open_mmap(arena, hc_var)
    tmp = arena + 284032 + 3840
    ecnt = load64(state + 88)
    i = 0
@@ -1297,6 +1304,136 @@ fun write_rsp_for_edge(arena, rp, ep, rsp_p):
       write_text_file(rsp_p, ep + 256)
    return 0
 
+# HCID v2 bucket state at arena + 3232000 (+0 ptr, +8 cnt, +16 sz, +24 str_off, +32 loaded)
+# Per-edge cfg gate table at arena + 3232256 (2048 * 128 B = 262144 B; ends at 3494400 < 4194304)
+fun hc_rd_u32(p):
+   return load8(p) | (load8(p + 1) << 8) | (load8(p + 2) << 16) | (load8(p + 3) << 24)
+
+fun hc_cmp_n(a, alen, b, blen):
+   mlen = alen
+   if blen < mlen:
+      mlen = blen
+   i = 0
+   cyc i < mlen:
+      ca = load8(a + i)
+      cb = load8(b + i)
+      if ca != cb:
+         if ca < cb:
+            return 0 - 1
+         return 1
+      i = i + 1
+   if alen < blen:
+      return 0 - 1
+   if alen > blen:
+      return 1
+   return 0
+
+fun hcache_close_mmap(arena):
+   hc = arena + 3232000
+   if load64(hc + 32) == 1:
+      ptr = load64(hc)
+      sz = load64(hc + 16)
+      if ptr > 0 and sz > 0:
+         syscall(215, ptr, sz)
+   store64(hc, 0)
+   store64(hc + 8, 0)
+   store64(hc + 16, 0)
+   store64(hc + 24, 0)
+   store64(hc + 32, 0)
+   return 0
+
+fun hcache_open_mmap(arena, path):
+   hcache_close_mmap(arena)
+   if path == 0 or load8(path) == 0:
+      return 0
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      return 0
+   sz = syscall(62, fd, 0, 2)
+   if sz >= 2064:
+      ptr = syscall(222, 0, sz, 1, 2, fd, 0)
+      if ptr > 0 and hc_rd_u32(ptr) == 1145652040 and hc_rd_u32(ptr + 4) == 2:
+         cnt = hc_rd_u32(ptr + 8)
+         soff = hc_rd_u32(ptr + 12)
+         if 2064 + cnt * 16 <= soff and soff <= sz:
+            hc = arena + 3232000
+            store64(hc, ptr)
+            store64(hc + 8, cnt)
+            store64(hc + 16, sz)
+            store64(hc + 24, soff)
+            store64(hc + 32, 1)
+            syscall(57, fd)
+            return 1
+      if ptr > 0:
+         syscall(215, ptr, sz)
+   syscall(57, fd)
+   return 0
+
+fun hcache_find_ep(arena, nptr, nlen):
+   if nlen <= 0:
+      return 0
+   hc = arena + 3232000
+   if load64(hc + 32) == 0:
+      return 0
+   hp = load64(hc)
+   hcnt = load64(hc + 8)
+   hsz = load64(hc + 16)
+   str_off = load64(hc + 24)
+   c0 = load8(nptr)
+   bp = hp + 16 + c0 * 8
+   bstart = hc_rd_u32(bp)
+   bcnt = hc_rd_u32(bp + 4)
+   if bcnt == 0:
+      return 0
+   lo = 0
+   hi = bcnt - 1
+   cyc lo <= hi:
+      mid = (lo + hi) >> 1
+      idx = bstart + mid
+      if idx >= hcnt:
+         return 0
+      ep = hp + 2064 + idx * 16
+      eoff = hc_rd_u32(ep)
+      elen = hc_rd_u32(ep + 4)
+      if str_off + eoff + elen > hsz:
+         return 0
+      cv = hc_cmp_n(hp + str_off + eoff, elen, nptr, nlen)
+      if cv == 0:
+         return ep
+      if cv < 0:
+         lo = mid + 1
+      else:
+         if mid == 0:
+            return 0
+         hi = mid - 1
+   return 0
+
+fun hcache_cfg_ok(arena, eidx, tok_p):
+   hc = arena + 3232000
+   if load64(hc + 32) == 0:
+      return 1
+   cg = arena + 3232256 + eidx * 128
+   if load8(cg) == 0:
+      return 1
+   i = 0
+   cyc load8(cg + i) != 0:
+      cyc load8(cg + i) == 32:
+         i = i + 1
+      if load8(cg + i) == 0:
+         return 1
+      ti = 0
+      cyc load8(cg + i) != 0 and load8(cg + i) != 32 and ti < 126:
+         store8(tok_p + ti, load8(cg + i))
+         ti = ti + 1
+         i = i + 1
+      store8(tok_p + ti, 0)
+      ep = hcache_find_ep(arena, tok_p, ti)
+      if ep == 0:
+         return 0
+      if load64(ep + 8) == 0:
+         return 0
+   return 1
+
 fun exec_single_edge(arena, eidx):
    state = arena + 283776
    rtab = arena + 21632
@@ -1320,6 +1457,11 @@ fun exec_single_edge(arena, eidx):
    cur_h = work + 6912
    rsp_p = work + 4864
    expand_vars_v4(cmd_out, rp + 32, arena, ep, 1022)
+   if hcache_cfg_ok(arena, eidx, tok_p) == 0:
+      syscall(64, 1, "[skip:cfg] ", 11)
+      say(ep)
+      store64(state + 24, load64(state + 24) + 1)
+      return 0
    hval = fnv1a_32(cmd_out)
    fmt_hex32(cur_h, hval)
    t_mt = file_mtime_sec(ep, statbuf)
@@ -1591,7 +1733,13 @@ fun run_dag_build(path, arena, req_jobs, keep_going):
                cyc fs < eff_j and load64(slots + fs * 64) != 0:
                   fs = fs + 1
                slot_p = slots + fs * 64
-               spid = prep_and_spawn_edge(arena, eidx, slot_p)
+               if hcache_cfg_ok(arena, eidx, work + 3840) == 0:
+                  syscall(64, 1, "[skip:cfg] ", 11)
+                  say(etab + eidx * 1024)
+                  store64(state + 24, load64(state + 24) + 1)
+                  spid = 0
+               else:
+                  spid = prep_and_spawn_edge(arena, eidx, slot_p)
                if spid > 0:
                   store64(etab + eidx * 1024 + 952, 1)
                   running = running + 1
@@ -1651,6 +1799,7 @@ fun run_dag_build(path, arena, req_jobs, keep_going):
    syscall(64, 1, " jobs=", 6)
    print_u64(numbuf, eff_j)
    say("")
+   hcache_close_mmap(arena)
    if failed > 0:
       return 1
    return 0
@@ -1779,7 +1928,7 @@ statbuf = arena + 21376
 
 argc = read_cmdline(cmdbuf, tbl)
 if argc < 2:
-   say("usage: proar_ninja <version|vercheck|dist|json|hash|plan|mtime|uptodate|build|-t> ...")
+   say("usage: proar_ninja <version|vercheck|hcache-get|dist|json|hash|plan|mtime|uptodate|build|-t> ...")
    syscall(215, arena, 4194304)
    return 1
 
@@ -1787,7 +1936,7 @@ cmd = load64(tbl + 8)
 sp = pairbuf + 32
 
 if is_cmd_version(cmd, sp) == 1:
-   say("proar_ninja 1.14.0-proar v4.1 (Apache-2.0, zero-GC DAG)")
+   say("proar_ninja 1.14.0-proar v5.4 (Apache-2.0, zero-GC DAG + HCID v2)")
    arm = is_arm_host(arena + 660000)
    if arm == 1:
       say("scheduler: ARM64 sequential (jobs=1)")
@@ -1962,6 +2111,33 @@ if set_cmd(sp, 98, 117, 105, 108, 100) == 0 and str_eq(cmd, sp) == 1:
    rc = run_dag_build(load64(tbl + 16), arena, req_j, keep_g)
    syscall(215, arena, 4194304)
    return rc
+
+if str_eq(cmd, "hcache-get") == 1:
+   if argc < 4:
+      say("usage: proar_ninja hcache-get <hcache_idx.bin> <SYMBOL>")
+      syscall(215, arena, 4194304)
+      return 1
+   if hcache_open_mmap(arena, load64(tbl + 16)) == 0:
+      say("MISS")
+      syscall(215, arena, 4194304)
+      return 1
+   sym_p = load64(tbl + 24)
+   hep = hcache_find_ep(arena, sym_p, c_strlen(sym_p))
+   if hep == 0:
+      say("MISS")
+      hcache_close_mmap(arena)
+      syscall(215, arena, 4194304)
+      return 1
+   hv = load64(hep + 8)
+   if hv < 0:
+      syscall(64, 1, "-", 1)
+      print_u64(numbuf, 0 - hv)
+   else:
+      print_u64(numbuf, hv)
+   say("")
+   hcache_close_mmap(arena)
+   syscall(215, arena, 4194304)
+   return 0
 
 say("proar_ninja: unknown command")
 syscall(215, arena, 4194304)
