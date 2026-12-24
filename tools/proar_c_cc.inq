@@ -1509,6 +1509,7 @@ fun emit_kernel_macros(st, nptr, nlen):
    return 0
 
 fun c_atom(st):
+   tr_push(st, 65)
    skip_ws(st)
    c = peek(st)
    if c == 40:
@@ -2722,7 +2723,7 @@ fun c_atom(st):
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v31.1i")
+         say("SITE:c_atom:L718:RC13:v31.2i")
          dump_at(st, 13)
          return 0
       if c_postfix_queue(st, slot, 0) == 1:
@@ -2810,11 +2811,12 @@ fun c_atom(st):
    if c == 0 or c == 41 or c == 44 or c == 59:
       emit_push_imm(st, 0)
       return 0
-   say("SITE:c_atom:L807:RC14:v31.1i")
+   say("SITE:c_atom:L807:RC14:v31.2i")
    dump_at(st, 14)
    return 0
 
 fun c_postfix_val(st):
+   tr_push(st, 86)
    ar = load64(st + 0)
    qbase = load64(ar + 327680)
    qend = qbase
@@ -3017,6 +3019,14 @@ fun c_postfix_val(st):
    emit_push(st, 0)
    return 1
 
+fun tr_push(st, ch):
+   ar = load64(st + 0)
+   n = load64(ar + 335864)
+   slot = n & 15
+   store8(ar + 335848 + slot, ch)
+   store64(ar + 335864, n + 1)
+   return 0
+
 fun pfx_sniff(st):
    ar = load64(st + 0)
    pos = load64(st + 16)
@@ -3055,10 +3065,21 @@ fun pfx_sniff(st):
       al = 24
    if al > 0:
       syscall(64, 1, ar + pos, al)
+   say("|path=")
+   tn = load64(ar + 335864)
+   tcnt = tn
+   if tcnt > 16:
+      tcnt = 16
+   ti = 0
+   cyc ti < tcnt:
+      idx = (tn - tcnt + ti) & 15
+      syscall(64, 1, ar + 335848 + idx, 1)
+      ti = ti + 1
    say("")
    return 0
 
 fun c_postfix_queue(st, slot, is_stmt):
+   tr_push(st, 81)
    ar = load64(st + 0)
    qbase = load64(ar + 327680)
    qend = qbase
@@ -3414,6 +3435,7 @@ fun c_rel(st):
    return 0
 
 fun c_cmp(st):
+   tr_push(st, 69)
    c_rel(st)
    done = 0
    cyc done == 0 and load64(st + 136) == 0:
@@ -3566,6 +3588,7 @@ fun is_c_type_td(st, p, n):
 
 
 fun c_stmt(st):
+   tr_push(st, 83)
    skip_ws(st)
    c = peek(st)
    if c == 0 or c == 125:
@@ -4302,7 +4325,7 @@ fun c_stmt(st):
          return 0
    if c == 0 or c == 125:
       return 0
-   say("SITE:c_stmt:L1599:RC31:v31.1i")
+   say("SITE:c_stmt:L1599:RC31:v31.2i")
    dump_at(st, 31)
    pfx_sniff(st)
    return 0
@@ -4691,6 +4714,9 @@ store64(st + 248, 0 - 1)
 store64(arena + 124672, 0)
 store64(arena + 126728, 0)
 store64(arena + 327680, 0)
+store64(arena + 335848, 0)
+store64(arena + 335856, 0)
+store64(arena + 335864, 0)
 fd_lay = syscall(56, 0 - 100, "layout.tmp", 0, 0)
 if fd_lay >= 0:
    ln = syscall(63, fd_lay, arena + 119552, 8)

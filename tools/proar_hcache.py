@@ -320,6 +320,38 @@ def write_hcache_idx_bin(all_defs: dict[str, int], out_path: str) -> tuple[int, 
     return n, len(buf)
 
 
+
+def load_defconfig_defs(src_root: str) -> tuple[dict[str, int], list[str]]:
+    cfg_dir = os.path.join(src_root, "arch", "arm64", "configs")
+    if not os.path.isdir(cfg_dir):
+        return {}, []
+    names = [n.strip() for n in os.environ.get("DEFCONFIG", "microdroid_defconfig,hardening.config").split(",") if n.strip()]
+    defs: dict[str, int] = {}
+    used: list[str] = []
+    for name in names:
+        p = os.path.join(cfg_dir, name)
+        if not os.path.isfile(p):
+            continue
+        used.append(name)
+        with open(p, "r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                ln = raw.strip()
+                if not ln.startswith("CONFIG_") or "=" not in ln:
+                    continue
+                k, v = ln.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                if v in ("y", "m"):
+                    defs[k] = 1
+                elif v.startswith('"'):
+                    continue
+                else:
+                    try:
+                        defs[k] = int(v, 0)
+                    except ValueError:
+                        continue
+    return defs, used
+
 def write_defs_bucketed(all_defs: dict[str, int], out_path: str, arch: str, hdr_count: int) -> None:
     by_c0: dict[str, list[tuple[str, int]]] = defaultdict(list)
     for k, v in all_defs.items():
@@ -445,6 +477,24 @@ def cmd_scan(args: argparse.Namespace) -> int:
     old_entries = manifest.get("entries", {})
     new_entries: dict[str, dict] = {}
     all_defs: dict[str, int] = {}
+    _cfg_root = os.environ.get("KERNEL_SRC", "")
+    if not _cfg_root:
+        for _d in inc_dirs:
+            _cur = _d
+            for _ in range(4):
+                if os.path.isdir(os.path.join(_cur, "arch", "arm64", "configs")):
+                    _cfg_root = _cur
+                    break
+                _nxt = os.path.dirname(_cur)
+                if _nxt == _cur:
+                    break
+                _cur = _nxt
+            if _cfg_root:
+                break
+    _cfg_defs, _cfg_used = load_defconfig_defs(_cfg_root) if _cfg_root else ({}, [])
+    if _cfg_defs:
+        all_defs.update(_cfg_defs)
+        print(f"[hcache] defconfig: {','.join(_cfg_used)} (+{len(_cfg_defs)} CONFIG_ defs)")
     all_exprs: dict[str, str] = {}
 
     hits = 0
