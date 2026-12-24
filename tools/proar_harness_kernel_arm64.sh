@@ -104,7 +104,7 @@ mkdir -p "$(dirname "$ERR_DUMP")" 2>/dev/null || true
 : > "$ERR_DUMP"
 
 echo "=========================================="
-echo "P-Roar KERNEL SWEEP v9 (INFERNO v32i) (ARCH=$ARCH, ARM64_ONLY=$ARM64_ONLY, BENCH=$BENCH)"
+echo "P-Roar KERNEL SWEEP v9 (INFERNO v33i) (ARCH=$ARCH, ARM64_ONLY=$ARM64_ONLY, BENCH=$BENCH)"
 echo "Branch: $BRANCH"
 echo "Subdirs: $SUBDIRS"
 echo "Cap: $MAX_FILES files (0 = all)"
@@ -270,7 +270,7 @@ while IFS= read -r f; do
       SITE=$(grep -m1 '^SITE:' "$RUN/.last_out" | tr -d '\r')
       if [ -n "$SITE" ]; then
         echo "$SITE" >> "$SIG"
-        CTX=$(grep -B8 -A1 '^SITE:' "$RUN/.last_out" | tr '\r\n' ' ')
+        CTX=$(grep -A10 '^SITE:' "$RUN/.last_out" | tr '\r\n' ' ')
         echo "${SITE}|${REL}|${CTX}" >> "$ERR_DUMP"
       else
         echo "CC_RC:$CC_RC" >> "$SIG"

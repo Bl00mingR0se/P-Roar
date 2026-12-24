@@ -2718,7 +2718,7 @@ fun c_atom(st):
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v32i")
+         say("SITE:c_atom:L718:RC13:v33i")
          dump_at(st, 13)
          return 0
       if c_postfix_queue(st, slot, 0) == 1:
@@ -2806,7 +2806,7 @@ fun c_atom(st):
    if c == 0 or c == 41 or c == 44 or c == 59:
       emit_push_imm(st, 0)
       return 0
-   say("SITE:c_atom:L807:RC14:v32i")
+   say("SITE:c_atom:L807:RC14:v33i")
    dump_at(st, 14)
    return 0
 
@@ -3289,14 +3289,23 @@ fun c_postfix_queue(st, slot, is_stmt):
       qi = qi + 1
    store64(ar + 327680, qbase)
    store64(st + 16, after_pos)
+   skip_ws(st)
+   a0 = peek(st)
+   a1 = peek_at(st, 1)
    if is_stmt == 0:
+      if is_val == 0 and a0 == 61 and a1 != 61:
+         adv(st)
+         emit_push(st, 9)
+         c_cmp(st)
+         emit_pop(st, 0)
+         emit_pop(st, 9)
+         emit_insn(st, 4177527072)
+         emit_push(st, 0)
+         return 1
       if is_val == 0:
          emit_insn(st, 4181721376)
       emit_push(st, 0)
       return 1
-   skip_ws(st)
-   a0 = peek(st)
-   a1 = peek_at(st, 1)
    if is_val == 0 and a0 == 61 and a1 != 61:
       adv(st)
       emit_push(st, 9)
@@ -3316,8 +3325,47 @@ fun c_postfix_queue(st, slot, is_stmt):
          emit_pop(st, 9)
          emit_insn(st, 4177527072)
       else:
-         if is_val == 0:
+         if is_val == 0 and (a0 == 37 or a0 == 42 or a0 == 47) and a1 == 61:
+            store64(st + 16, load64(st + 16) + 2)
+            emit_push(st, 9)
             emit_insn(st, 4181721376)
+            emit_push(st, 0)
+            c_cmp(st)
+            emit_pop(st, 1)
+            emit_pop(st, 0)
+            if a0 == 42:
+               emit_insn(st, 2600468480)
+            else:
+               emit_insn(st, 2596277248)
+            emit_pop(st, 9)
+            emit_insn(st, 4177527072)
+         else:
+            if is_val == 0 and a0 == 60 and a1 == 60 and peek_at(st, 2) == 61:
+               store64(st + 16, load64(st + 16) + 3)
+               emit_push(st, 9)
+               emit_insn(st, 4181721376)
+               emit_push(st, 0)
+               c_cmp(st)
+               emit_pop(st, 1)
+               emit_pop(st, 0)
+               emit_insn(st, 2596347904)
+               emit_pop(st, 9)
+               emit_insn(st, 4177527072)
+            else:
+               if is_val == 0 and a0 == 62 and a1 == 62 and peek_at(st, 2) == 61:
+                  store64(st + 16, load64(st + 16) + 3)
+                  emit_push(st, 9)
+                  emit_insn(st, 4181721376)
+                  emit_push(st, 0)
+                  c_cmp(st)
+                  emit_pop(st, 1)
+                  emit_pop(st, 0)
+                  emit_insn(st, 2596348928)
+                  emit_pop(st, 9)
+                  emit_insn(st, 4177527072)
+               else:
+                  if is_val == 0:
+                     emit_insn(st, 4181721376)
    return 1
 
 fun c_mul(st):
@@ -4325,7 +4373,7 @@ fun c_stmt(st):
          return 0
    if c == 0 or c == 125:
       return 0
-   say("SITE:c_stmt:L1599:RC31:v32i")
+   say("SITE:c_stmt:L1599:RC31:v33i")
    dump_at(st, 31)
    pfx_sniff(st)
    return 0
@@ -4641,6 +4689,24 @@ fun c_func(st):
    skip_ws(st)
    if peek(st) == 59:
       adv(st)
+      return 0
+   if peek(st) == 61:
+      adv(st)
+      skip_ws(st)
+      if peek(st) == 123:
+         bd = 1
+         adv(st)
+         cyc bd > 0 and peek(st) != 0:
+            if peek(st) == 123:
+               bd = bd + 1
+            else:
+               if peek(st) == 125:
+                  bd = bd - 1
+            adv(st)
+      cyc peek(st) != 59 and peek(st) != 0:
+         adv(st)
+      if peek(st) == 59:
+         adv(st)
       return 0
    cyc peek(st) != 123 and peek(st) != 59 and peek(st) != 0:
       if peek(st) == 40:
