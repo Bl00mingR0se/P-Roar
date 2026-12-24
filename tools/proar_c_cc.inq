@@ -211,9 +211,11 @@ fun parse_int_lit(st):
       cyc is_hex(peek(st)):
          val = (val << 4) + hex_val(peek(st))
          adv(st)
-      return val
-   cyc is_digit(peek(st)):
-      val = val * 10 + (peek(st) - 48)
+   else:
+      cyc is_digit(peek(st)):
+         val = val * 10 + (peek(st) - 48)
+         adv(st)
+   cyc peek(st) == 85 or peek(st) == 117 or peek(st) == 76 or peek(st) == 108:
       adv(st)
    return val
 
@@ -947,6 +949,13 @@ fun c_atom(st):
             emit_insn(st, 960495616)
             emit_push(st, 0)
             return 0
+         if match_kw(nptr, nlen, "IS_ENABLED"):
+            if nargs > 0:
+               emit_pop(st, 0)
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "likely") or match_kw(nptr, nlen, "unlikely"):
+            return 0
          if match_kw(nptr, nlen, "store8"):
             emit_pop(st, 1)
             emit_pop(st, 0)
@@ -1065,10 +1074,16 @@ fun c_atom(st):
          if match_kw(nptr, nlen, "EOPNOTSUPP"):
             emit_push_imm(st, 95)
             return 0
+         if match_kw(nptr, nlen, "CONFIG_KMSAN"):
+            emit_push_imm(st, 0)
+            return 0
+         if nlen > 7 and load8(nptr) == 67 and load8(nptr + 1) == 79 and load8(nptr + 2) == 78 and load8(nptr + 3) == 70 and load8(nptr + 4) == 73 and load8(nptr + 5) == 71 and load8(nptr + 6) == 95:
+            emit_push_imm(st, 0)
+            return 0
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v5")
+         say("SITE:c_atom:L718:RC13:v6")
          dump_at(st, 13)
          return 0
       if peek(st) == 91:
@@ -2231,7 +2246,7 @@ fun c_stmt(st):
          if peek(st) == 59:
             adv(st)
          return 0
-   say("SITE:c_stmt:L1599:RC31:v5")
+   say("SITE:c_stmt:L1599:RC31:v6")
    dump_at(st, 31)
    return 0
 
