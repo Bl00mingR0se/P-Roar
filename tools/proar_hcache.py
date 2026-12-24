@@ -338,6 +338,11 @@ def load_defconfig_defs(src_root: str) -> tuple[dict[str, int], list[str]]:
         with open(p, "r", encoding="utf-8", errors="replace") as fh:
             for raw in fh:
                 ln = raw.strip()
+                if ln.startswith("# CONFIG_") and ln.endswith(" is not set"):
+                    k = ln[2:-len(" is not set")].strip()
+                    if k and k not in defs:
+                        defs[k] = 0
+                    continue
                 if not ln.startswith("CONFIG_") or "=" not in ln:
                     continue
                 k, v = ln.split("=", 1)
@@ -497,6 +502,24 @@ def cmd_scan(args: argparse.Namespace) -> int:
     if _cfg_defs:
         all_defs.update(_cfg_defs)
         print(f"[hcache] defconfig: {','.join(_cfg_used)} (+{len(_cfg_defs)} CONFIG_ defs)")
+    _lmac = os.path.join(os.path.dirname(os.path.abspath(__file__)), "linux_macros.def")
+    _lmac_added = 0
+    if os.path.isfile(_lmac):
+        with open(_lmac, "r", encoding="utf-8", errors="replace") as _lf:
+            for _raw in _lf:
+                _ln = _raw.strip()
+                if not _ln or _ln.startswith("#") or "=" not in _ln:
+                    continue
+                _k, _v = _ln.split("=", 1)
+                _k = _k.strip()
+                try:
+                    _iv = int(_v.strip(), 0)
+                except ValueError:
+                    continue
+                if _k not in all_defs:
+                    all_defs[_k] = _iv
+                    _lmac_added += 1
+        print(f"[hcache] linux_macros.def: +{_lmac_added} verified fallback defs")
     all_exprs: dict[str, str] = {}
 
     hits = 0

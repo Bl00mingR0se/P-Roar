@@ -2745,7 +2745,7 @@ fun c_atom(st):
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v36i")
+         say("SITE:c_atom:L718:RC13:v37i")
          dump_at(st, 13)
          return 0
       if c_postfix_queue(st, slot, 0) == 1:
@@ -2833,7 +2833,7 @@ fun c_atom(st):
    if c == 0 or c == 41 or c == 44 or c == 59:
       emit_push_imm(st, 0)
       return 0
-   say("SITE:c_atom:L807:RC14:v36i")
+   say("SITE:c_atom:L807:RC14:v37i")
    dump_at(st, 14)
    return 0
 
@@ -4289,6 +4289,44 @@ fun c_stmt(st):
             c_stmt(st)
          patch_rel32(st, jend, load64(st + 32))
          return 0
+      if match_kw(nptr, nlen, "guard") or match_kw(nptr, nlen, "scoped_guard") or match_kw(nptr, nlen, "scoped_cond_guard"):
+         is_scoped = 0
+         if match_kw(nptr, nlen, "scoped_guard") or match_kw(nptr, nlen, "scoped_cond_guard"):
+            is_scoped = 1
+         skip_ws(st)
+         if peek(st) == 40:
+            adv(st)
+            skip_ws(st)
+            cyc is_alnum(peek(st)):
+               adv(st)
+            skip_ws(st)
+            cyc peek(st) == 44 and load64(st + 136) == 0:
+               adv(st)
+               c_cmp(st)
+               emit_pop(st, 0)
+               skip_ws(st)
+            if peek(st) == 41:
+               adv(st)
+         skip_ws(st)
+         if is_scoped == 0:
+            if peek(st) == 40:
+               adv(st)
+               skip_ws(st)
+               cyc peek(st) != 41 and peek(st) != 0 and load64(st + 136) == 0:
+                  c_cmp(st)
+                  emit_pop(st, 0)
+                  skip_ws(st)
+                  if peek(st) == 44:
+                     adv(st)
+                     skip_ws(st)
+               if peek(st) == 41:
+                  adv(st)
+            skip_ws(st)
+            if peek(st) == 59:
+               adv(st)
+            return 0
+         c_stmt(st)
+         return 0
       if match_kw(nptr, nlen, "for"):
          skip_ws(st)
          if peek(st) == 40:
@@ -4588,7 +4626,7 @@ fun c_stmt(st):
          return 0
    if c == 0 or c == 125:
       return 0
-   say("SITE:c_stmt:L1599:RC31:v36i")
+   say("SITE:c_stmt:L1599:RC31:v37i")
    dump_at(st, 31)
    pfx_sniff(st)
    return 0
