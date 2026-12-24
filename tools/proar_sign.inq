@@ -1,7 +1,7 @@
 # P-Roar .ptool Module: tools/proar_sign.inq (mod_id = 1024)
 # License: Apache-2.0
-# Purpose: APK Signature Scheme v2/v3 signing block header validator & writer skeleton.
-# Zero heap allocation; pairs with tools/sha256.inq in Guts phase.
+# Purpose: APK Signature Scheme v2/v3 signing block builder, parser & validator.
+# Zero heap allocation; Stage-0 Inquisition v1.0 clean.
 
 fun mod_id_sign():
    return 1024
@@ -23,6 +23,69 @@ fun apk_sig_v3_id_lo():
    # 0x68c0 (26816)
    return 26816
 
+# --- Signature Algorithm IDs (AOSP v2/v3 spec) ---
+fun sig_alg_rsa_pss_sha256():
+   # 0x0103 (259)
+   return 259
+
+fun sig_alg_ecdsa_p256_sha256():
+   # 0x0201 (513)
+   return 513
+
+# --- Little-Endian Integer Helpers (No Modulo, No 32-bit Overflow) ---
+fun sign_put_u16_le(buf, off, val):
+   q = val / 256
+   b0 = val - q * 256
+   q2 = q / 256
+   b1 = q - q2 * 256
+   store8(buf + off, b0)
+   store8(buf + off + 1, b1)
+   return off + 2
+
+fun sign_put_u32_le(buf, off, val):
+   v = val
+   q0 = v / 256
+   store8(buf + off, v - q0 * 256)
+   v = q0
+   q1 = v / 256
+   store8(buf + off + 1, v - q1 * 256)
+   v = q1
+   q2 = v / 256
+   store8(buf + off + 2, v - q2 * 256)
+   v = q2
+   q3 = v / 256
+   store8(buf + off + 3, v - q3 * 256)
+   return off + 4
+
+fun sign_put_u32_split(buf, off, hi16, lo16):
+   sign_put_u16_le(buf, off, lo16)
+   sign_put_u16_le(buf, off + 2, hi16)
+   return off + 4
+
+fun sign_put_u64_le_pair(buf, off, hi32, lo32):
+   sign_put_u32_le(buf, off, lo32)
+   sign_put_u32_le(buf, off + 4, hi32)
+   return off + 8
+
+fun sign_get_u32_le(buf, off):
+   b0 = load8(buf + off)
+   b1 = load8(buf + off + 1)
+   b2 = load8(buf + off + 2)
+   b3 = load8(buf + off + 3)
+   return b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+
+fun sign_copy_bytes(dst, dst_off, src, count):
+   i = 0
+   done = 0
+   cyc done == 0:
+      if i >= count:
+         done = 1
+      else:
+         b = load8(src + i)
+         store8(dst + dst_off + i, b)
+         i = i + 1
+   return dst_off + count
+
 # --- Check 16-Byte APK Sig Block 42 Magic: "APK Sig Block 42" ---
 fun is_apk_sig_magic(buf, off, len):
    if off + 16 > len:
@@ -31,16 +94,51 @@ fun is_apk_sig_magic(buf, off, len):
    b1 = load8(buf + off + 1)
    b2 = load8(buf + off + 2)
    b3 = load8(buf + off + 3)
+   b4 = load8(buf + off + 4)
+   b5 = load8(buf + off + 5)
+   b6 = load8(buf + off + 6)
+   b7 = load8(buf + off + 7)
+   b8 = load8(buf + off + 8)
+   b9 = load8(buf + off + 9)
+   b10 = load8(buf + off + 10)
+   b11 = load8(buf + off + 11)
+   b12 = load8(buf + off + 12)
+   b13 = load8(buf + off + 13)
    b14 = load8(buf + off + 14)
    b15 = load8(buf + off + 15)
-   if b0 == 65:
-      if b1 == 80:
-         if b2 == 75:
-            if b3 == 32:
-               if b14 == 52:
-                  if b15 == 50:
-                     return 1
-   return 0
+   if b0 != 65:
+      return 0
+   if b1 != 80:
+      return 0
+   if b2 != 75:
+      return 0
+   if b3 != 32:
+      return 0
+   if b4 != 83:
+      return 0
+   if b5 != 105:
+      return 0
+   if b6 != 103:
+      return 0
+   if b7 != 32:
+      return 0
+   if b8 != 66:
+      return 0
+   if b9 != 108:
+      return 0
+   if b10 != 111:
+      return 0
+   if b11 != 99:
+      return 0
+   if b12 != 107:
+      return 0
+   if b13 != 32:
+      return 0
+   if b14 != 52:
+      return 0
+   if b15 != 50:
+      return 0
+   return 1
 
 # --- Write 16-Byte "APK Sig Block 42" Magic Trailer ---
 fun sign_write_magic(buf, off, cap):
@@ -71,6 +169,73 @@ fun sign_scheme_supported(ver):
    if ver == 3:
       return 1
    return 0
+
+# --- Write 12-Byte ID-Value Pair Header (u64 len + u32 ID split hi/lo) ---
+fun sign_write_pair_hdr(buf, off, cap, val_len, id_hi, id_lo):
+   if off + 12 > cap:
+      return 0
+   pair_len = 4 + val_len
+   sign_put_u64_le_pair(buf, off, 0, pair_len)
+   sign_put_u32_split(buf, off + 8, id_hi, id_lo)
+   return off + 12
+
+# --- Write Length-Prefixed Digest Record (alg_id + len + digest bytes) ---
+fun sign_write_digest_rec(buf, off, cap, alg_id, dig_buf):
+   dig_len = 32
+   rec_len = 4 + 4 + dig_len
+   if off + 4 + rec_len > cap:
+      return 0
+   p = sign_put_u32_le(buf, off, rec_len)
+   p = sign_put_u32_le(buf, p, alg_id)
+   p = sign_put_u32_le(buf, p, dig_len)
+   p = sign_copy_bytes(buf, p, dig_buf, dig_len)
+   return p
+
+# --- Build Complete APK Signing Block Frame Around ID-Value Pairs ---
+# Layout: [u64 size] [pairs bytes] [u64 size] ["APK Sig Block 42"]
+# size = pairs_len + 8 (trailing size) + 16 (magic)
+fun sign_write_block_frame(buf, off, cap, pairs_buf, pairs_len):
+   total = 8 + pairs_len + 8 + 16
+   if off + total > cap:
+      return 0
+   blk_size = pairs_len + 24
+   p = sign_put_u64_le_pair(buf, off, 0, blk_size)
+   p = sign_copy_bytes(buf, p, pairs_buf, pairs_len)
+   p = sign_put_u64_le_pair(buf, p, 0, blk_size)
+   p = sign_write_magic(buf, p, cap)
+   return p
+
+# --- Validate APK Signing Block Frame (Magic + Matching Sizes) ---
+# Returns 1 when valid, 0 otherwise.
+fun sign_validate_block_frame(buf, total_len):
+   if total_len < 32:
+      return 0
+   magic_off = total_len - 16
+   ok_m = is_apk_sig_magic(buf, magic_off, total_len)
+   if ok_m == 0:
+      return 0
+   lead_lo = sign_get_u32_le(buf, 0)
+   lead_hi = sign_get_u32_le(buf, 4)
+   trail_off = total_len - 24
+   trail_lo = sign_get_u32_le(buf, trail_off)
+   trail_hi = sign_get_u32_le(buf, trail_off + 4)
+   if lead_hi != trail_hi:
+      return 0
+   if lead_lo != trail_lo:
+      return 0
+   if lead_hi != 0:
+      return 0
+   expected = lead_lo + 8
+   if expected != total_len:
+      return 0
+   return 1
+
+# --- Patch EOCD Central Directory Offset After Inserting Sig Block ---
+fun sign_patch_eocd_cd_off(buf, eocd_off, cap, new_cd_off):
+   if eocd_off + 20 > cap:
+      return 0
+   sign_put_u32_le(buf, eocd_off + 16, new_cd_off)
+   return 1
 
 fun main():
    say("PROAR_SIGN PTOOL_1024 READY")
