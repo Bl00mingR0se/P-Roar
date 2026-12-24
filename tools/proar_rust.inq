@@ -2,8 +2,8 @@
 # License: Apache-2.0
 # Purpose: Thin on-demand Rust crate driver/bridge for Microdroid & GrapheneOS.
 # Never pulls rustc/LLVM/borrow-checker bloat into P-Roar core.
-# Parses minimal crate target kind & edition so the runner invokes rustc
-# sequentially under -s, saves the output to proar_chunk, and drops temp source.
+# Parses Android.bp rules, edition years, #![no_std] & emits --crate-type flags.
+# Zero heap allocation; Stage-0 Inquisition v1.0 clean.
 
 fun mod_id_rust():
    return 32
@@ -34,9 +34,137 @@ fun ed_2021():
 fun ed_2024():
    return 2024
 
-# --- Byte Range Equality Helper ---
+# --- Character Helpers ---
+fun rs_is_digit(ch):
+   if ch >= 48:
+      if ch <= 57:
+         return 1
+   return 0
+
+fun rs_is_ident_start(ch):
+   if ch >= 65:
+      if ch <= 90:
+         return 1
+   if ch >= 97:
+      if ch <= 122:
+         return 1
+   if ch == 95:
+      return 1
+   return 0
+
+fun rs_is_ident_char(ch):
+   st = rs_is_ident_start(ch)
+   if st == 1:
+      return 1
+   return rs_is_digit(ch)
+
+# --- Extension Check: ".rs" (3 bytes) ---
+fun is_rs_ext(buf, start, end):
+   if end - start < 3:
+      return 0
+   c0 = load8(buf + end - 3)
+   c1 = load8(buf + end - 2)
+   c2 = load8(buf + end - 1)
+   if c0 != 46:
+      return 0
+   if c1 != 114:
+      return 0
+   if c2 != 115:
+      return 0
+   return 1
+
+# --- Exact Rust Keyword Classifier ---
+# 1=fn, 2=pub, 3=mod, 4=use, 5=struct, 6=enum, 7=impl, 8=trait,
+# 9=const, 10=unsafe, 11=extern, 0=other
+fun rs_classify_kw(buf, start, end):
+   slen = end - start
+   if slen == 2:
+      c0 = load8(buf + start)
+      c1 = load8(buf + start + 1)
+      if c0 == 102:
+         if c1 == 110:
+            return 1
+   if slen == 3:
+      c0 = load8(buf + start)
+      c1 = load8(buf + start + 1)
+      c2 = load8(buf + start + 2)
+      if c0 == 112:
+         if c1 == 117:
+            if c2 == 98:
+               return 2
+      if c0 == 109:
+         if c1 == 111:
+            if c2 == 100:
+               return 3
+      if c0 == 117:
+         if c1 == 115:
+            if c2 == 101:
+               return 4
+   if slen == 4:
+      c0 = load8(buf + start)
+      c1 = load8(buf + start + 1)
+      c2 = load8(buf + start + 2)
+      c3 = load8(buf + start + 3)
+      if c0 == 101:
+         if c1 == 110:
+            if c2 == 117:
+               if c3 == 109:
+                  return 6
+      if c0 == 105:
+         if c1 == 109:
+            if c2 == 112:
+               if c3 == 108:
+                  return 7
+   if slen == 5:
+      c0 = load8(buf + start)
+      c1 = load8(buf + start + 1)
+      c2 = load8(buf + start + 2)
+      c3 = load8(buf + start + 3)
+      c4 = load8(buf + start + 4)
+      if c0 == 116:
+         if c1 == 114:
+            if c2 == 97:
+               if c3 == 105:
+                  if c4 == 116:
+                     return 8
+      if c0 == 99:
+         if c1 == 111:
+            if c2 == 110:
+               if c3 == 115:
+                  if c4 == 116:
+                     return 9
+   if slen == 6:
+      c0 = load8(buf + start)
+      c1 = load8(buf + start + 1)
+      c2 = load8(buf + start + 2)
+      c3 = load8(buf + start + 3)
+      c4 = load8(buf + start + 4)
+      c5 = load8(buf + start + 5)
+      if c0 == 115:
+         if c1 == 116:
+            if c2 == 114:
+               if c3 == 117:
+                  if c4 == 99:
+                     if c5 == 116:
+                        return 5
+      if c0 == 117:
+         if c1 == 110:
+            if c2 == 115:
+               if c3 == 97:
+                  if c4 == 102:
+                     if c5 == 101:
+                        return 10
+      if c0 == 101:
+         if c1 == 120:
+            if c2 == 116:
+               if c3 == 101:
+                  if c4 == 114:
+                     if c5 == 110:
+                        return 11
+   return 0
+
+# --- Byte Range Equality Helper: "rust_" (5 bytes) ---
 fun match_prefix_rs(buf, start, end):
-   # Checks "rust_" (5 bytes) used in Android.bp rules (rust_binary, rust_library, etc.)
    if end - start < 5:
       return 0
    c0 = load8(buf + start)
@@ -65,17 +193,14 @@ fun classify_rust_bp_rule(buf, start, end):
    a0 = load8(buf + p)
    a1 = load8(buf + p + 1)
    a2 = load8(buf + p + 2)
-   # "bin" (binary)
    if a0 == 98:
       if a1 == 105:
          if a2 == 110:
             return 1
-   # "lib" (library)
    if a0 == 108:
       if a1 == 105:
          if a2 == 98:
             return 2
-   # "ffi" (shared/static FFI)
    if a0 == 102:
       if a1 == 102:
          if a2 == 105:
@@ -92,8 +217,113 @@ fun is_valid_edition(ed):
       return 1
    return 0
 
+# --- Parse 4-Digit Rust Edition Year From Slice, Returns 0 if Invalid ---
+fun rs_parse_edition(buf, start, end):
+   if end - start < 4:
+      return 0
+   val = 0
+   i = 0
+   done = 0
+   cyc done == 0:
+      if i >= 4:
+         done = 1
+      else:
+         ch = load8(buf + start + i)
+         isd = rs_is_digit(ch)
+         if isd == 0:
+            return 0
+         val = val * 10 + (ch - 48)
+         i = i + 1
+   ok = is_valid_edition(val)
+   if ok == 0:
+      return 0
+   return val
+
+# --- Detect "#![no_std]" Attribute (10 Bytes) ---
+fun rs_has_no_std(buf, start, end):
+   if end - start < 10:
+      return 0
+   last = end - 10
+   p = start
+   done = 0
+   cyc done == 0:
+      if p > last:
+         done = 1
+      else:
+         b0 = load8(buf + p)
+         if b0 == 35:
+            b1 = load8(buf + p + 1)
+            b2 = load8(buf + p + 2)
+            b3 = load8(buf + p + 3)
+            b4 = load8(buf + p + 4)
+            b5 = load8(buf + p + 5)
+            b6 = load8(buf + p + 6)
+            b7 = load8(buf + p + 7)
+            b8 = load8(buf + p + 8)
+            b9 = load8(buf + p + 9)
+            if b1 == 33:
+               if b2 == 91:
+                  if b3 == 110:
+                     if b4 == 111:
+                        if b5 == 95:
+                           if b6 == 115:
+                              if b7 == 116:
+                                 if b8 == 100:
+                                    if b9 == 93:
+                                       return 1
+         p = p + 1
+   return 0
+
+# --- Emit "--crate-type=<kind>" Flag Into Command Buffer ---
+fun rs_emit_crate_type_flag(dst, off, kind):
+   # "--crate-type=" (13 bytes)
+   store8(dst + off, 45)
+   store8(dst + off + 1, 45)
+   store8(dst + off + 2, 99)
+   store8(dst + off + 3, 114)
+   store8(dst + off + 4, 97)
+   store8(dst + off + 5, 116)
+   store8(dst + off + 6, 101)
+   store8(dst + off + 7, 45)
+   store8(dst + off + 8, 116)
+   store8(dst + off + 9, 121)
+   store8(dst + off + 10, 112)
+   store8(dst + off + 11, 101)
+   store8(dst + off + 12, 61)
+   p = off + 13
+   if kind == 1:
+      store8(dst + p, 98)
+      store8(dst + p + 1, 105)
+      store8(dst + p + 2, 110)
+      return p + 3
+   if kind == 2:
+      store8(dst + p, 114)
+      store8(dst + p + 1, 108)
+      store8(dst + p + 2, 105)
+      store8(dst + p + 3, 98)
+      return p + 4
+   if kind == 3:
+      store8(dst + p, 99)
+      store8(dst + p + 1, 100)
+      store8(dst + p + 2, 121)
+      store8(dst + p + 3, 108)
+      store8(dst + p + 4, 105)
+      store8(dst + p + 5, 98)
+      return p + 6
+   if kind == 4:
+      store8(dst + p, 115)
+      store8(dst + p + 1, 116)
+      store8(dst + p + 2, 97)
+      store8(dst + p + 3, 116)
+      store8(dst + p + 4, 105)
+      store8(dst + p + 5, 99)
+      store8(dst + p + 6, 108)
+      store8(dst + p + 7, 105)
+      store8(dst + p + 8, 98)
+      return p + 9
+   return off
+
 # --- Check Module Gate Before Invoking rustc ---
-# Returns 0 when enabled and sequential, 1 if disabled.
 fun rust_gate_check(mod_mask):
    q = mod_mask / 32
    q2 = q / 2
