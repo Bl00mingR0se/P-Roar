@@ -1,7 +1,8 @@
 # P-Roar Core Group 3 (1/4): tools/proar_aidl.inq
 # License: Apache-2.0
-# Purpose: .aidl IPC interface keyword detector & transaction ID allocator.
-# Zero heap allocation; pure Stage-0 .inq.
+# Purpose: .aidl IPC interface lexer, exact keyword classifier, method counter
+#          & transaction ID allocator (IBinder 1..16777215).
+# Zero heap allocation; Stage-0 Inquisition v1.0 clean.
 
 fun aidl_first_tx_id():
    # IBinder.FIRST_CALL_TRANSACTION = 1
@@ -20,54 +21,226 @@ fun is_aidl_ext(buf, start, end):
    c2 = load8(buf + end - 3)
    c3 = load8(buf + end - 2)
    c4 = load8(buf + end - 1)
-   if c0 == 46:
-      if c1 == 97:
-         if c2 == 105:
-            if c3 == 100:
-               if c4 == 108:
-                  return 1
+   if c0 != 46:
+      return 0
+   if c1 != 97:
+      return 0
+   if c2 != 105:
+      return 0
+   if c3 != 100:
+      return 0
+   if c4 != 108:
+      return 0
+   return 1
+
+# --- Character Helpers ---
+fun aidl_is_ws(ch):
+   if ch == 32:
+      return 1
+   if ch == 9:
+      return 1
+   if ch == 10:
+      return 1
+   if ch == 13:
+      return 1
    return 0
 
-# --- AIDL Keyword Classifier (Returns 1=package, 2=interface, 3=oneway, 4=parcelable, 0=other) ---
+fun aidl_is_digit(ch):
+   if ch >= 48:
+      if ch <= 57:
+         return 1
+   return 0
+
+fun aidl_is_ident_start(ch):
+   if ch >= 65:
+      if ch <= 90:
+         return 1
+   if ch >= 97:
+      if ch <= 122:
+         return 1
+   if ch == 95:
+      return 1
+   return 0
+
+fun aidl_is_ident_char(ch):
+   st = aidl_is_ident_start(ch)
+   if st == 1:
+      return 1
+   return aidl_is_digit(ch)
+
+fun aidl_skip_ws(buf, pos, end):
+   p = pos
+   done = 0
+   cyc done == 0:
+      if p >= end:
+         done = 1
+      else:
+         ch = load8(buf + p)
+         w = aidl_is_ws(ch)
+         if w == 1:
+            p = p + 1
+         else:
+            done = 1
+   return p
+
+# --- Exact AIDL Keyword Classifier ---
+# Returns 1=package, 2=interface, 3=oneway, 4=parcelable, 5=in, 6=out, 7=inout, 0=other
 fun aidl_classify_kw(buf, start, end):
    slen = end - start
+   if slen == 2:
+      c0 = load8(buf + start)
+      c1 = load8(buf + start + 1)
+      if c0 == 105:
+         if c1 == 110:
+            return 5
+   if slen == 3:
+      c0 = load8(buf + start)
+      c1 = load8(buf + start + 1)
+      c2 = load8(buf + start + 2)
+      if c0 == 111:
+         if c1 == 117:
+            if c2 == 116:
+               return 6
+   if slen == 5:
+      c0 = load8(buf + start)
+      c1 = load8(buf + start + 1)
+      c2 = load8(buf + start + 2)
+      c3 = load8(buf + start + 3)
+      c4 = load8(buf + start + 4)
+      if c0 == 105:
+         if c1 == 110:
+            if c2 == 111:
+               if c3 == 117:
+                  if c4 == 116:
+                     return 7
    if slen == 6:
       c0 = load8(buf + start)
       c1 = load8(buf + start + 1)
       c2 = load8(buf + start + 2)
-      # "oneway"
+      c3 = load8(buf + start + 3)
+      c4 = load8(buf + start + 4)
+      c5 = load8(buf + start + 5)
       if c0 == 111:
          if c1 == 110:
             if c2 == 101:
-               return 3
+               if c3 == 119:
+                  if c4 == 97:
+                     if c5 == 121:
+                        return 3
    if slen == 7:
       c0 = load8(buf + start)
       c1 = load8(buf + start + 1)
       c2 = load8(buf + start + 2)
-      # "package"
+      c3 = load8(buf + start + 3)
+      c4 = load8(buf + start + 4)
+      c5 = load8(buf + start + 5)
+      c6 = load8(buf + start + 6)
       if c0 == 112:
          if c1 == 97:
             if c2 == 99:
-               return 1
+               if c3 == 107:
+                  if c4 == 97:
+                     if c5 == 103:
+                        if c6 == 101:
+                           return 1
    if slen == 9:
       c0 = load8(buf + start)
       c1 = load8(buf + start + 1)
       c2 = load8(buf + start + 2)
-      # "interface"
+      c3 = load8(buf + start + 3)
+      c4 = load8(buf + start + 4)
+      c5 = load8(buf + start + 5)
+      c6 = load8(buf + start + 6)
+      c7 = load8(buf + start + 7)
+      c8 = load8(buf + start + 8)
       if c0 == 105:
          if c1 == 110:
             if c2 == 116:
-               return 2
+               if c3 == 101:
+                  if c4 == 114:
+                     if c5 == 102:
+                        if c6 == 97:
+                           if c7 == 99:
+                              if c8 == 101:
+                                 return 2
    if slen == 10:
       c0 = load8(buf + start)
       c1 = load8(buf + start + 1)
       c2 = load8(buf + start + 2)
-      # "parcelable"
+      c3 = load8(buf + start + 3)
+      c4 = load8(buf + start + 4)
+      c5 = load8(buf + start + 5)
+      c6 = load8(buf + start + 6)
+      c7 = load8(buf + start + 7)
+      c8 = load8(buf + start + 8)
+      c9 = load8(buf + start + 9)
       if c0 == 112:
          if c1 == 97:
             if c2 == 114:
-               return 4
+               if c3 == 99:
+                  if c4 == 101:
+                     if c5 == 108:
+                        if c6 == 97:
+                           if c7 == 98:
+                              if c8 == 108:
+                                 if c9 == 101:
+                                    return 4
    return 0
+
+# --- Count Methods Inside Top-Level Interface Body (';' at brace depth 1) ---
+fun aidl_count_methods(buf, start, end):
+   depth = 0
+   count = 0
+   p = start
+   done = 0
+   cyc done == 0:
+      if p >= end:
+         done = 1
+      else:
+         ch = load8(buf + p)
+         if ch == 123:
+            depth = depth + 1
+         else:
+            if ch == 125:
+               if depth > 0:
+                  depth = depth - 1
+            else:
+               if ch == 59:
+                  if depth == 1:
+                     count = count + 1
+         p = p + 1
+   return count
+
+# --- Parse Explicit Transaction ID Override: "= <digits>" ---
+# Returns parsed ID (>= 1) or 0 if not present/invalid.
+fun aidl_parse_tx_override(buf, pos, end):
+   p = aidl_skip_ws(buf, pos, end)
+   if p >= end:
+      return 0
+   eq = load8(buf + p)
+   if eq != 61:
+      return 0
+   p = aidl_skip_ws(buf, p + 1, end)
+   val = 0
+   digits = 0
+   done = 0
+   cyc done == 0:
+      if p >= end:
+         done = 1
+      else:
+         ch = load8(buf + p)
+         isd = aidl_is_digit(ch)
+         if isd == 1:
+            val = val * 10 + (ch - 48)
+            digits = digits + 1
+            p = p + 1
+         else:
+            done = 1
+   if digits == 0:
+      return 0
+   if val > 16777215:
+      return 0
+   return val
 
 # --- Transaction ID Allocator (1..16777215) ---
 fun aidl_next_tx_id(cur_id):
