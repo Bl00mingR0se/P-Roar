@@ -1,0 +1,117 @@
+# P-Roar .ptool Module: tools/proar_avb.inq (mod_id = 2048)
+# License: Apache-2.0
+# Purpose: Android Verified Boot (AVB0) vbmeta header writer & validator.
+# Mandatory foundation for GrapheneOS / Treble verified boot images.
+# Zero heap allocation; pairs with existing tools/sha256.inq for digest generation.
+
+fun mod_id_avb():
+   return 2048
+
+fun avb_header_size():
+   return 256
+
+# --- AVB Algorithm Type Constants (AVB spec) ---
+fun avb_algo_none():
+   return 0
+
+fun avb_algo_sha256_rsa2048():
+   return 1
+
+fun avb_algo_sha256_rsa4096():
+   return 2
+
+fun avb_algo_sha256_rsa8192():
+   return 3
+
+# --- Big-Endian Writers/Readers (AVB0 header fields are big-endian) ---
+fun write_u16_be(buf, off, val):
+   hi = val / 256
+   lo = val - hi * 256
+   store8(buf + off, hi)
+   store8(buf + off + 1, lo)
+   return 0
+
+fun write_u32_be(buf, off, val):
+   hi = val / 65536
+   lo = val - hi * 65536
+   write_u16_be(buf, off, hi)
+   write_u16_be(buf, off + 2, lo)
+   return 0
+
+fun read_u16_be(buf, off):
+   b0 = load8(buf + off)
+   b1 = load8(buf + off + 1)
+   return b0 * 256 + b1
+
+fun read_u32_be(buf, off):
+   hi = read_u16_be(buf, off)
+   lo = read_u16_be(buf, off + 2)
+   return hi * 65536 + lo
+
+# --- Zero-Fill 256-Byte AVB0 Header ---
+fun avb_zero_hdr(buf, cap):
+   if cap < 256:
+      return 0
+   i = 0
+   done = 0
+   cyc done == 0:
+      if i >= 256:
+         done = 1
+      else:
+         store8(buf + i, 0)
+         i = i + 1
+   return 256
+
+# --- Validate AVB0 Magic ("AVB0" = 65, 86, 66, 48) ---
+fun is_avb0_magic(buf, len):
+   if len < 256:
+      return 0
+   b0 = load8(buf)
+   b1 = load8(buf + 1)
+   b2 = load8(buf + 2)
+   b3 = load8(buf + 3)
+   if b0 == 65:
+      if b1 == 86:
+         if b2 == 66:
+            if b3 == 48:
+               return 1
+   return 0
+
+# --- Write Minimal AVB0 256-Byte Header ---
+# Sets magic "AVB0", required_libavb_version=1.0, algorithm_type, and rollback_index.
+fun avb_write_header(buf, cap, algo_type, rollback_idx):
+   z = avb_zero_hdr(buf, cap)
+   if z == 0:
+      return 0
+   # 0..3 magic "AVB0"
+   store8(buf, 65)
+   store8(buf + 1, 86)
+   store8(buf + 2, 66)
+   store8(buf + 3, 48)
+   # 4..7 required_libavb_version_major = 1
+   write_u32_be(buf, 4, 1)
+   # 8..11 required_libavb_version_minor = 0
+   write_u32_be(buf, 8, 0)
+   # 28..31 algorithm_type (u32 BE)
+   write_u32_be(buf, 28, algo_type)
+   # 120..123 rollback_index low u32 (offset 116..123 is u64 rollback_index)
+   write_u32_be(buf, 120, rollback_idx)
+   return 256
+
+# --- Read Algorithm Type from Existing AVB0 Header ---
+fun avb_get_algo(buf, len):
+   ok = is_avb0_magic(buf, len)
+   if ok == 0:
+      return 0 - 1
+   return read_u32_be(buf, 28)
+
+# --- Check Anti-Rollback Index ---
+# Returns 1 when new_idx >= min_required, 0 otherwise.
+fun avb_check_rollback(new_idx, min_required):
+   if new_idx >= min_required:
+      return 1
+   return 0
+
+fun main():
+   say("PROAR_AVB PTOOL_2048 READY")
+   return 0
