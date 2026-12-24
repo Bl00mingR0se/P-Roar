@@ -1,0 +1,175 @@
+# P-Roar .ptool Module: tools/proar_secsign.inq (mod_id = 4096)
+# License: Apache-2.0
+# Purpose: Dedicated on-demand secure-signing .ptool (spare bit 12 of u16 mask).
+#          Keeps SHA-256 / RSA / ECDSA / AVB signing logic out of core P-Roar.
+# Zero heap allocation; Stage-0 Inquisition v1.0 clean.
+
+fun mod_id_secsign():
+   return 4096
+
+# --- Signing Algorithm Constants ---
+fun secsign_alg_none():
+   return 0
+
+fun secsign_alg_sha256_rsa2048():
+   return 1
+
+fun secsign_alg_sha256_rsa4096():
+   return 2
+
+fun secsign_alg_sha256_ecdsa_p256():
+   return 3
+
+# --- SHA-256 Initial Hash Constants (FIPS 180-4, Split 16-bit Hi/Lo Safe) ---
+fun sha256_h0_hi():
+   # 0x6a09
+   return 27145
+
+fun sha256_h0_lo():
+   # 0xe667
+   return 58983
+
+fun sha256_h1_hi():
+   # 0xbb67
+   return 47975
+
+fun sha256_h1_lo():
+   # 0xae85
+   return 44677
+
+fun sha256_h2_hi():
+   # 0x3c6e
+   return 15470
+
+fun sha256_h2_lo():
+   # 0xf372
+   return 62322
+
+fun sha256_h3_hi():
+   # 0xa54f
+   return 42319
+
+fun sha256_h3_lo():
+   # 0xf53a
+   return 62778
+
+fun sha256_h4_hi():
+   # 0x510e
+   return 20750
+
+fun sha256_h4_lo():
+   # 0x527f
+   return 21119
+
+fun sha256_h5_hi():
+   # 0x9b05
+   return 39685
+
+fun sha256_h5_lo():
+   # 0x688c
+   return 26764
+
+fun sha256_h6_hi():
+   # 0x1f83
+   return 8067
+
+fun sha256_h6_lo():
+   # 0xd9ab
+   return 55723
+
+fun sha256_h7_hi():
+   # 0x5be0
+   return 23520
+
+fun sha256_h7_lo():
+   # 0xcd19
+   return 52505
+
+# --- Little-Endian u32 Writer ---
+fun ss_put_u32_le(buf, off, val):
+   v = val
+   q0 = v / 256
+   store8(buf + off, v - q0 * 256)
+   v = q0
+   q1 = v / 256
+   store8(buf + off + 1, v - q1 * 256)
+   v = q1
+   q2 = v / 256
+   store8(buf + off + 2, v - q2 * 256)
+   v = q2
+   q3 = v / 256
+   store8(buf + off + 3, v - q3 * 256)
+   return off + 4
+
+# --- Big-Endian u32 Writer (Required by FIPS 180-4 SHA-256 Bit-Length) ---
+fun ss_put_u32_be(buf, off, val):
+   v = val
+   q0 = v / 256
+   b3 = v - q0 * 256
+   v = q0
+   q1 = v / 256
+   b2 = v - q1 * 256
+   v = q1
+   q2 = v / 256
+   b1 = v - q2 * 256
+   v = q2
+   q3 = v / 256
+   b0 = v - q3 * 256
+   store8(buf + off, b0)
+   store8(buf + off + 1, b1)
+   store8(buf + off + 2, b2)
+   store8(buf + off + 3, b3)
+   return off + 4
+
+# --- Compute Padded SHA-256 Total Byte Length (Multiple of 64) ---
+fun secsign_sha256_padded_len(msg_len):
+   need = msg_len + 9
+   q = need / 64
+   rem = need - q * 64
+   if rem == 0:
+      return need
+   return need + (64 - rem)
+
+# --- Stamp FIPS 180-4 SHA-256 Padding & 64-Bit Bit-Length Trailer ---
+fun secsign_write_sha256_pad(buf, msg_len):
+   total = secsign_sha256_padded_len(msg_len)
+   store8(buf + msg_len, 128)
+   p = msg_len + 1
+   limit = total - 8
+   done = 0
+   cyc done == 0:
+      if p >= limit:
+         done = 1
+      else:
+         store8(buf + p, 0)
+         p = p + 1
+   # High 32 bits = 0 (for messages < 512 MiB); low 32 bits = msg_len * 8
+   ss_put_u32_be(buf, limit, 0)
+   ss_put_u32_be(buf, limit + 4, msg_len * 8)
+   return total
+
+# --- Write 16-Byte Secure-Sign Envelope Header ("SSIG") ---
+fun secsign_write_env_hdr(buf, off, alg_id, hash_len, sig_len):
+   store8(buf + off, 83)
+   store8(buf + off + 1, 83)
+   store8(buf + off + 2, 73)
+   store8(buf + off + 3, 71)
+   ss_put_u32_le(buf, off + 4, alg_id)
+   ss_put_u32_le(buf, off + 8, hash_len)
+   ss_put_u32_le(buf, off + 12, sig_len)
+   return off + 16
+
+# --- Check Module Gate Bit (bit 12 = 4096) ---
+fun secsign_gate_check(mod_mask):
+   q = mod_mask / 4096
+   q2 = q / 2
+   rem = q - q2 * 2
+   if rem == 0:
+      say("PROAR_SECSIGN DISABLED")
+      return 1
+   say("PROAR_SECSIGN READY_4096")
+   return 0
+
+fun main():
+   say("PROAR_SECSIGN PTOOL_4096 READY")
+   return 0
