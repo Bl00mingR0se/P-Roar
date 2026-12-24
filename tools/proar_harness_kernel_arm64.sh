@@ -104,7 +104,7 @@ mkdir -p "$(dirname "$ERR_DUMP")" 2>/dev/null || true
 : > "$ERR_DUMP"
 
 echo "=========================================="
-echo "P-Roar KERNEL SWEEP v9 (INFERNO v34i) (ARCH=$ARCH, ARM64_ONLY=$ARM64_ONLY, BENCH=$BENCH)"
+echo "P-Roar KERNEL SWEEP v9 (INFERNO v35i) (ARCH=$ARCH, ARM64_ONLY=$ARM64_ONLY, BENCH=$BENCH)"
 echo "Branch: $BRANCH"
 echo "Subdirs: $SUBDIRS"
 echo "Cap: $MAX_FILES files (0 = all)"
@@ -140,7 +140,7 @@ if [ "$ARM64_ONLY" = "1" ]; then
   while IFS= read -r f; do
     REL="${f#$SRC/}"
     case "$REL" in
-      lib/raid6/avx*.c|lib/raid6/sse*.c|lib/raid6/mmx.c|lib/raid6/altivec*.c|lib/raid6/vpermxor*.c|lib/raid6/loongarch*.c|lib/raid6/rvv*.c|lib/raid6/s390vx*.c)
+      lib/raid6/avx*.c|lib/raid6/sse*.c|lib/raid6/mmx.c|lib/raid6/altivec*.c|lib/raid6/vpermxor*.c|lib/raid6/loongarch*.c|lib/raid6/rvv*.c|lib/raid6/s390vx*.c|lib/raid6/recov_avx*.c|lib/raid6/recov_ssse3.c|lib/raid6/recov_rvv.c|lib/raid6/recov_s390*.c)
         SKIPPED=$((SKIPPED + 1)) ;;
       lib/zlib_dfltcc/*|*_dfltcc.c)
         SKIPPED=$((SKIPPED + 1)) ;;

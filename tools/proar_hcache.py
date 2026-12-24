@@ -75,8 +75,9 @@ ENUM_BLOCK_RE = re.compile(r'\benum\b(?:\s+[A-Za-z_][A-Za-z0-9_]*)?\s*\{([^}]*)\
 ENUM_ITEM_RE = re.compile(r'^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:=\s*(.+?))?\s*$')
 INT_SUFFIX_RE = re.compile(r'\b(0x[0-9A-Fa-f]+|0b[01]+|\d+)[uUlL]+\b')
 BIT_HELPER_RE = re.compile(r'\b(?:BIT|BIT_ULL|_BITUL|_BITULL)\s*\(\s*([^()]+)\s*\)')
-AC_HELPER_RE = re.compile(r'\b_AC\s*\(\s*([^,()]+)\s*,\s*[A-Za-z]+\s*\)')
-CAST_RE = re.compile(r'\(\s*(?:unsigned\s+|signed\s+|long\s+|short\s+|int|char|u8|u16|u32|u64|s8|s16|s32|s64|__u8|__u16|__u32|__u64|__s32|__s64|size_t|gfp_t|__force)\s*\*??\s*\)')
+GENMASK_RE = re.compile(r'\b(?:GENMASK|GENMASK_ULL|GENMASK_U32|GENMASK_U64)\s*\(\s*([^,()]+)\s*,\s*([^,()]+)\s*\)')
+AC_HELPER_RE = re.compile(r'\b(?:_AC|_UL|_ULL)\s*\(\s*([^,()]+)(?:\s*,\s*[A-Za-z]+)?\s*\)')
+CAST_RE = re.compile(r'\(\s*(?:(?:__force|unsigned|signed|long|short|const|volatile)\s+)*(?:int|char|long|short|u8|u16|u32|u64|s8|s16|s32|s64|__u8|__u16|__u32|__u64|__s32|__s64|size_t|gfp_t|pgprot_t|pteval_t|pmdval_t|pudval_t|p4dval_t|pgdval_t|kuid_t|kgid_t)\s*\*?\s*\)')
 SAFE_BIN_OPS = {
     ast.Add: lambda a, b: a + b,
     ast.Sub: lambda a, b: a - b,
@@ -118,13 +119,14 @@ def _eval_ast_node(node: ast.AST, env: dict[str, int]):
 
 def safe_eval_c_int_expr(expr: str, env: dict[str, int]) -> int | None:
     s = expr.strip()
-    if not s or len(s) > 120:
+    if not s or len(s) > 200:
         return None
     if any(ch in s for ch in ('"', "'", '{', '}', ';', '?', '[', ']', '->')):
         return None
     # Simplify common kernel wrappers
     s = AC_HELPER_RE.sub(r'(\1)', s)
     s = BIT_HELPER_RE.sub(r'(1 << (\1))', s)
+    s = GENMASK_RE.sub(r'(((1 << ((\1) - (\2) + 1)) - 1) << (\2))', s)
     s = CAST_RE.sub('', s)
     s = INT_SUFFIX_RE.sub(r'\1', s)
     s = s.replace('&&', ' and ').replace('||', ' or ')
@@ -164,7 +166,7 @@ def extract_int_defines_and_enums(stripped: str, global_env: dict[str, int] | No
         if v is not None:
             defs[name] = v
             env[name] = v
-        elif len(body) <= 100 and not any(tok in body for tok in ("{", "}", ";", '"', "'")):
+        elif len(body) <= 180 and not any(tok in body for tok in ("{", "}", ";", '"', "'")):
             raw_exprs[name] = body
 
     # 2. Extract enum { ... } values (auto-increment + explicit constant expressions)
@@ -513,6 +515,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         key = compute_key(hpath, size, mtime_ns, args.arch, args.flags)
         cache_file = os.path.join(hdr_dir, f"{key}.h")
         defs_json = os.path.join(hdr_dir, f"{key}.defs.json")
+        exprs_json = os.path.join(hdr_dir, f"{key}.exprs.json")
 
         prev = old_entries.get(hpath)
         if (
@@ -536,6 +539,25 @@ def cmd_scan(args: argparse.Namespace) -> int:
                         all_defs[k] = v
             except Exception:
                 pass
+            if os.path.isfile(exprs_json):
+                try:
+                    with open(exprs_json, "r", encoding="utf-8") as ef:
+                        for k, v in json.load(ef).items():
+                            all_exprs[k] = v
+                except Exception:
+                    pass
+            else:
+                # Backfill exprs once from already-stripped cached header
+                try:
+                    with open(cache_file, "r", encoding="utf-8", errors="ignore") as cf:
+                        _stripped = cf.read()
+                    _bdefs, _bexprs = extract_int_defines_and_enums(_stripped, all_defs)
+                    all_defs.update(_bdefs)
+                    all_exprs.update(_bexprs)
+                    with open(exprs_json, "w", encoding="utf-8") as ef:
+                        json.dump(_bexprs, ef, separators=(",", ":"))
+                except Exception:
+                    pass
             continue
 
         # Cache miss: read, strip comments, detect guard, extract int #defines
@@ -555,6 +577,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
             cf.write(stripped)
         with open(defs_json, "w", encoding="utf-8") as df:
             json.dump(defs, df, separators=(",", ":"))
+        with open(exprs_json, "w", encoding="utf-8") as ef:
+            json.dump(rexprs, ef, separators=(",", ":"))
 
         rebuilt += 1
         raw_total += size
@@ -585,7 +609,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
     with open(manifest_path, "w", encoding="utf-8") as mf:
         json.dump(manifest, mf, indent=2)
 
-    chain_added = resolve_expr_chains(all_defs, all_exprs, passes=4)
+    chain_added = resolve_expr_chains(all_defs, all_exprs, passes=8)
     write_defs_bucketed(all_defs, defs_path, args.arch, len(new_entries))
     idx_path = os.path.join(cache_dir, "hcache_idx.bin")
     idx_n, idx_bytes = write_hcache_idx_bin(all_defs, idx_path)

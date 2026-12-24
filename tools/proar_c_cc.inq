@@ -288,7 +288,8 @@ fun layout_add(st, nptr, nlen, off):
       i = i + 1
    store8(base + nlen, 0)
    store64(base + 24, off)
-   store64(base + 32, 0)
+   if lc + 1 < 128:
+      store64(base + 32, 0)
    store64(st + 240, lc + 1)
    return 1
 
@@ -2744,7 +2745,7 @@ fun c_atom(st):
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v34i")
+         say("SITE:c_atom:L718:RC13:v35i")
          dump_at(st, 13)
          return 0
       if c_postfix_queue(st, slot, 0) == 1:
@@ -2832,7 +2833,7 @@ fun c_atom(st):
    if c == 0 or c == 41 or c == 44 or c == 59:
       emit_push_imm(st, 0)
       return 0
-   say("SITE:c_atom:L807:RC14:v34i")
+   say("SITE:c_atom:L807:RC14:v35i")
    dump_at(st, 14)
    return 0
 
@@ -3571,6 +3572,12 @@ fun c_cmp(st):
       emit_pop(st, 0)
       t_je = emit_insn(st, 3019898880)
       c_cmp(st)
+      skip_ws(st)
+      cyc peek(st) == 44 and load64(st + 136) == 0:
+         adv(st)
+         emit_pop(st, 0)
+         c_cmp(st)
+         skip_ws(st)
       t_jb = emit_insn(st, 335544320)
       skip_ws(st)
       if peek(st) == 58:
@@ -4486,7 +4493,7 @@ fun c_stmt(st):
          return 0
    if c == 0 or c == 125:
       return 0
-   say("SITE:c_stmt:L1599:RC31:v34i")
+   say("SITE:c_stmt:L1599:RC31:v35i")
    dump_at(st, 31)
    pfx_sniff(st)
    return 0
@@ -4998,6 +5005,6 @@ if fd_dbg >= 0:
 dump_rels_tmp(st)
 if load64(st + 72) != 0:
    syscall(215, load64(st + 72), load64(st + 88))
-syscall(215, arena, 327680)
+syscall(215, arena, 335872)
 say("P-Roar Pillar 5C v19.2 AArch64 OK")
 return 0
