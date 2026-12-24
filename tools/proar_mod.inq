@@ -1,0 +1,379 @@
+# P-Roar Core Glue 1/3: tools/proar_mod.inq
+# License: Apache-2.0
+# Synced to finalized 12-bit .ptool v1 (PTO1) module contract (u16, 4 bits spare).
+# Default execution mode: sequential (-s) everywhere; opt in to parallel with -p.
+
+# --- Action Mode Constants ---
+fun mode_none():
+   return 0
+
+fun mode_comp():
+   return 1
+
+fun mode_pack():
+   return 2
+
+fun mode_check():
+   return 3
+
+fun mode_clean():
+   return 4
+
+# --- Output Format Constants ---
+fun fmt_none():
+   return 0
+
+fun fmt_img():
+   return 1
+
+fun fmt_apk():
+   return 2
+
+fun fmt_deb():
+   return 3
+
+fun fmt_pkg():
+   return 4
+
+fun fmt_exe():
+   return 5
+
+fun fmt_iso():
+   return 6
+
+# --- Locked 12-Bit .ptool Module Table (Group 2: Compilers, Group 4: Pack/FS/Sign) ---
+fun mod_c():
+   return 1
+
+fun mod_cxx():
+   return 2
+
+fun mod_java():
+   return 4
+
+fun mod_dex():
+   return 8
+
+fun mod_kotlin():
+   return 16
+
+fun mod_rust():
+   return 32
+
+fun mod_zip():
+   return 64
+
+fun mod_pkg():
+   return 128
+
+fun mod_fs():
+   return 256
+
+fun mod_apex():
+   return 512
+
+fun mod_sign():
+   return 1024
+
+fun mod_avb():
+   return 2048
+
+# --- Pure Integer Bit Helpers (Zero modulo or shift dependency) ---
+fun is_odd(v):
+   q = v / 2
+   rem = v - q * 2
+   if rem == 1:
+      return 1
+   return 0
+
+fun bit_at(mask, bit_index):
+   v = mask
+   i = 0
+   done = 0
+   cyc done == 0:
+      if i >= bit_index:
+         done = 1
+      else:
+         v = v / 2
+         i = i + 1
+   return is_odd(v)
+
+fun bit_or(mask, bit_val, bit_index):
+   already = bit_at(mask, bit_index)
+   if already == 1:
+      return mask
+   return mask + bit_val
+
+# --- Little-Endian Readers for .ptool v1 Container ---
+fun read_u16_le(buf, off):
+   b0 = load8(buf + off)
+   b1 = load8(buf + off + 1)
+   return b0 + b1 * 256
+
+fun read_u32_le(buf, off):
+   lo = read_u16_le(buf, off)
+   hi = read_u16_le(buf, off + 2)
+   return lo + hi * 65536
+
+# --- .ptool v1 (PTO1) Zero-Decompression Reader ---
+# Header (16B): "PTO1", version=1 u16, entry_count u16, dir_offset u32, flags u32
+# Entry  (16B): mod_id u32, kind u32, data_off u32, data_len u32
+fun is_ptool_magic(buf, len):
+   if len < 16:
+      return 0
+   b0 = load8(buf)
+   b1 = load8(buf + 1)
+   b2 = load8(buf + 2)
+   b3 = load8(buf + 3)
+   if b0 == 80:
+      if b1 == 84:
+         if b2 == 79:
+            if b3 == 49:
+               ver = read_u16_le(buf, 4)
+               if ver == 1:
+                  return 1
+   return 0
+
+fun ptool_entry_count(buf, len):
+   ok = is_ptool_magic(buf, len)
+   if ok == 0:
+      return 0
+   return read_u16_le(buf, 6)
+
+fun ptool_find_index(buf, len, target_id):
+   ok = is_ptool_magic(buf, len)
+   if ok == 0:
+      return 0 - 1
+   cnt = read_u16_le(buf, 6)
+   dir_off = read_u32_le(buf, 8)
+   i = 0
+   done = 0
+   cyc done == 0:
+      if i >= cnt:
+         done = 1
+      else:
+         eoff = dir_off + i * 16
+         eend = eoff + 16
+         if eend > len:
+            return 0 - 1
+         mid = read_u32_le(buf, eoff)
+         if mid == target_id:
+            return i
+         i = i + 1
+   return 0 - 1
+
+fun ptool_mod_offset(buf, len, target_id):
+   idx = ptool_find_index(buf, len, target_id)
+   if idx < 0:
+      return 0
+   dir_off = read_u32_le(buf, 8)
+   eoff = dir_off + idx * 16
+   return read_u32_le(buf, eoff + 8)
+
+fun ptool_mod_length(buf, len, target_id):
+   idx = ptool_find_index(buf, len, target_id)
+   if idx < 0:
+      return 0
+   dir_off = read_u32_le(buf, 8)
+   eoff = dir_off + idx * 16
+   return read_u32_le(buf, eoff + 12)
+
+# --- Range Helpers ---
+fun find_byte(buf, start, end, target):
+   pos = start
+   done = 0
+   cyc done == 0:
+      if pos >= end:
+         done = 1
+      else:
+         b = load8(buf + pos)
+         if b == target:
+            return pos
+         pos = pos + 1
+   return 0 - 1
+
+# --- 12-Module Name Matcher ---
+fun match_mod_name(buf, start, end):
+   slen = end - start
+   if slen == 1:
+      c0 = load8(buf + start)
+      if c0 == 99:
+         return 1
+   if slen == 2:
+      c0 = load8(buf + start)
+      c1 = load8(buf + start + 1)
+      # fs
+      if c0 == 102:
+         if c1 == 115:
+            return 256
+   if slen == 3:
+      c0 = load8(buf + start)
+      c1 = load8(buf + start + 1)
+      c2 = load8(buf + start + 2)
+      # cxx
+      if c0 == 99:
+         if c1 == 120:
+            if c2 == 120:
+               return 2
+      # dex
+      if c0 == 100:
+         if c1 == 101:
+            if c2 == 120:
+               return 8
+      # zip
+      if c0 == 122:
+         if c1 == 105:
+            if c2 == 112:
+               return 64
+      # pkg
+      if c0 == 112:
+         if c1 == 107:
+            if c2 == 103:
+               return 128
+      # avb
+      if c0 == 97:
+         if c1 == 118:
+            if c2 == 98:
+               return 2048
+   if slen == 4:
+      c0 = load8(buf + start)
+      c1 = load8(buf + start + 1)
+      c2 = load8(buf + start + 2)
+      c3 = load8(buf + start + 3)
+      # java
+      if c0 == 106:
+         if c1 == 97:
+            if c2 == 118:
+               if c3 == 97:
+                  return 4
+      # rust
+      if c0 == 114:
+         if c1 == 117:
+            if c2 == 115:
+               if c3 == 116:
+                  return 32
+      # apex
+      if c0 == 97:
+         if c1 == 112:
+            if c2 == 101:
+               if c3 == 120:
+                  return 512
+      # sign
+      if c0 == 115:
+         if c1 == 105:
+            if c2 == 103:
+               if c3 == 110:
+                  return 1024
+   if slen == 6:
+      c0 = load8(buf + start)
+      c1 = load8(buf + start + 1)
+      c2 = load8(buf + start + 2)
+      c3 = load8(buf + start + 3)
+      c4 = load8(buf + start + 4)
+      c5 = load8(buf + start + 5)
+      # kotlin
+      if c0 == 107:
+         if c1 == 111:
+            if c2 == 116:
+               if c3 == 108:
+                  if c4 == 105:
+                     if c5 == 110:
+                        return 16
+   return 0
+
+fun mod_bit_index(bit_val):
+   if bit_val == 1:
+      return 0
+   if bit_val == 2:
+      return 1
+   if bit_val == 4:
+      return 2
+   if bit_val == 8:
+      return 3
+   if bit_val == 16:
+      return 4
+   if bit_val == 32:
+      return 5
+   if bit_val == 64:
+      return 6
+   if bit_val == 128:
+      return 7
+   if bit_val == 256:
+      return 8
+   if bit_val == 512:
+      return 9
+   if bit_val == 1024:
+      return 10
+   if bit_val == 2048:
+      return 11
+   return 0
+
+# --- Comma-Separated Module List Parser: --java,dex,sign=enabled ---
+fun parse_mod_list(buf, start, end):
+   mask = 0
+   pos = start
+   done = 0
+   cyc done == 0:
+      if pos >= end:
+         done = 1
+      else:
+         eq_pos = find_byte(buf, pos, end, 61)
+         limit = end
+         if eq_pos >= 0:
+            limit = eq_pos
+         comma = find_byte(buf, pos, limit, 44)
+         tok_end = limit
+         if comma >= 0:
+            tok_end = comma
+         bit_val = match_mod_name(buf, pos, tok_end)
+         if bit_val > 0:
+            bidx = mod_bit_index(bit_val)
+            mask = bit_or(mask, bit_val, bidx)
+         if comma >= 0:
+            pos = comma + 1
+         else:
+            done = 1
+   return mask
+
+fun resolve_seq_flag(seen_parallel):
+   if seen_parallel == 1:
+      return 0
+   return 1
+
+fun check_min_plan(fmt, mod_mask):
+   if fmt == 2:
+      has_zip = bit_at(mod_mask, 6)
+      if has_zip == 0:
+         say("PROAR_MOD NEED_ZIP")
+         return 1
+      has_sign = bit_at(mod_mask, 10)
+      if has_sign == 0:
+         say("PROAR_MOD NEED_SIGN")
+         return 1
+      say("PROAR_MOD PLAN_APK_OK")
+      return 0
+   if fmt == 1:
+      say("PROAR_MOD PLAN_IMG_OK")
+      return 0
+   if fmt == 3:
+      say("PROAR_MOD PLAN_DEB_OK")
+      return 0
+   if fmt == 4:
+      has_pkg = bit_at(mod_mask, 7)
+      if has_pkg == 0:
+         say("PROAR_MOD NEED_PKG")
+         return 1
+      say("PROAR_MOD PLAN_PKG_OK")
+      return 0
+   if fmt == 5:
+      say("PROAR_MOD PLAN_EXE_OK")
+      return 0
+   if fmt == 6:
+      say("PROAR_MOD PLAN_ISO_OK")
+      return 0
+   say("PROAR_MOD ERR_FMT")
+   return 1
+
+fun main():
+   say("PROAR_MOD PTOOL_V1_12BIT READY")
+   return 0
