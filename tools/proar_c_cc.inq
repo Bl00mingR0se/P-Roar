@@ -685,6 +685,25 @@ fun eq_n(a, b, n):
       i = i + 1
    return 1
 
+fun cmp_n(a, alen, b, blen):
+   mlen = alen
+   if blen < mlen:
+      mlen = blen
+   i = 0
+   cyc i < mlen:
+      ca = load8(a + i)
+      cb = load8(b + i)
+      if ca != cb:
+         if ca < cb:
+            return 0 - 1
+         return 1
+      i = i + 1
+   if alen < blen:
+      return 0 - 1
+   if alen > blen:
+      return 1
+   return 0
+
 fun find_hcache_ep(st, nptr, nlen):
    if nlen <= 0:
       return 0
@@ -700,19 +719,27 @@ fun find_hcache_ep(st, nptr, nlen):
    hcnt = load64(st + 80)
    hsz = load64(st + 88)
    str_off = hc_rd_u32(hp + 12)
-   i = 0
-   cyc i < bcnt:
-      idx = bstart + i
+   lo = 0
+   hi = bcnt - 1
+   cyc lo <= hi:
+      mid = (lo + hi) >> 1
+      idx = bstart + mid
       if idx >= hcnt:
          return 0
       ep = hp + 2064 + idx * 16
+      eoff = hc_rd_u32(ep)
       elen = hc_rd_u32(ep + 4)
-      if elen == nlen:
-         eoff = hc_rd_u32(ep)
-         if str_off + eoff + elen <= hsz:
-            if eq_n(hp + str_off + eoff, nptr, nlen):
-               return ep
-      i = i + 1
+      if str_off + eoff + elen > hsz:
+         return 0
+      cv = cmp_n(hp + str_off + eoff, elen, nptr, nlen)
+      if cv == 0:
+         return ep
+      if cv < 0:
+         lo = mid + 1
+      else:
+         if mid == 0:
+            return 0
+         hi = mid - 1
    return 0
 
 fun emit_hcache_def(st, nptr, nlen):
@@ -2806,7 +2833,7 @@ fun c_atom(st):
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v40i")
+         say("SITE:c_atom:L718:RC13:v41i")
          dump_at(st, 13)
          return 0
       if c_postfix_queue(st, slot, 0) == 1:
@@ -2894,7 +2921,7 @@ fun c_atom(st):
    if c == 0 or c == 41 or c == 44 or c == 59:
       emit_push_imm(st, 0)
       return 0
-   say("SITE:c_atom:L807:RC14:v40i")
+   say("SITE:c_atom:L807:RC14:v41i")
    dump_at(st, 14)
    return 0
 
@@ -4687,7 +4714,7 @@ fun c_stmt(st):
          return 0
    if c == 0 or c == 125:
       return 0
-   say("SITE:c_stmt:L1599:RC31:v40i")
+   say("SITE:c_stmt:L1599:RC31:v41i")
    dump_at(st, 31)
    pfx_sniff(st)
    return 0
