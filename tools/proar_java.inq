@@ -1,0 +1,326 @@
+# P-Roar Module: tools/proar_java.inq (Pass A - On-Demand Java/ClassFile Tool)
+# License: Apache-2.0
+# Targets: Java SE 24 (major 45..68) & Java SE 26 (major 45..70)
+# Architecture: Zero-GC, Zero-Heap, On-Demand Sub-Pass Dispatch
+# Only loads/scans the exact section requested by flag bits; sequential (-s) default.
+
+# --- P-Roar Recipe Module Bitmask Constants ---
+fun mod_java():
+   return 1
+
+fun mod_dex():
+   return 2
+
+fun mod_aapt():
+   return 4
+
+fun mod_aidl():
+   return 8
+
+fun mod_sign():
+   return 16
+
+fun mod_kotlin():
+   return 32
+
+fun flag_seq():
+   return 64
+
+# --- On-Demand Sub-Pass Bitmask Constants ---
+fun pass_header():
+   return 1
+
+fun pass_cpool():
+   return 2
+
+fun pass_lex():
+   return 4
+
+# --- Big-Endian Readers (Direct Memory, Zero Allocation) ---
+fun read_u16_be(buf, off):
+   b0 = load8(buf + off)
+   b1 = load8(buf + off + 1)
+   return b0 * 256 + b1
+
+fun read_u32_be_hi(buf, off):
+   return read_u16_be(buf, off)
+
+fun read_u32_be_lo(buf, off):
+   return read_u16_be(buf, off + 2)
+
+# --- JVMS Magic Check: 0xCAFEBABE (split hi/lo to stay safe under 32-bit limits) ---
+fun is_class_magic(buf, len):
+   if len < 10:
+      return 0
+   hi = read_u32_be_hi(buf, 0)
+   lo = read_u32_be_lo(buf, 0)
+   if hi == 51966:
+      if lo == 47806:
+         return 1
+   return 0
+
+# --- ClassFile Version Gate: SE 24 (45..68) / SE 26 (45..70) ---
+# Returns: 0=invalid, 24=SE 24 or earlier (45..68), 26=SE 25/26 (69..70)
+fun check_class_version(buf, len):
+   ok = is_class_magic(buf, len)
+   if ok == 0:
+      return 0
+   major = read_u16_be(buf, 6)
+   if major < 45:
+      return 0
+   if major <= 68:
+      return 24
+   if major <= 70:
+      return 26
+   return 0
+
+# --- JVMS 4.4 Constant Pool Entry Byte Size (On-Demand Streaming) ---
+# Returns payload byte size after the 1-byte tag, or 0 for unknown tag.
+fun cp_payload_size(buf, pos, max_len):
+   if pos >= max_len:
+      return 0
+   tag = load8(buf + pos)
+   # CONSTANT_Utf8 (1): u2 length + bytes
+   if tag == 1:
+      if pos + 3 > max_len:
+         return 0
+      ulen = read_u16_be(buf, pos + 1)
+      return 2 + ulen
+   # Integer (3), Float (4), Fieldref (9), Methodref (10), InterfaceMethodref (11)
+   if tag == 3:
+      return 4
+   if tag == 4:
+      return 4
+   if tag == 9:
+      return 4
+   if tag == 10:
+      return 4
+   if tag == 11:
+      return 4
+   # NameAndType (12), Dynamic (17), InvokeDynamic (18)
+   if tag == 12:
+      return 4
+   if tag == 17:
+      return 4
+   if tag == 18:
+      return 4
+   # Long (5), Double (6): 8 bytes (occupies 2 constant pool slots)
+   if tag == 5:
+      return 8
+   if tag == 6:
+      return 8
+   # Class (7), String (8), MethodType (16), Module (19), Package (20)
+   if tag == 7:
+      return 2
+   if tag == 8:
+      return 2
+   if tag == 16:
+      return 2
+   if tag == 19:
+      return 2
+   if tag == 20:
+      return 2
+   # MethodHandle (15): reference_kind (1) + reference_index (2)
+   if tag == 15:
+      return 3
+   return 0
+
+# Returns number of constant pool slots consumed by tag (2 for Long/Double, else 1)
+fun cp_slot_width(tag):
+   if tag == 5:
+      return 2
+   if tag == 6:
+      return 2
+   return 1
+
+# Stream-scan constant pool without allocating per-entry objects.
+# Returns end byte offset right after constant_pool[], or 0 on bounds/tag error.
+fun scan_constant_pool(buf, len):
+   ok = is_class_magic(buf, len)
+   if ok == 0:
+      return 0
+   cp_count = read_u16_be(buf, 8)
+   if cp_count == 0:
+      return 0
+   pos = 10
+   idx = 1
+   done = 0
+   cyc done == 0:
+      if idx >= cp_count:
+         done = 1
+      elif pos >= len:
+         return 0
+      else:
+         tag = load8(buf + pos)
+         psz = cp_payload_size(buf, pos, len)
+         if psz == 0:
+            return 0
+         next_pos = pos + 1 + psz
+         if next_pos > len:
+            return 0
+         pos = next_pos
+         idx = idx + cp_slot_width(tag)
+   return pos
+
+# --- Minimal Character Classifiers for .java Pass A Lexer ---
+fun is_ws(c):
+   if c == 32:
+      return 1
+   if c == 9:
+      return 1
+   if c == 10:
+      return 1
+   if c == 13:
+      return 1
+   return 0
+
+fun is_alpha(c):
+   if c >= 65:
+      if c <= 90:
+         return 1
+   if c >= 97:
+      if c <= 122:
+         return 1
+   if c == 95:
+      return 1
+   if c == 36:
+      return 1
+   return 0
+
+fun is_digit(c):
+   if c >= 48:
+      if c <= 57:
+         return 1
+   return 0
+
+fun is_alnum(c):
+   a = is_alpha(c)
+   if a == 1:
+      return 1
+   return is_digit(c)
+
+# Streaming .java token counter (zero heap, handles // and /* */ comments, strings)
+# Returns total token count scanned in one linear pass.
+fun count_java_tokens(buf, len):
+   pos = 0
+   toks = 0
+   done = 0
+   cyc done == 0:
+      if pos >= len:
+         done = 1
+      else:
+         c = load8(buf + pos)
+         if is_ws(c) == 1:
+            pos = pos + 1
+         elif c == 47:
+            # Slash: check // line comment or /* block comment
+            nxt = 0
+            if pos + 1 < len:
+               nxt = load8(buf + pos + 1)
+            if nxt == 47:
+               pos = pos + 2
+               cd = 0
+               cyc cd == 0:
+                  if pos >= len:
+                     cd = 1
+                  elif load8(buf + pos) == 10:
+                     cd = 1
+                     pos = pos + 1
+                  else:
+                     pos = pos + 1
+            elif nxt == 42:
+               pos = pos + 2
+               cd = 0
+               cyc cd == 0:
+                  if pos + 1 >= len:
+                     cd = 1
+                     pos = len
+                  elif load8(buf + pos) == 42:
+                     if load8(buf + pos + 1) == 47:
+                        cd = 1
+                        pos = pos + 2
+                     else:
+                        pos = pos + 1
+                  else:
+                     pos = pos + 1
+            else:
+               toks = toks + 1
+               pos = pos + 1
+         elif c == 34:
+            # String literal "..."
+            toks = toks + 1
+            pos = pos + 1
+            sd = 0
+            cyc sd == 0:
+               if pos >= len:
+                  sd = 1
+               elif load8(buf + pos) == 92:
+                  pos = pos + 2
+               elif load8(buf + pos) == 34:
+                  sd = 1
+                  pos = pos + 1
+               else:
+                  pos = pos + 1
+         elif is_alpha(c) == 1:
+            toks = toks + 1
+            pos = pos + 1
+            id_done = 0
+            cyc id_done == 0:
+               if pos >= len:
+                  id_done = 1
+               elif is_alnum(load8(buf + pos)) == 1:
+                  pos = pos + 1
+               else:
+                  id_done = 1
+         elif is_digit(c) == 1:
+            toks = toks + 1
+            pos = pos + 1
+            nd = 0
+            cyc nd == 0:
+               if pos >= len:
+                  nd = 1
+               elif is_digit(load8(buf + pos)) == 1:
+                  pos = pos + 1
+               else:
+                  nd = 1
+         else:
+            toks = toks + 1
+            pos = pos + 1
+   return toks
+
+# --- Compact On-Demand Dispatcher ---
+# Only invokes the exact sub-pass bits requested in pass_mask.
+# Returns 0 on success, 1 on invalid header/constant pool, 2 if module disabled.
+fun dispatch_java(mod_mask, pass_mask, buf, len):
+   has_java = mod_mask % 2
+   if has_java == 0:
+      say("PROAR_JAVA DISABLED (enable with --java=enabled)")
+      return 2
+   if pass_mask == 0:
+      return 0
+   want_hdr = pass_mask % 2
+   if want_hdr == 1:
+      ver = check_class_version(buf, len)
+      if ver == 0:
+         say("PROAR_JAVA ERR invalid class header or version")
+         return 1
+      say("PROAR_JAVA HEADER_OK")
+   want_cp = (pass_mask / 2) % 2
+   if want_cp == 1:
+      end_off = scan_constant_pool(buf, len)
+      if end_off == 0:
+         say("PROAR_JAVA ERR invalid constant pool")
+         return 1
+      say("PROAR_JAVA CPOOL_OK")
+   want_lex = (pass_mask / 4) % 2
+   if want_lex == 1:
+      ntoks = count_java_tokens(buf, len)
+      if ntoks == 0:
+         say("PROAR_JAVA ERR empty java source")
+         return 1
+      say("PROAR_JAVA LEX_OK")
+   return 0
+
+fun main():
+   say("PROAR_JAVA PASS_A READY (SE24/SE26 ON-DEMAND)")
+   return 0
