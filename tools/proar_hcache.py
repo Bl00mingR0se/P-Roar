@@ -327,7 +327,7 @@ def load_defconfig_defs(src_root: str) -> tuple[dict[str, int], list[str]]:
     cfg_dir = os.path.join(src_root, "arch", "arm64", "configs")
     if not os.path.isdir(cfg_dir):
         return {}, []
-    names = [n.strip() for n in os.environ.get("DEFCONFIG", "microdroid_defconfig,hardening.config").split(",") if n.strip()]
+    names = [n.strip() for n in os.environ.get("DEFCONFIG", "gki_defconfig,microdroid_defconfig,hardening.config,defconfig").split(",") if n.strip()]
     defs: dict[str, int] = {}
     used: list[str] = []
     for name in names:

@@ -104,7 +104,7 @@ mkdir -p "$(dirname "$ERR_DUMP")" 2>/dev/null || true
 : > "$ERR_DUMP"
 
 echo "=========================================="
-echo "P-Roar KERNEL SWEEP v9 (INFERNO v35i) (ARCH=$ARCH, ARM64_ONLY=$ARM64_ONLY, BENCH=$BENCH)"
+echo "P-Roar KERNEL SWEEP v9 (INFERNO v36i) (ARCH=$ARCH, ARM64_ONLY=$ARM64_ONLY, BENCH=$BENCH)"
 echo "Branch: $BRANCH"
 echo "Subdirs: $SUBDIRS"
 echo "Cap: $MAX_FILES files (0 = all)"
@@ -136,20 +136,200 @@ for d in $SUBDIRS; do
 done
 
 SKIPPED=0
+SKIPPED_LOG="$WORK/skipped_arm64.tsv"
+: > "$SKIPPED_LOG"
 if [ "$ARM64_ONLY" = "1" ]; then
-  while IFS= read -r f; do
-    REL="${f#$SRC/}"
-    case "$REL" in
-      lib/raid6/avx*.c|lib/raid6/sse*.c|lib/raid6/mmx.c|lib/raid6/altivec*.c|lib/raid6/vpermxor*.c|lib/raid6/loongarch*.c|lib/raid6/rvv*.c|lib/raid6/s390vx*.c|lib/raid6/recov_avx*.c|lib/raid6/recov_ssse3.c|lib/raid6/recov_rvv.c|lib/raid6/recov_s390*.c)
-        SKIPPED=$((SKIPPED + 1)) ;;
-      lib/zlib_dfltcc/*|*_dfltcc.c)
-        SKIPPED=$((SKIPPED + 1)) ;;
-      lib/test_*.c|lib/tests/*|lib/kunit/*|*_kunit.c|*_test.c|kernel/kunit/*|mm/kfence/kfence_test.c)
-        SKIPPED=$((SKIPPED + 1)) ;;
-      *)
-        echo "$f" >> "$LIST" ;;
-    esac
-  done < "$RAW_LIST"
+  if command -v python3 >/dev/null 2>&1; then
+    SKIPPED=$(python3 - "$SRC" "$RAW_LIST" "$LIST" "$SKIPPED_LOG" << 'KBPY'
+import os, re, sys
+src, raw_list, out_list, skip_log = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+
+NON_ARM64_CFG = {
+    "CONFIG_X86", "CONFIG_X86_32", "CONFIG_X86_64", "CONFIG_X86_PAE",
+    "CONFIG_S390", "CONFIG_PPC", "CONFIG_PPC32", "CONFIG_PPC64",
+    "CONFIG_RISCV", "CONFIG_LOONGARCH", "CONFIG_ARM", "CONFIG_MIPS",
+    "CONFIG_SPARC", "CONFIG_SPARC32", "CONFIG_SPARC64", "CONFIG_SH",
+    "CONFIG_SUPERH", "CONFIG_UML", "CONFIG_ALPHA", "CONFIG_M68K",
+    "CONFIG_PARISC", "CONFIG_XTENSA", "CONFIG_MICROBLAZE", "CONFIG_NIOS2",
+    "CONFIG_OPENRISC", "CONFIG_HEXAGON", "CONFIG_CSKY", "CONFIG_ARC",
+    "CONFIG_ZLIB_DFLTCC", "CONFIG_PPC_PSERIES", "CONFIG_ALTIVEC",
+    "CONFIG_KUNIT", "CONFIG_KUNIT_TEST", "CONFIG_X86_FEATURE_NAMES",
+}
+ARM64_CFG = {"CONFIG_ARM64", "CONFIG_64BIT", "CONFIG_NEON", "CONFIG_KERNEL_MODE_NEON", "CONFIG_ARM64_MODULE_PLTS"}
+
+# Also load enabled CONFIG_ flags from arm64 defconfigs for transparency
+cfg_dir = os.path.join(src, "arch", "arm64", "configs")
+defcfg_names = [n.strip() for n in os.environ.get("DEFCONFIG", "gki_defconfig,microdroid_defconfig,hardening.config,defconfig").split(",") if n.strip()]
+enabled_cfg = set(ARM64_CFG)
+if os.path.isdir(cfg_dir):
+    for name in defcfg_names:
+        p = os.path.join(cfg_dir, name)
+        if not os.path.isfile(p):
+            continue
+        with open(p, "r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                ln = raw.strip()
+                if ln.startswith("CONFIG_") and "=" in ln:
+                    k, v = ln.split("=", 1)
+                    if v.strip() in ("y", "m"):
+                        enabled_cfg.add(k.strip())
+
+# Parse Kbuild Makefiles per directory to map stem.c -> set of gating arch flags / ifeq blocks
+def read_logical_lines(path):
+    lines = []
+    cur = ""
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            s = raw.split("#", 1)[0].rstrip("\r\n")
+            if s.endswith("\\"):
+                cur += s[:-1] + " "
+            else:
+                cur += s
+                if cur.strip():
+                    lines.append(cur.strip())
+                cur = ""
+    if cur.strip():
+        lines.append(cur.strip())
+    return lines
+
+makefile_cache = {}
+def parse_makefile_dir(d):
+    if d in makefile_cache:
+        return makefile_cache[d]
+    info = {}  # obj_stem -> {"uncond": bool, "cfg_on": set(), "cfg_off": set(), "arch_only_non_arm64": bool}
+    mp = os.path.join(d, "Makefile")
+    if not os.path.isfile(mp):
+        makefile_cache[d] = info
+        return info
+    stack = []  # list of (kind, is_non_arm64_only, is_arm64)
+    obj_re = re.compile(r"^(?:obj|lib|hostprogs|targets)-(y|m|\$\((CONFIG_[A-Z0-9_]+)\))\s*[+:]?=\s*(.*)$")
+    for ln in read_logical_lines(mp):
+        m_if = re.match(r"^(ifeq|ifneq|ifdef|ifndef)\s+(.*)$", ln)
+        if m_if:
+            kw, expr = m_if.group(1), m_if.group(2)
+            toks = set(re.findall(r"CONFIG_[A-Z0-9_]+|ARCH|x86|i386|arm64|aarch64|riscv|s390|powerpc|ppc|mips|loongarch", expr))
+            is_non = False
+            is_a64 = False
+            if toks & NON_ARM64_CFG:
+                is_non = (kw in ("ifeq", "ifdef"))
+                is_a64 = (kw in ("ifneq", "ifndef"))
+            elif "ARCH" in toks:
+                if "arm64" in toks or "aarch64" in toks:
+                    is_a64 = (kw in ("ifeq", "ifdef"))
+                    is_non = (kw in ("ifneq", "ifndef"))
+                elif toks & {"x86", "i386", "riscv", "s390", "powerpc", "ppc", "mips", "loongarch"}:
+                    is_non = (kw in ("ifeq", "ifdef"))
+                    is_a64 = (kw in ("ifneq", "ifndef"))
+            stack.append((is_non, is_a64))
+            continue
+        if ln == "else":
+            if stack:
+                n, a = stack[-1]
+                stack[-1] = (a, n)
+            continue
+        if ln == "endif":
+            if stack:
+                stack.pop()
+            continue
+        m = obj_re.match(ln)
+        if not m:
+            continue
+        tgt_cfg = m.group(2)
+        rhs = m.group(3)
+        in_non = any(n for n, _ in stack)
+        in_a64 = any(a for _, a in stack)
+        for tok in rhs.split():
+            if not tok.endswith(".o"):
+                continue
+            stem = tok[:-2]
+            ent = info.setdefault(stem, {"keep": False, "non_arm64": False, "cfg_seen": set()})
+            if tgt_cfg:
+                ent["cfg_seen"].add(tgt_cfg)
+                if tgt_cfg in NON_ARM64_CFG and not in_a64:
+                    ent["non_arm64"] = True
+                elif tgt_cfg in ARM64_CFG or (tgt_cfg in enabled_cfg and not in_non):
+                    ent["keep"] = True
+                elif in_non and not in_a64:
+                    ent["non_arm64"] = True
+                else:
+                    ent["keep"] = True
+            else:
+                if in_non and not in_a64:
+                    ent["non_arm64"] = True
+                else:
+                    ent["keep"] = True
+    makefile_cache[d] = info
+    return info
+
+# Known non-ARM64 SIMD/arch filenames where Makefiles use dynamic $(eval)/$(wildcard) rules
+FALLBACK_NON_ARM64_RE = re.compile(
+    r"^lib/raid6/(?:avx|sse|mmx|altivec|vpermxor|loongarch|rvv|s390vx|recov_avx|recov_ssse3|recov_rvv|recov_s390).*\.c$"
+    r"|^lib/zlib_dfltcc/"
+    r"|_dfltcc\.c$"
+)
+TEST_RE = re.compile(
+    r"^lib/test_.*\.c$|^lib/tests/|^lib/kunit/|_kunit\.c$|_test\.c$|^kernel/kunit/|^mm/kfence/kfence_test\.c$"
+)
+
+kept = []
+skipped = []
+reasons = {}
+def add_skip(rel, reason):
+    skipped.append((reason, rel))
+    reasons[reason] = reasons.get(reason, 0) + 1
+
+with open(raw_list, "r", encoding="utf-8", errors="replace") as fh:
+    for raw in fh:
+        fp = raw.strip()
+        if not fp:
+            continue
+        rel = fp[len(src) + 1:] if fp.startswith(src + os.sep) else fp
+        if TEST_RE.search(rel):
+            add_skip(rel, "test_or_kunit")
+            continue
+        d = os.path.dirname(fp)
+        stem = os.path.splitext(os.path.basename(fp))[0]
+        minfo = parse_makefile_dir(d)
+        ent = minfo.get(stem)
+        if ent and ent["non_arm64"] and not ent["keep"]:
+            add_skip(rel, "kbuild_non_arm64")
+            continue
+        if FALLBACK_NON_ARM64_RE.search(rel):
+            add_skip(rel, "non_arm64_arch_simd")
+            continue
+        kept.append(fp)
+
+with open(out_list, "w", encoding="utf-8") as fo:
+    for fp in kept:
+        fo.write(fp + "\n")
+with open(skip_log, "w", encoding="utf-8") as fs:
+    for reason, rel in skipped:
+        fs.write(f"{reason}\t{rel}\n")
+
+summary = ", ".join(f"{k}={v}" for k, v in sorted(reasons.items()))
+print(len(skipped))
+if summary:
+    sys.stderr.write(f"[STEP] ARM64 filter breakdown: {summary}\n")
+KBPY
+)
+  else
+    while IFS= read -r f; do
+      REL="${f#$SRC/}"
+      case "$REL" in
+        lib/raid6/avx*.c|lib/raid6/sse*.c|lib/raid6/mmx.c|lib/raid6/altivec*.c|lib/raid6/vpermxor*.c|lib/raid6/loongarch*.c|lib/raid6/rvv*.c|lib/raid6/s390vx*.c|lib/raid6/recov_avx*.c|lib/raid6/recov_ssse3.c|lib/raid6/recov_rvv.c|lib/raid6/recov_s390*.c)
+          SKIPPED=$((SKIPPED + 1)); printf "non_arm64_arch_simd	%s
+" "$REL" >> "$SKIPPED_LOG" ;;
+        lib/zlib_dfltcc/*|*_dfltcc.c)
+          SKIPPED=$((SKIPPED + 1)); printf "non_arm64_arch_simd	%s
+" "$REL" >> "$SKIPPED_LOG" ;;
+        lib/test_*.c|lib/tests/*|lib/kunit/*|*_kunit.c|*_test.c|kernel/kunit/*|mm/kfence/kfence_test.c)
+          SKIPPED=$((SKIPPED + 1)); printf "test_or_kunit	%s
+" "$REL" >> "$SKIPPED_LOG" ;;
+        *)
+          echo "$f" >> "$LIST" ;;
+      esac
+    done < "$RAW_LIST"
+  fi
 else
   cp "$RAW_LIST" "$LIST"
 fi
