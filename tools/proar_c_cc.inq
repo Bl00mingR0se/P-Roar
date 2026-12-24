@@ -1074,6 +1074,45 @@ fun c_atom(st):
          if match_kw(nptr, nlen, "EOPNOTSUPP"):
             emit_push_imm(st, 95)
             return 0
+         if match_kw(nptr, nlen, "F_OK"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "X_OK"):
+            emit_push_imm(st, 1)
+            return 0
+         if match_kw(nptr, nlen, "W_OK"):
+            emit_push_imm(st, 2)
+            return 0
+         if match_kw(nptr, nlen, "R_OK"):
+            emit_push_imm(st, 4)
+            return 0
+         if match_kw(nptr, nlen, "O_RDONLY"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "O_WRONLY"):
+            emit_push_imm(st, 1)
+            return 0
+         if match_kw(nptr, nlen, "O_RDWR"):
+            emit_push_imm(st, 2)
+            return 0
+         if match_kw(nptr, nlen, "O_CREAT"):
+            emit_push_imm(st, 64)
+            return 0
+         if match_kw(nptr, nlen, "O_EXCL"):
+            emit_push_imm(st, 128)
+            return 0
+         if match_kw(nptr, nlen, "O_TRUNC"):
+            emit_push_imm(st, 512)
+            return 0
+         if match_kw(nptr, nlen, "O_APPEND"):
+            emit_push_imm(st, 1024)
+            return 0
+         if match_kw(nptr, nlen, "O_NONBLOCK"):
+            emit_push_imm(st, 2048)
+            return 0
+         if match_kw(nptr, nlen, "O_CLOEXEC"):
+            emit_push_imm(st, 524288)
+            return 0
          if match_kw(nptr, nlen, "CONFIG_KMSAN"):
             emit_push_imm(st, 0)
             return 0
@@ -1083,7 +1122,7 @@ fun c_atom(st):
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v7")
+         say("SITE:c_atom:L718:RC13:v8")
          dump_at(st, 13)
          return 0
       if peek(st) == 91:
@@ -2256,7 +2295,7 @@ fun c_stmt(st):
          if peek(st) == 59:
             adv(st)
          return 0
-   say("SITE:c_stmt:L1599:RC31:v7")
+   say("SITE:c_stmt:L1599:RC31:v8")
    dump_at(st, 31)
    return 0
 
