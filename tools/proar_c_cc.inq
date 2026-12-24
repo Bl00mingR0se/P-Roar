@@ -292,8 +292,10 @@ fun emit_sse2_op(st, op):
    return 0
 
 fun fn_add(st, nptr, nlen, off):
+   if nlen > 23:
+      nlen = 23
    fc = load64(st + 176)
-   if fc >= 128 or nlen > 23:
+   if fc >= 128:
       store64(st + 136, 15)
       return 0
    base = load64(st + 168) + fc * 32
@@ -303,6 +305,8 @@ fun fn_add(st, nptr, nlen, off):
    return 0
 
 fun fn_find(st, nptr, nlen):
+   if nlen > 23:
+      nlen = 23
    fp = load64(st + 168)
    fc = load64(st + 176)
    i = 0
@@ -456,6 +460,8 @@ fun skip_ws(st):
    return 0
 
 fun sym_find(st, nptr, nlen):
+   if nlen > 23:
+      nlen = 23
    sp = load64(st + 56)
    sc = load64(st + 64)
    i = 0
@@ -467,11 +473,13 @@ fun sym_find(st, nptr, nlen):
    return 0
 
 fun sym_add(st, nptr, nlen):
+   if nlen > 23:
+      nlen = 23
    ex = sym_find(st, nptr, nlen)
    if ex > 0:
       return ex
    sc = load64(st + 64)
-   if sc >= 128 or nlen > 23:
+   if sc >= 128:
       store64(st + 136, 11)
       return 1
    slot = sc + 1
@@ -1113,6 +1121,12 @@ fun c_atom(st):
          if match_kw(nptr, nlen, "O_CLOEXEC"):
             emit_push_imm(st, 524288)
             return 0
+         if match_kw(nptr, nlen, "PROPERTY_VALUE_MAX"):
+            emit_push_imm(st, 92)
+            return 0
+         if match_kw(nptr, nlen, "PROPERTY_KEY_MAX"):
+            emit_push_imm(st, 32)
+            return 0
          if match_kw(nptr, nlen, "CONFIG_KMSAN"):
             emit_push_imm(st, 0)
             return 0
@@ -1122,7 +1136,7 @@ fun c_atom(st):
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v8")
+         say("SITE:c_atom:L718:RC13:v9")
          dump_at(st, 13)
          return 0
       if peek(st) == 91:
@@ -2295,7 +2309,7 @@ fun c_stmt(st):
          if peek(st) == 59:
             adv(st)
          return 0
-   say("SITE:c_stmt:L1599:RC31:v8")
+   say("SITE:c_stmt:L1599:RC31:v9")
    dump_at(st, 31)
    return 0
 
