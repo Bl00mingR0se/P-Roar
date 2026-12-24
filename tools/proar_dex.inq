@@ -1,0 +1,118 @@
+# P-Roar .ptool Module: tools/proar_dex.inq (mod_id = 8)
+# License: Apache-2.0
+# Purpose: Android DEX 035 header writer, magic validator & checksum/layout skeleton.
+# Zero heap allocation; pure Stage-0 .inq.
+
+fun mod_id_dex():
+   return 8
+
+fun dex_header_size():
+   return 112
+
+fun dex_endian_constant():
+   # 0x12345678
+   return 305419896
+
+# --- Little-Endian Writers/Readers ---
+fun write_u16_le(buf, off, val):
+   hi = val / 256
+   lo = val - hi * 256
+   store8(buf + off, lo)
+   store8(buf + off + 1, hi)
+   return 0
+
+fun write_u32_le(buf, off, val):
+   hi = val / 65536
+   lo = val - hi * 65536
+   write_u16_le(buf, off, lo)
+   write_u16_le(buf, off + 2, hi)
+   return 0
+
+fun read_u16_le(buf, off):
+   b0 = load8(buf + off)
+   b1 = load8(buf + off + 1)
+   return b0 + b1 * 256
+
+fun read_u32_le(buf, off):
+   lo = read_u16_le(buf, off)
+   hi = read_u16_le(buf, off + 2)
+   return lo + hi * 65536
+
+# --- Zero-Fill 112-Byte DEX Header ---
+fun dex_zero_hdr(buf, cap):
+   if cap < 112:
+      return 0
+   i = 0
+   done = 0
+   cyc done == 0:
+      if i >= 112:
+         done = 1
+      else:
+         store8(buf + i, 0)
+         i = i + 1
+   return 112
+
+# --- Check DEX 035 Magic: "dex\n035\0" (100,101,120,10,48,51,53,0) ---
+fun is_dex035_magic(buf, len):
+   if len < 112:
+      return 0
+   b0 = load8(buf)
+   b1 = load8(buf + 1)
+   b2 = load8(buf + 2)
+   b3 = load8(buf + 3)
+   b4 = load8(buf + 4)
+   b5 = load8(buf + 5)
+   b6 = load8(buf + 6)
+   b7 = load8(buf + 7)
+   if b0 == 100:
+      if b1 == 101:
+         if b2 == 120:
+            if b3 == 10:
+               if b4 == 48:
+                  if b5 == 51:
+                     if b6 == 53:
+                        if b7 == 0:
+                           return 1
+   return 0
+
+# --- Write Minimal DEX 035 Header (112 bytes) ---
+fun dex_write_header(buf, cap, file_size, map_off):
+   z = dex_zero_hdr(buf, cap)
+   if z == 0:
+      return 0
+   # magic "dex\n035\0"
+   store8(buf, 100)
+   store8(buf + 1, 101)
+   store8(buf + 2, 120)
+   store8(buf + 3, 10)
+   store8(buf + 4, 48)
+   store8(buf + 5, 51)
+   store8(buf + 6, 53)
+   store8(buf + 7, 0)
+   # file_size at 32, header_size=112 at 36, endian_tag at 40, map_off at 52
+   write_u32_le(buf, 32, file_size)
+   write_u32_le(buf, 36, 112)
+   write_u32_le(buf, 40, 305419896)
+   write_u32_le(buf, 52, map_off)
+   return 112
+
+# --- Read file_size Field From DEX Header ---
+fun dex_get_file_size(buf, len):
+   ok = is_dex035_magic(buf, len)
+   if ok == 0:
+      return 0
+   return read_u32_le(buf, 32)
+
+# --- Adler32-Style Header Checksum Bounds Stub (offsets 12..len) ---
+# Returns 1 when file_size >= 112 and <= buf len.
+fun dex_check_bounds(buf, len):
+   fs = dex_get_file_size(buf, len)
+   if fs < 112:
+      return 0
+   if fs > len:
+      return 0
+   return 1
+
+fun main():
+   say("PROAR_DEX PTOOL_8 (DEX035) READY")
+   return 0
