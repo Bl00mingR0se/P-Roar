@@ -548,7 +548,19 @@ fun c_atom(st):
          adv(st)
       clen = load64(st + 16) - sv
       cptr = load64(st + 0) + sv
-      if is_c_type_td(st, cptr, clen) or match_kw(cptr, clen, "struct") or match_kw(cptr, clen, "union") or match_kw(cptr, clen, "enum"):
+      is_ptr_cast = 0
+      pc_save = load64(st + 16)
+      skip_ws(st)
+      if clen > 0 and peek(st) == 42:
+         adv(st)
+         skip_ws(st)
+         cyc peek(st) == 42:
+            adv(st)
+            skip_ws(st)
+         if peek(st) == 41:
+            is_ptr_cast = 1
+      store64(st + 16, pc_save)
+      if is_ptr_cast == 1 or is_c_type_td(st, cptr, clen) or match_kw(cptr, clen, "struct") or match_kw(cptr, clen, "union") or match_kw(cptr, clen, "enum"):
          cd = 1
          cyc cd > 0 and peek(st) != 0:
             if peek(st) == 40:
@@ -950,8 +962,9 @@ fun c_atom(st):
          if peek(st) == 41:
             adv(st)
          else:
-            say("SITE:c_atom:L669:RC12")
-            dump_at(st, 12)
+            if load64(st + 136) == 0:
+               say("SITE:c_atom:L669:RC12:v11")
+               dump_at(st, 12)
          if match_kw(nptr, nlen, "load8"):
             emit_pop(st, 0)
             emit_insn(st, 960495616)
@@ -1130,6 +1143,81 @@ fun c_atom(st):
          if match_kw(nptr, nlen, "errno"):
             emit_push_imm(st, 0)
             return 0
+         if match_kw(nptr, nlen, "EINTR"):
+            emit_push_imm(st, 4)
+            return 0
+         if match_kw(nptr, nlen, "EBADF"):
+            emit_push_imm(st, 9)
+            return 0
+         if match_kw(nptr, nlen, "EAGAIN"):
+            emit_push_imm(st, 11)
+            return 0
+         if match_kw(nptr, nlen, "EWOULDBLOCK"):
+            emit_push_imm(st, 11)
+            return 0
+         if match_kw(nptr, nlen, "EBUSY"):
+            emit_push_imm(st, 16)
+            return 0
+         if match_kw(nptr, nlen, "EEXIST"):
+            emit_push_imm(st, 17)
+            return 0
+         if match_kw(nptr, nlen, "ENODEV"):
+            emit_push_imm(st, 19)
+            return 0
+         if match_kw(nptr, nlen, "ENOTDIR"):
+            emit_push_imm(st, 20)
+            return 0
+         if match_kw(nptr, nlen, "EISDIR"):
+            emit_push_imm(st, 21)
+            return 0
+         if match_kw(nptr, nlen, "ENFILE"):
+            emit_push_imm(st, 23)
+            return 0
+         if match_kw(nptr, nlen, "EMFILE"):
+            emit_push_imm(st, 24)
+            return 0
+         if match_kw(nptr, nlen, "ENOTTY"):
+            emit_push_imm(st, 25)
+            return 0
+         if match_kw(nptr, nlen, "ESPIPE"):
+            emit_push_imm(st, 29)
+            return 0
+         if match_kw(nptr, nlen, "EROFS"):
+            emit_push_imm(st, 30)
+            return 0
+         if match_kw(nptr, nlen, "EPIPE"):
+            emit_push_imm(st, 32)
+            return 0
+         if match_kw(nptr, nlen, "ENOSYS"):
+            emit_push_imm(st, 38)
+            return 0
+         if match_kw(nptr, nlen, "ETIMEDOUT"):
+            emit_push_imm(st, 110)
+            return 0
+         if match_kw(nptr, nlen, "ECONNREFUSED"):
+            emit_push_imm(st, 111)
+            return 0
+         if match_kw(nptr, nlen, "F_DUPFD"):
+            emit_push_imm(st, 0)
+            return 0
+         if match_kw(nptr, nlen, "F_GETFD"):
+            emit_push_imm(st, 1)
+            return 0
+         if match_kw(nptr, nlen, "F_SETFD"):
+            emit_push_imm(st, 2)
+            return 0
+         if match_kw(nptr, nlen, "F_GETFL"):
+            emit_push_imm(st, 3)
+            return 0
+         if match_kw(nptr, nlen, "F_SETFL"):
+            emit_push_imm(st, 4)
+            return 0
+         if match_kw(nptr, nlen, "F_DUPFD_CLOEXEC"):
+            emit_push_imm(st, 1030)
+            return 0
+         if match_kw(nptr, nlen, "FD_CLOEXEC"):
+            emit_push_imm(st, 1)
+            return 0
          if match_kw(nptr, nlen, "CONFIG_KMSAN"):
             emit_push_imm(st, 0)
             return 0
@@ -1139,7 +1227,7 @@ fun c_atom(st):
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v10")
+         say("SITE:c_atom:L718:RC13:v11")
          dump_at(st, 13)
          return 0
       if peek(st) == 91:
@@ -2345,7 +2433,7 @@ fun c_stmt(st):
          if peek(st) == 59:
             adv(st)
          return 0
-   say("SITE:c_stmt:L1599:RC31:v10")
+   say("SITE:c_stmt:L1599:RC31:v11")
    dump_at(st, 31)
    return 0
 
