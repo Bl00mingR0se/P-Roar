@@ -1,0 +1,67 @@
+# P-Roar Core Group 3 (2/4): tools/proar_hidl.inq
+# License: Apache-2.0
+# Purpose: Legacy/Treble .hal HIDL interface detector & keyword classifier.
+# Zero heap allocation; pure Stage-0 .inq.
+
+# --- Extension Check: ".hal" (4 bytes) ---
+fun is_hal_ext(buf, start, end):
+   if end - start < 4:
+      return 0
+   c0 = load8(buf + end - 4)
+   c1 = load8(buf + end - 3)
+   c2 = load8(buf + end - 2)
+   c3 = load8(buf + end - 1)
+   if c0 == 46:
+      if c1 == 104:
+         if c2 == 97:
+            if c3 == 108:
+               return 1
+   return 0
+
+# --- HIDL Keyword Classifier (1=package, 2=interface, 3=generates, 4=struct, 0=other) ---
+fun hidl_classify_kw(buf, start, end):
+   slen = end - start
+   if slen == 6:
+      c0 = load8(buf + start)
+      c1 = load8(buf + start + 1)
+      # "struct"
+      if c0 == 115:
+         if c1 == 116:
+            return 4
+   if slen == 7:
+      c0 = load8(buf + start)
+      c1 = load8(buf + start + 1)
+      # "package"
+      if c0 == 112:
+         if c1 == 97:
+            return 1
+   if slen == 9:
+      c0 = load8(buf + start)
+      c1 = load8(buf + start + 1)
+      # "interface"
+      if c0 == 105:
+         if c1 == 110:
+            return 2
+      # "generates"
+      if c0 == 103:
+         if c1 == 101:
+            return 3
+   return 0
+
+# --- Check Legacy Version Separator '@' (ASCII 64) ---
+fun hidl_has_version_at(buf, start, end):
+   pos = start
+   done = 0
+   cyc done == 0:
+      if pos >= end:
+         done = 1
+      else:
+         b = load8(buf + pos)
+         if b == 64:
+            return 1
+         pos = pos + 1
+   return 0
+
+fun main():
+   say("PROAR_HIDL CORE READY")
+   return 0
