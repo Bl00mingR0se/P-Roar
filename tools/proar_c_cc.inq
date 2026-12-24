@@ -1833,6 +1833,46 @@ fun c_stmt(st):
          if peek(st) == 59:
             adv(st)
          return 0
+      if c0 == 60:
+         if c1 == 60:
+            if peek_at(st, 2) == 61:
+               store64(st + 16, load64(st + 16) + 3)
+               slot = sym_find(st, nptr, nlen)
+               if slot == 0:
+                  slot = sym_add(st, nptr, nlen)
+               emit_load_slot(st, slot)
+               c_cmp(st)
+               emit_pop(st, 1)
+               emit_pop(st, 0)
+               emit_insn(st, 2596347904)
+               emit_push(st, 0)
+               emit_store_slot(st, slot)
+               skip_ws(st)
+               if peek(st) == 59:
+                  adv(st)
+               return 0
+      if c0 == 62:
+         if c1 == 62:
+            if peek_at(st, 2) == 61:
+               store64(st + 16, load64(st + 16) + 3)
+               slot = sym_find(st, nptr, nlen)
+               if slot == 0:
+                  slot = sym_add(st, nptr, nlen)
+               emit_load_slot(st, slot)
+               c_cmp(st)
+               emit_pop(st, 1)
+               emit_pop(st, 0)
+               emit_insn(st, 2596348928)
+               emit_push(st, 0)
+               emit_store_slot(st, slot)
+               skip_ws(st)
+               if peek(st) == 59:
+                  adv(st)
+               return 0
+      if c0 == 59:
+         if match_kw(nptr, nlen, "fallthrough"):
+            adv(st)
+            return 0
       if c0 == 58:
          adv(st)
          return 0
@@ -2030,37 +2070,6 @@ fun c_stmt(st):
          if peek(st) == 59:
             adv(st)
          return 0
-      if c0 == 60 and peek_at(st, 1) == 60 and peek_at(st, 2) == 61:
-         store64(st + 16, load64(st + 16) + 3)
-         c_cmp(st)
-         slot = sym_add(st, nptr, nlen)
-         emit_pop(st, 1)
-         emit_load_slot(st, slot)
-         emit_pop(st, 0)
-         emit_insn(st, 2596347904)
-         emit_push(st, 0)
-         emit_store_slot(st, slot)
-         skip_ws(st)
-         if peek(st) == 59:
-            adv(st)
-         return 0
-      if c0 == 62 and peek_at(st, 1) == 62 and peek_at(st, 2) == 61:
-         store64(st + 16, load64(st + 16) + 3)
-         c_cmp(st)
-         slot = sym_add(st, nptr, nlen)
-         emit_pop(st, 1)
-         emit_load_slot(st, slot)
-         emit_pop(st, 0)
-         emit_insn(st, 2596348928)
-         emit_push(st, 0)
-         emit_store_slot(st, slot)
-         skip_ws(st)
-         if peek(st) == 59:
-            adv(st)
-         return 0
-      if c0 == 59 and match_kw(nptr, nlen, "fallthrough"):
-         adv(st)
-         return 0
       if c0 == 61:
          adv(st)
          c_cmp(st)
@@ -2078,7 +2087,7 @@ fun c_stmt(st):
          if peek(st) == 59:
             adv(st)
          return 0
-   say("SITE:c_stmt:L1599:RC31")
+   say("SITE:c_stmt:L1599:RC31:v3")
    dump_at(st, 31)
    return 0
 
