@@ -32,7 +32,7 @@ fun w64(p, v):
 fun r64(p):
    lo = load8(p) + load8(p + 1) * 256 + load8(p + 2) * 65536 + load8(p + 3) * 16777216
    hi = load8(p + 4) + load8(p + 5) * 256 + load8(p + 6) * 65536 + load8(p + 7) * 16777216
-   return lo + hi * 4294967296
+   return lo + hi * 65536 * 65536
 
 fun copy_cstr(dst, src):
    i = 0
