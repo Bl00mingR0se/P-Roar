@@ -141,7 +141,7 @@ mkdir -p "$(dirname "$ERR_DUMP")" 2>/dev/null || true
 : > "$ERR_DUMP"
 
 echo "=========================================="
-echo "P-Roar KERNEL SWEEP v9 (INFERNO v40i) (ARCH=$ARCH, ARM64_ONLY=$ARM64_ONLY, BENCH=$BENCH)"
+echo "P-Roar KERNEL SWEEP v9 (INFERNO v41i) (ARCH=$ARCH, ARM64_ONLY=$ARM64_ONLY, BENCH=$BENCH)"
 echo "Branch: $BRANCH"
 echo "Subdirs: $SUBDIRS | STD: $STD"
 echo "Cap: $MAX_FILES files (0 = all)"
@@ -401,17 +401,70 @@ if [ "$HCACHE" = "1" ] && command -v python3 >/dev/null 2>&1; then
     python3 "$TOOLS_DIR/update_kernel_def.py" --check --src-root "$SRC" || true
   fi
   if [ -f "$HCACHE_PY" ]; then
-    echo "[STEP] Running fat-header pre-cache scan (min_files=$HCACHE_MIN_FILES)..."
-    python3 "$HCACHE_PY" scan "$RUN_LIST" \
-      --inc "$SRC/include" \
-      --inc "$SRC/arch/arm64/include" \
-      --inc "$SRC/include/uapi" \
-      --inc "$SRC/arch/arm64/include/uapi" \
-      --inc "$SRC/include/generated" \
-      --inc "$SRC/include/generated/uapi" \
-      --inc "$SRC/include" --inc "$SRC/arch/arm64/include" \
-      --cache-dir "$HCACHE_DIR" --arch "$ARCH" \
-      --min-files "$HCACHE_MIN_FILES" || true
+    mkdir -p "$HCACHE_DIR"
+    sync_stamp() {
+      if [ -f "$1" ]; then
+        if [ ! -f "$2" ] || ! cmp -s "$1" "$2"; then cp -f "$1" "$2"; fi
+      else
+        if [ ! -f "$2" ]; then : > "$2"; fi
+      fi
+    }
+    RL_STAMP="$HCACHE_DIR/.run_list.stamp"
+    LM_STAMP="$HCACHE_DIR/.linux_macros.stamp"
+    KD_STAMP="$HCACHE_DIR/.kernel_def.stamp"
+    sync_stamp "$RUN_LIST" "$RL_STAMP"
+    sync_stamp "$TOOLS_DIR/linux_macros.def" "$LM_STAMP"
+    sync_stamp "$TOOLS_DIR/kernel.def" "$KD_STAMP"
+    PY_BIN="$(command -v python3)"
+    SH_BIN="$(command -v sh || echo /bin/sh)"
+    HC_WRAP="$RUN/run_hcache_scan.sh"
+    cat > "$HC_WRAP" << HC_EOF
+#!/bin/sh
+export PATH="$(dirname "$PY_BIN"):/usr/bin:/bin"
+exec "$PY_BIN" "$HCACHE_PY" scan "$RUN_LIST" \
+  --inc "$SRC/include" \
+  --inc "$SRC/arch/arm64/include" \
+  --inc "$SRC/include/uapi" \
+  --inc "$SRC/arch/arm64/include/uapi" \
+  --inc "$SRC/include/generated" \
+  --inc "$SRC/include/generated/uapi" \
+  --cache-dir "$HCACHE_DIR" --arch "$ARCH" \
+  --min-files "$HCACHE_MIN_FILES"
+HC_EOF
+    chmod +x "$HC_WRAP"
+    NINJA_BIN="${NINJA_BIN:-}"
+    if [ -z "$NINJA_BIN" ]; then
+      if [ -n "${CC_BIN:-}" ] && [ -x "$(dirname "$CC_BIN")/proar_ninja-arm64" ]; then
+        NINJA_BIN="$(dirname "$CC_BIN")/proar_ninja-arm64"
+      elif [ -x "$HOME/proar_kern_full/proar_ninja-arm64" ]; then
+        NINJA_BIN="$HOME/proar_kern_full/proar_ninja-arm64"
+      fi
+    fi
+    HC_T0=$(now_ms)
+    if [ -n "$NINJA_BIN" ] && [ -x "$NINJA_BIN" ]; then
+      HC_NINJA="$RUN/hcache.ninja"
+      cat > "$HC_NINJA" << NJ_EOF
+ninja_required_version = 1.12
+rule hcache_scan
+  command = $SH_BIN $HC_WRAP
+  restat = 1
+build $HCACHE_DIR/hcache_idx.bin: hcache_scan $RL_STAMP $LM_STAMP $KD_STAMP
+NJ_EOF
+      echo "[STEP] Coordinating fat-header cache via proar_ninja (min_files=$HCACHE_MIN_FILES)..."
+      if "$NINJA_BIN" build "$HC_NINJA" -k1; then
+        HC_MODE="proar_ninja"
+      else
+        echo "[WARN] proar_ninja failed for hcache edge; running wrapper directly"
+        sh "$HC_WRAP" || true
+        HC_MODE="python3-fallback"
+      fi
+    else
+      echo "[STEP] Running fat-header pre-cache scan (min_files=$HCACHE_MIN_FILES)..."
+      sh "$HC_WRAP" || true
+      HC_MODE="python3"
+    fi
+    HC_T1=$(now_ms)
+    echo "[STEP] hcache coordinated in $((HC_T1 - HC_T0))ms via $HC_MODE"
     if [ -f "$HCACHE_DIR/hcache_idx.bin" ]; then
       cp -f "$HCACHE_DIR/hcache_idx.bin" "$RUN/hcache_idx.bin"
       echo "[STEP] Staged lazy HCID cache index -> $RUN/hcache_idx.bin ($(wc -c < "$RUN/hcache_idx.bin")B)"
