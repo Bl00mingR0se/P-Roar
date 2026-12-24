@@ -1,6 +1,5 @@
 # Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
-# tools/proar_tui.inq - Hidden Power-User TUI Environment (Easter Egg)
-# Classic MS-Edit style VT100/ANSI chrome rendered directly from pure .inq!
+# tools/proar_tui.inq - Phase 3 Skin: MS-Edit VT100/ANSI Chrome + .ptool Toggle View
 # Zero ncurses | Zero libc | Zero heap | Single 16 KiB mmap arena
 # Works identically in Termux on Android phones and PC terminals.
 
@@ -41,6 +40,14 @@ fun tui_put_reset(tmp):
    store8(tmp + 3, 109)
    return tui_write_all(1, tmp, 4)
 
+fun tui_bit_on(mask, bit_val):
+   q = mask / bit_val
+   q2 = q / 2
+   rem = q - q2 * 2
+   if rem == 1:
+      return 1
+   return 0
+
 fun tui_menu_row(tmp, label, key, selected):
    if selected == 1:
       tui_put_sgr2(tmp, 42, 30)
@@ -54,43 +61,111 @@ fun tui_menu_row(tmp, label, key, selected):
    tui_puts("\n")
    return 0
 
+fun tui_diag(tmp, level, msg):
+   # level: 0=OK (green), 1=WARN (yellow), 2=ERR (red)
+   if level == 0:
+      tui_put_sgr2(tmp, 42, 30)
+      tui_puts(" OK ")
+   else:
+      if level == 1:
+         tui_put_sgr2(tmp, 43, 30)
+         tui_puts(" WARN ")
+      else:
+         tui_put_sgr2(tmp, 41, 97)
+         tui_puts(" ERR ")
+   tui_put_reset(tmp)
+   tui_puts(" ")
+   tui_puts(msg)
+   tui_puts("\n")
+   return 0
+
+fun tui_ptool_pair(tmp, name_a, bit_a, name_b, bit_b, mask):
+   on_a = tui_bit_on(mask, bit_a)
+   on_b = tui_bit_on(mask, bit_b)
+   tui_put_sgr2(tmp, 40, 97)
+   tui_puts("| ")
+   if on_a == 1:
+      tui_put_sgr2(tmp, 40, 92)
+      tui_puts("[ON ] ")
+   else:
+      tui_put_sgr2(tmp, 40, 90)
+      tui_puts("[OFF] ")
+   tui_put_sgr2(tmp, 40, 97)
+   tui_puts(name_a)
+   if on_b == 1:
+      tui_put_sgr2(tmp, 40, 92)
+      tui_puts("[ON ] ")
+   else:
+      tui_put_sgr2(tmp, 40, 90)
+      tui_puts("[OFF] ")
+   tui_put_sgr2(tmp, 40, 97)
+   tui_puts(name_b)
+   tui_puts(" |")
+   tui_put_reset(tmp)
+   tui_puts("\n")
+   return 0
+
+fun tui_draw_ptools(tmp, mask):
+   tui_put_sgr2(tmp, 40, 96)
+   tui_puts("+-- .ptool v1 (PTO1) Modules -------+")
+   tui_put_reset(tmp)
+   tui_puts("\n")
+   tui_ptool_pair(tmp, "c        ", 1, "zip     ", 64, mask)
+   tui_ptool_pair(tmp, "cxx      ", 2, "pkg     ", 128, mask)
+   tui_ptool_pair(tmp, "java     ", 4, "fs      ", 256, mask)
+   tui_ptool_pair(tmp, "dex      ", 8, "apex    ", 512, mask)
+   tui_ptool_pair(tmp, "kotlin   ", 16, "sign    ", 1024, mask)
+   tui_ptool_pair(tmp, "rust     ", 32, "avb     ", 2048, mask)
+   tui_put_sgr2(tmp, 40, 96)
+   tui_puts("+-----------------------------------+")
+   tui_put_reset(tmp)
+   tui_puts("\n")
+   return 0
+
 fun tui_main():
    ar = syscall(222, 0, 16384, 3, 34, 0 - 1, 0)
    if ar == 0:
       return 1
    tmp = ar
 
+   # Default Microdroid/AOSP core mask:
+   # c(1)+cxx(2)+java(4)+dex(8)+zip(64)+fs(256)+sign(1024)+avb(2048) = 3407
+   default_mask = 3407
+
    # Top MS-Edit style blue menu bar
    tui_put_sgr2(tmp, 44, 97)
-   tui_puts(" File   Build   Pack   Tools   Help           ")
+   tui_puts(" File  Build  Modules  Pack  Diag  Help ")
    tui_put_reset(tmp)
    tui_puts("\n")
 
-   # Dropdown overlay box (File / Build actions)
+   # Action dropdown box
    tui_put_sgr2(tmp, 40, 97)
-   tui_puts("+----------------------------------+")
+   tui_puts("+-----------------------------------+")
    tui_put_reset(tmp)
    tui_puts("\n")
 
    tui_menu_row(tmp, "New Target...          ", "Ctrl+N   ", 1)
-   tui_menu_row(tmp, "Build ARM64 (bionic)   ", "Ctrl+B   ", 0)
-   tui_menu_row(tmp, "Pack Android .img      ", "Ctrl+I   ", 0)
-   tui_menu_row(tmp, "Pack Linux .deb        ", "Ctrl+D   ", 0)
-   tui_menu_row(tmp, "Toggle Phone/PC Mode   ", "Ctrl+P   ", 0)
+   tui_menu_row(tmp, "Build ARM64 (-s seq)   ", "Ctrl+B   ", 0)
+   tui_menu_row(tmp, "Pack .img / .apex      ", "Ctrl+I   ", 0)
+   tui_menu_row(tmp, "Pack .deb / .pkg       ", "Ctrl+D   ", 0)
+   tui_menu_row(tmp, "Emit .pe  / .iso       ", "Ctrl+E   ", 0)
    tui_menu_row(tmp, "Exit P-Roar TUI        ", "Ctrl+Q   ", 0)
 
    tui_put_sgr2(tmp, 40, 97)
-   tui_puts("+----------------------------------+")
+   tui_puts("+-----------------------------------+")
    tui_put_reset(tmp)
    tui_puts("\n")
-   tui_puts("  | P-Roar power-user shell unlocked via docs.\n")
-   tui_puts("  | Core: 29 pure-.inq tools | Arena: 16-64 KiB\n")
-   tui_puts("  | Wave 1: .img  .apk  .deb  .pkg\n")
-   tui_puts("\n")
+
+   # 12-module .ptool v1 toggle readout
+   tui_draw_ptools(tmp, default_mask)
+
+   tui_puts("  | Core: 48 pure-.inq tools | Arena: 16 KiB\n")
+   tui_puts("  | IPC: aidl hidl proto aapt | Mode: -s seq\n")
+   tui_diag(tmp, 0, "PTO1 modules ready (zero heap, zero libc)")
 
    # Classic blue status bar
    tui_put_sgr2(tmp, 44, 97)
-   tui_puts(" [P-Roar] [PHONE] [LF] [UTF-8] [INQ-V1.0]     ")
+   tui_puts(" [P-Roar] [48/48] [-s] [PTO1] [INQ-V1.0] ")
    tui_put_reset(tmp)
    tui_puts("\n")
    tui_puts("PROAR_TUI OK\n")
