@@ -1,0 +1,132 @@
+# P-Roar .ptool Module: tools/proar_zip.inq (mod_id = 64)
+# License: Apache-2.0
+# Purpose: Zero-decompression ZIP/APK/JAR STORE writer & header validator.
+# Handles Local File Header (PK\x03\x04), Central Directory (PK\x01\x02),
+# and End of Central Directory (PK\x05\x06) with zero heap allocation.
+
+fun mod_id_zip():
+   return 64
+
+# --- Little-Endian Writers/Readers ---
+fun write_u16_le(buf, off, val):
+   hi = val / 256
+   lo = val - hi * 256
+   store8(buf + off, lo)
+   store8(buf + off + 1, hi)
+   return 0
+
+fun write_u32_le(buf, off, val):
+   hi = val / 65536
+   lo = val - hi * 65536
+   write_u16_le(buf, off, lo)
+   write_u16_le(buf, off + 2, hi)
+   return 0
+
+fun read_u16_le(buf, off):
+   b0 = load8(buf + off)
+   b1 = load8(buf + off + 1)
+   return b0 + b1 * 256
+
+# --- Signature Checkers ---
+fun is_zip_lfh(buf, len):
+   if len < 30:
+      return 0
+   b0 = load8(buf)
+   b1 = load8(buf + 1)
+   b2 = load8(buf + 2)
+   b3 = load8(buf + 3)
+   if b0 == 80:
+      if b1 == 75:
+         if b2 == 3:
+            if b3 == 4:
+               return 1
+   return 0
+
+# --- Write Local File Header (30 bytes + name_len) ---
+# Returns next offset after header+filename, or 0 if buffer too small.
+fun zip_write_lfh(buf, cap, off, name_len):
+   need = off + 30 + name_len
+   if need > cap:
+      return 0
+   store8(buf + off, 80)
+   store8(buf + off + 1, 75)
+   store8(buf + off + 2, 3)
+   store8(buf + off + 3, 4)
+   # version needed = 20 (2.0), flags = 0, method = 0 (STORE)
+   write_u16_le(buf, off + 4, 20)
+   write_u16_le(buf, off + 6, 0)
+   write_u16_le(buf, off + 8, 0)
+   # mod time/date = 0
+   write_u16_le(buf, off + 10, 0)
+   write_u16_le(buf, off + 12, 0)
+   # filename len, extra len = 0
+   write_u16_le(buf, off + 26, name_len)
+   write_u16_le(buf, off + 28, 0)
+   return off + 30
+
+fun zip_set_lfh_sizes(buf, off, crc_lo, crc_hi):
+   # Caller splits 32-bit CRC into lo/hi 16-bit halves
+   write_u16_le(buf, off + 14, crc_lo)
+   write_u16_le(buf, off + 16, crc_hi)
+   return 0
+
+fun zip_set_lfh_len(buf, off, data_len):
+   write_u32_le(buf, off + 18, data_len)
+   write_u32_le(buf, off + 22, data_len)
+   return 0
+
+# --- Write Central Directory Header (46 bytes + name_len) ---
+fun zip_write_cdh(buf, cap, off, name_len):
+   need = off + 46 + name_len
+   if need > cap:
+      return 0
+   store8(buf + off, 80)
+   store8(buf + off + 1, 75)
+   store8(buf + off + 2, 1)
+   store8(buf + off + 3, 2)
+   write_u16_le(buf, off + 4, 20)
+   write_u16_le(buf, off + 6, 20)
+   write_u16_le(buf, off + 8, 0)
+   write_u16_le(buf, off + 10, 0)
+   write_u16_le(buf, off + 28, name_len)
+   write_u16_le(buf, off + 30, 0)
+   write_u16_le(buf, off + 32, 0)
+   return off + 46
+
+fun zip_set_cdh_span(buf, off, data_len, lfh_off):
+   write_u32_le(buf, off + 20, data_len)
+   write_u32_le(buf, off + 24, data_len)
+   write_u32_le(buf, off + 42, lfh_off)
+   return 0
+
+# --- Write End of Central Directory (22 bytes) ---
+fun zip_write_eocd(buf, cap, off, entries):
+   if off + 22 > cap:
+      return 0
+   store8(buf + off, 80)
+   store8(buf + off + 1, 75)
+   store8(buf + off + 2, 5)
+   store8(buf + off + 3, 6)
+   write_u16_le(buf, off + 4, 0)
+   write_u16_le(buf, off + 6, 0)
+   write_u16_le(buf, off + 8, entries)
+   write_u16_le(buf, off + 10, entries)
+   write_u16_le(buf, off + 20, 0)
+   return off + 22
+
+fun zip_set_eocd_cd(buf, off, cd_size, cd_off):
+   write_u32_le(buf, off + 12, cd_size)
+   write_u32_le(buf, off + 16, cd_off)
+   return 0
+
+# --- 4-byte APK Zipalign Padding Helper ---
+fun zip_align4_pad(cur_off):
+   q = cur_off / 4
+   rem = cur_off - q * 4
+   if rem == 0:
+      return 0
+   return 4 - rem
+
+fun main():
+   say("PROAR_ZIP PTOOL_64 READY")
+   return 0
