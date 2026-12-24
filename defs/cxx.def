@@ -1,0 +1,178 @@
+# Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
+# defs/cxx.def - P-Roar C++ Syntax Definition Lookup Table
+# Format: <c++_syntax> = <direct_code_link | needs implemented | unneeded>
+# Grounded against: tools/proar_cxx.inq, tools/proar_c_cc.inq (v6), tools/proar_c_pp.inq
+# Target: Zero-GC, zero-libc, AArch64 Android/GrapheneOS subset
+# Counts: implemented=67 | needs implemented=50 | unneeded=32 | total=149
+
+
+# [1] Comments & Literals
+// line comment = tools/proar_cxx.inq:L167 [stripped]
+/* block comment */ = tools/proar_cxx.inq:L172 [stripped]
+"..." string literal = tools/proar_cxx.inq:L92 [copy_quoted verbatim]
+'...' char literal = tools/proar_cxx.inq:L92 [copy_quoted verbatim]
+true = tools/proar_cxx.inq:L213 [emits 1]
+false = tools/proar_cxx.inq:L216 [emits 0]
+nullptr = tools/proar_cxx.inq:L216 [emits 0]
+NULL = tools/proar_c_cc.inq [c_atom -> 0]
+integer literals (dec/hex + U/u/L/l) = tools/proar_c_cc.inq [parse_int_lit v6]
+binary literals (0b...) = needs implemented
+digit separators (1'000) = unneeded
+raw string literals R"(...)" = needs implemented
+UTF-8/16/32 string prefixes (u8/u/U/L) = unneeded
+user-defined literals (""_s, 10_ms) = unneeded
+floating-point hex literals (0x1.fp3) = unneeded
+
+# [2] Primitive Types & Qualifiers
+bool = tools/proar_cxx.inq:L210 [lowers to int]
+char = tools/proar_c_cc.inq [is_c_type]
+signed char / unsigned char = tools/proar_c_cc.inq [is_c_type]
+short / unsigned short = tools/proar_c_cc.inq [is_c_type]
+int / unsigned int = tools/proar_c_cc.inq [is_c_type]
+long / unsigned long = tools/proar_c_cc.inq [is_c_type]
+long long / unsigned long long = tools/proar_c_cc.inq [is_c_type]
+float / double = tools/proar_c_cc.inq [is_c_type]
+long double = unneeded
+void = tools/proar_c_cc.inq [is_c_type]
+wchar_t / char8_t / char16_t / char32_t = unneeded
+const = tools/proar_c_cc.inq [is_c_type]
+volatile = tools/proar_c_cc.inq [is_c_type]
+static = tools/proar_c_cc.inq [is_c_type]
+extern = tools/proar_c_cc.inq [is_c_type]
+extern "C" { ... } = needs implemented
+register = tools/proar_c_cc.inq [is_c_type]
+inline = tools/proar_c_cc.inq [is_c_type]
+constexpr = tools/proar_cxx.inq:L219 [lowers to const]
+consteval = tools/proar_cxx.inq:L219 [lowers to const]
+constinit = tools/proar_cxx.inq:L228 [stripped]
+mutable = unneeded
+thread_local = needs implemented
+auto (type deduction) = needs implemented
+decltype(expr) = needs implemented
+decltype(auto) = unneeded
+alignas / alignof = needs implemented
+restrict / __restrict = unneeded
+
+# [3] Compound Types, Aliases & Namespaces
+struct = tools/proar_c_cc.inq [c_stmt / c_func]
+union = tools/proar_c_cc.inq [c_stmt / c_func]
+enum = tools/proar_c_cc.inq [c_stmt / c_func]
+enum class / enum struct = needs implemented
+typedef = tools/proar_c_cc.inq [td_add / td_find]
+using Alias = Type; = needs implemented
+using namespace X; = tools/proar_cxx.inq:L193 [skipped to ';']
+namespace Name { ... } = tools/proar_cxx.inq:L201 [unwrapped]
+anonymous namespace { ... } = tools/proar_cxx.inq:L201 [unwrapped]
+nested namespace A::B { ... } = needs implemented
+inline namespace = unneeded
+A::B::C (scope resolution) = tools/proar_cxx.inq:L113 [emit_itanium_mangle -> _ZN1A1B1CE]
+::global (leading scope resolution) = needs implemented
+pointers (T*) = tools/proar_c_cc.inq [c_stmt / c_atom]
+lvalue references (T&) = needs implemented
+rvalue references (T&&) = needs implemented
+arrays (T[N]) = tools/proar_c_cc.inq [c_stmt balanced bracket skip]
+function pointers (ret (*fn)(...)) = tools/proar_c_cc.inq [c_atom indirect BLR x9 v5]
+member function pointers (T C::*) = unneeded
+std::nullptr_t = needs implemented
+
+# [4] Classes & OOP
+class = tools/proar_cxx.inq:L222 [lowers to struct]
+public: / private: / protected: = tools/proar_cxx.inq:L225 [stripped + skip_opt_colon]
+virtual = tools/proar_cxx.inq:L228 [stripped]
+override = tools/proar_cxx.inq:L228 [stripped]
+final = tools/proar_cxx.inq:L228 [stripped]
+explicit = tools/proar_cxx.inq:L228 [stripped]
+noexcept = tools/proar_cxx.inq:L228 [stripped]
+friend = unneeded
+this pointer (implicit/explicit) = needs implemented
+constructors (C::C(...)) = needs implemented
+destructors (C::~C()) = needs implemented
+member initializer list (: a(1), b(2)) = needs implemented
+in-class default member initializers = needs implemented
+defaulted/deleted special members (= default / = delete) = needs implemented
+single inheritance (: public Base) = needs implemented
+multiple / virtual inheritance = unneeded
+vtables / dynamic dispatch = needs implemented
+pure virtual (= 0) = needs implemented
+operator overloading (operator+, operator->, etc.) = needs implemented
+conversion operators (operator bool()) = unneeded
+copy / move semantics (std::move) = needs implemented
+method definitions inside class body = needs implemented
+
+# [5] Functions, Lambdas & Calls
+free functions = tools/proar_c_cc.inq [c_func]
+default function arguments = needs implemented
+function overloading (name mangling) = needs implemented
+trailing return type (auto f() -> T) = unneeded
+variadic functions (...) = needs implemented
+lambdas ([captures](params){ body }) = needs implemented
+generic lambdas ([](auto x){ ... }) = unneeded
+if/else = tools/proar_c_cc.inq [c_stmt]
+if constexpr = needs implemented
+if init-statement (if (auto x = ...; x)) = unneeded
+switch / case / default / fallthrough = tools/proar_c_cc.inq [c_stmt]
+for / while / do-while / break / continue = tools/proar_c_cc.inq [c_stmt]
+range-based for (for (auto& x : c)) = needs implemented
+goto / labels = needs implemented
+return = tools/proar_c_cc.inq [c_stmt]
+structured bindings (auto [a, b] = ...) = unneeded
+
+# [6] Operators & Casts
+arithmetic (+ - * / %) = tools/proar_c_cc.inq [c_add / c_mul]
+bitwise (& | ^ ~ << >>) = tools/proar_c_cc.inq [c_bit / c_shift]
+logical (&& || !) = tools/proar_c_cc.inq [c_log / c_atom]
+comparison (== != < <= > >=) = tools/proar_c_cc.inq [c_cmp]
+three-way comparison (<=>) = unneeded
+assignment (= += -= *= /= %= &= |= ^= <<= >>=) = tools/proar_c_cc.inq [c_stmt]
+inc/dec (++ -- pre/post) = tools/proar_c_cc.inq [c_stmt / c_atom]
+ternary (a ? b : c) = tools/proar_c_cc.inq [c_cond]
+comma operator (,) = needs implemented
+member access (. and ->) = tools/proar_c_cc.inq [c_atom]
+subscript ([]) = tools/proar_c_cc.inq [c_atom]
+address-of (&) and dereference (*) = tools/proar_c_cc.inq [c_atom / c_stmt]
+sizeof = tools/proar_c_cc.inq [c_atom]
+sizeof... (parameter pack) = unneeded
+C-style cast ((T)x) = tools/proar_c_cc.inq [c_atom:L541]
+static_cast<T>(x) = needs implemented
+reinterpret_cast<T>(x) = needs implemented
+const_cast<T>(x) = needs implemented
+dynamic_cast<T>(x) = unneeded
+typeid / RTTI = unneeded
+
+# [7] Memory Management
+new / new[] = needs implemented
+delete / delete[] = needs implemented
+placement new (new (ptr) T(...)) = needs implemented
+nothrow new (std::nothrow) = needs implemented
+
+# [8] Templates & Generics
+template<typename T> / template<class T> = needs implemented
+template specialization / partial specialization = needs implemented
+variadic templates (typename... Args) = unneeded
+concepts / requires (C++20) = unneeded
+fold expressions (... + args) = unneeded
+SFINAE / enable_if = unneeded
+
+# [9] Exceptions, Diagnostics & Attributes
+try / catch / throw = unneeded
+static_assert(cond, msg) = needs implemented
+[[nodiscard]] / [[maybe_unused]] / [[fallthrough]] = needs implemented
+[[likely]] / [[unlikely]] / [[noreturn]] = needs implemented
+[[deprecated]] / [[carries_dependency]] = unneeded
+__attribute__((...)) (GCC/Clang) = needs implemented
+
+# [10] C++20/23 & Concurrency
+coroutines (co_await / co_yield / co_return) = unneeded
+modules (import / export / module) = unneeded
+std::atomic / memory_order = needs implemented
+std::unique_ptr / std::shared_ptr / std::string_view / std::span = needs implemented
+std::vector / std::string / std::map (STL) = unneeded
+asm / __asm__ (inline AArch64 assembly) = needs implemented
+
+# [11] Preprocessor & Kernel Builtins
+#include / #define / #ifdef / #ifndef / #if / #else / #elif / #endif = tools/proar_c_pp.inq
+#pragma once = tools/proar_c_pp.inq
+IS_ENABLED / likely / unlikely = tools/proar_c_cc.inq [c_atom v6]
+CONFIG_* macros = tools/proar_c_cc.inq [c_atom v6 -> 0]
+standard errno constants (EPERM..EOPNOTSUPP) = tools/proar_c_cc.inq [c_atom v5]
+export / asm-goto / computed goto = unneeded
