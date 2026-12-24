@@ -1,0 +1,109 @@
+# P-Roar .ptool Module: tools/proar_apex.inq (mod_id = 512)
+# License: Apache-2.0
+# Purpose: Android APEX container descriptor & layout validator (Microdroid/AOSP).
+# Tracks required entries (apex_manifest.pb, apex_payload.img, apex_pubkey)
+# using a single bitmask with zero heap allocation.
+
+fun mod_id_apex():
+   return 512
+
+# --- Required APEX Container Entry Bits ---
+fun apex_bit_manifest():
+   return 1
+
+fun apex_bit_payload():
+   return 2
+
+fun apex_bit_pubkey():
+   return 4
+
+fun apex_bit_build_info():
+   return 8
+
+fun apex_required_mask():
+   # manifest (1) + payload (2) + pubkey (4) = 7
+   return 7
+
+# --- Pure Integer Bit Helper ---
+fun is_odd(v):
+   q = v / 2
+   rem = v - q * 2
+   if rem == 1:
+      return 1
+   return 0
+
+fun bit_at(mask, bit_index):
+   v = mask
+   i = 0
+   done = 0
+   cyc done == 0:
+      if i >= bit_index:
+         done = 1
+      else:
+         v = v / 2
+         i = i + 1
+   return is_odd(v)
+
+fun apex_mark_entry(mask, bit_val, bit_index):
+   has = bit_at(mask, bit_index)
+   if has == 1:
+      return mask
+   return mask + bit_val
+
+# --- Check That Required APEX Entries Are Present ---
+# Returns 0 when valid, 1 when any required component is missing.
+fun apex_validate_mask(mask):
+   has_m = bit_at(mask, 0)
+   if has_m == 0:
+      say("PROAR_APEX MISSING_MANIFEST")
+      return 1
+   has_p = bit_at(mask, 1)
+   if has_p == 0:
+      say("PROAR_APEX MISSING_PAYLOAD")
+      return 1
+   has_k = bit_at(mask, 2)
+   if has_k == 0:
+      say("PROAR_APEX MISSING_PUBKEY")
+      return 1
+   say("PROAR_APEX LAYOUT_OK")
+   return 0
+
+# --- Detect APEX Payload Page Alignment (4096 bytes) ---
+fun apex_page_pad(cur_off):
+   q = cur_off / 4096
+   rem = cur_off - q * 4096
+   if rem == 0:
+      return 0
+   return 4096 - rem
+
+# --- Simple ASCII Prefix Match for "apex_" (5 bytes) ---
+fun is_apex_entry_prefix(buf, start, end):
+   if end - start < 5:
+      return 0
+   c0 = load8(buf + start)
+   c1 = load8(buf + start + 1)
+   c2 = load8(buf + start + 2)
+   c3 = load8(buf + start + 3)
+   c4 = load8(buf + start + 4)
+   if c0 == 97:
+      if c1 == 112:
+         if c2 == 101:
+            if c3 == 120:
+               if c4 == 95:
+                  return 1
+   return 0
+
+# --- Check APEX Payload Magic (ext4 superblock 0xEF53 at offset 1080) ---
+fun is_ext4_payload(buf, len):
+   if len < 1082:
+      return 0
+   m0 = load8(buf + 1080)
+   m1 = load8(buf + 1081)
+   if m0 == 83:
+      if m1 == 239:
+         return 1
+   return 0
+
+fun main():
+   say("PROAR_APEX PTOOL_512 READY")
+   return 0
