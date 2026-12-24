@@ -1,0 +1,89 @@
+# P-Roar Core Group 3 (3/4): tools/proar_proto.inq
+# License: Apache-2.0
+# Purpose: Protobuf wire-format encoder/decoder (tags, varint/ULEB128, .proto check).
+# Zero heap allocation; pure Stage-0 .inq.
+
+# --- Protobuf Wire Types ---
+fun proto_wire_varint():
+   return 0
+
+fun proto_wire_i64():
+   return 1
+
+fun proto_wire_len():
+   return 2
+
+fun proto_wire_i32():
+   return 5
+
+# --- Extension Check: ".proto" (6 bytes) ---
+fun is_proto_ext(buf, start, end):
+   if end - start < 6:
+      return 0
+   c0 = load8(buf + end - 6)
+   c1 = load8(buf + end - 5)
+   c2 = load8(buf + end - 4)
+   c3 = load8(buf + end - 3)
+   c4 = load8(buf + end - 2)
+   c5 = load8(buf + end - 1)
+   if c0 == 46:
+      if c1 == 112:
+         if c2 == 114:
+            if c3 == 111:
+               if c4 == 116:
+                  if c5 == 111:
+                     return 1
+   return 0
+
+# --- Encode Protobuf Field Tag: (field_num << 3) | wire_type ---
+fun proto_make_tag(field_num, wire_type):
+   return field_num * 8 + wire_type
+
+fun proto_tag_field(tag):
+   return tag / 8
+
+fun proto_tag_wire(tag):
+   q = tag / 8
+   return tag - q * 8
+
+# --- Base-128 Varint Encoder (Non-Negative Values) ---
+fun proto_varint_encode(buf, off, val):
+   v = val
+   n = 0
+   done = 0
+   cyc done == 0:
+      next_v = v / 128
+      b = v - next_v * 128
+      if next_v > 0:
+         b = b + 128
+      store8(buf + off + n, b)
+      n = n + 1
+      v = next_v
+      if v == 0:
+         done = 1
+   return n
+
+# --- Base-128 Varint Decoder ---
+fun proto_varint_decode(buf, off, max_len):
+   result = 0
+   mult = 1
+   pos = off
+   done = 0
+   cyc done == 0:
+      if pos >= max_len:
+         done = 1
+      else:
+         b = load8(buf + pos)
+         pos = pos + 1
+         if b >= 128:
+            low = b - 128
+            result = result + low * mult
+            mult = mult * 128
+         else:
+            result = result + b * mult
+            done = 1
+   return result
+
+fun main():
+   say("PROAR_PROTO CORE READY")
+   return 0
