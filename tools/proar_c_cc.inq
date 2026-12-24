@@ -588,7 +588,33 @@ fun c_atom(st):
                      emit_insn(st, 4167072032)
                      emit_push(st, 0)
                   else:
-                     mdone = 1
+                     if peek(st) == 40:
+                        adv(st)
+                        na2 = 0
+                        skip_ws(st)
+                        if peek(st) != 41 and peek(st) != 0:
+                           c_cmp(st)
+                           na2 = 1
+                           skip_ws(st)
+                           cyc peek(st) == 44 and na2 < 16 and load64(st + 136) == 0:
+                              adv(st)
+                              c_cmp(st)
+                              na2 = na2 + 1
+                              skip_ws(st)
+                        if peek(st) == 41:
+                           adv(st)
+                        k2 = na2 - 1
+                        cyc k2 >= 0:
+                           if k2 < 8:
+                              emit_pop_arg(st, k2)
+                           else:
+                              emit_pop(st, 10)
+                           k2 = k2 - 1
+                        emit_pop(st, 9)
+                        emit_insn(st, 3594453280)
+                        emit_push(st, 0)
+                     else:
+                        mdone = 1
          return 0
       store64(st + 16, sv)
       c_cmp(st)
@@ -638,7 +664,33 @@ fun c_atom(st):
                   emit_insn(st, 4167072032)
                   emit_push(st, 0)
                else:
-                  mdone = 1
+                  if peek(st) == 40:
+                     adv(st)
+                     na2 = 0
+                     skip_ws(st)
+                     if peek(st) != 41 and peek(st) != 0:
+                        c_cmp(st)
+                        na2 = 1
+                        skip_ws(st)
+                        cyc peek(st) == 44 and na2 < 16 and load64(st + 136) == 0:
+                           adv(st)
+                           c_cmp(st)
+                           na2 = na2 + 1
+                           skip_ws(st)
+                     if peek(st) == 41:
+                        adv(st)
+                     k2 = na2 - 1
+                     cyc k2 >= 0:
+                        if k2 < 8:
+                           emit_pop_arg(st, k2)
+                        else:
+                           emit_pop(st, 10)
+                        k2 = k2 - 1
+                     emit_pop(st, 9)
+                     emit_insn(st, 3594453280)
+                     emit_push(st, 0)
+                  else:
+                     mdone = 1
       return 0
    if c == 45:
       adv(st)
@@ -974,10 +1026,49 @@ fun c_atom(st):
          if match_kw(nptr, nlen, "WORD_AT_A_TIME_CONSTANTS"):
             emit_push_imm(st, 0)
             return 0
+         if match_kw(nptr, nlen, "EPERM"):
+            emit_push_imm(st, 1)
+            return 0
+         if match_kw(nptr, nlen, "ENOENT"):
+            emit_push_imm(st, 2)
+            return 0
+         if match_kw(nptr, nlen, "EIO"):
+            emit_push_imm(st, 5)
+            return 0
+         if match_kw(nptr, nlen, "E2BIG"):
+            emit_push_imm(st, 7)
+            return 0
+         if match_kw(nptr, nlen, "ENOMEM"):
+            emit_push_imm(st, 12)
+            return 0
+         if match_kw(nptr, nlen, "EACCES"):
+            emit_push_imm(st, 13)
+            return 0
+         if match_kw(nptr, nlen, "EFAULT"):
+            emit_push_imm(st, 14)
+            return 0
+         if match_kw(nptr, nlen, "EINVAL"):
+            emit_push_imm(st, 22)
+            return 0
+         if match_kw(nptr, nlen, "ENOSPC"):
+            emit_push_imm(st, 28)
+            return 0
+         if match_kw(nptr, nlen, "ERANGE"):
+            emit_push_imm(st, 34)
+            return 0
+         if match_kw(nptr, nlen, "ENAMETOOLONG"):
+            emit_push_imm(st, 36)
+            return 0
+         if match_kw(nptr, nlen, "EOVERFLOW"):
+            emit_push_imm(st, 75)
+            return 0
+         if match_kw(nptr, nlen, "EOPNOTSUPP"):
+            emit_push_imm(st, 95)
+            return 0
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v4")
+         say("SITE:c_atom:L718:RC13:v5")
          dump_at(st, 13)
          return 0
       if peek(st) == 91:
@@ -2140,7 +2231,7 @@ fun c_stmt(st):
          if peek(st) == 59:
             adv(st)
          return 0
-   say("SITE:c_stmt:L1599:RC31:v4")
+   say("SITE:c_stmt:L1599:RC31:v5")
    dump_at(st, 31)
    return 0
 
