@@ -1,0 +1,241 @@
+# P-Roar Core Group 5 Wave 2 (2/2): tools/proar_iso.inq
+# License: Apache-2.0
+# Purpose: ISO-9660 Primary Volume Descriptor, VDST & El Torito boot catalog
+#          builder/validator.
+# Zero heap allocation; Stage-0 Inquisition v1.0 clean.
+
+fun iso_sector_size():
+   return 2048
+
+fun iso_pvd_offset():
+   # Sector 16 * 2048 = 32768
+   return 32768
+
+# --- Zero / Space Helpers ---
+fun iso_zero(buf, off, count):
+   i = 0
+   done = 0
+   cyc done == 0:
+      if i >= count:
+         done = 1
+      else:
+         store8(buf + off + i, 0)
+         i = i + 1
+   return off + count
+
+fun iso_spaces(buf, off, count):
+   i = 0
+   done = 0
+   cyc done == 0:
+      if i >= count:
+         done = 1
+      else:
+         store8(buf + off + i, 32)
+         i = i + 1
+   return off + count
+
+# --- Both-Endian (LSB-MSB) Writers Required by ISO-9660 ---
+fun iso_put_u16_both(buf, off, val):
+   hi = val / 256
+   lo = val - hi * 256
+   store8(buf + off, lo)
+   store8(buf + off + 1, hi)
+   store8(buf + off + 2, hi)
+   store8(buf + off + 3, lo)
+   return off + 4
+
+fun iso_put_u32_both(buf, off, val):
+   v = val
+   q0 = v / 256
+   b0 = v - q0 * 256
+   v = q0
+   q1 = v / 256
+   b1 = v - q1 * 256
+   v = q1
+   q2 = v / 256
+   b2 = v - q2 * 256
+   v = q2
+   q3 = v / 256
+   b3 = v - q3 * 256
+   # LSB first
+   store8(buf + off, b0)
+   store8(buf + off + 1, b1)
+   store8(buf + off + 2, b2)
+   store8(buf + off + 3, b3)
+   # MSB second
+   store8(buf + off + 4, b3)
+   store8(buf + off + 5, b2)
+   store8(buf + off + 6, b1)
+   store8(buf + off + 7, b0)
+   return off + 8
+
+fun iso_put_u32_le(buf, off, val):
+   v = val
+   q0 = v / 256
+   store8(buf + off, v - q0 * 256)
+   v = q0
+   q1 = v / 256
+   store8(buf + off + 1, v - q1 * 256)
+   v = q1
+   q2 = v / 256
+   store8(buf + off + 2, v - q2 * 256)
+   v = q2
+   q3 = v / 256
+   store8(buf + off + 3, v - q3 * 256)
+   return off + 4
+
+# --- Write "CD001" Standard Identifier (5 Bytes) ---
+fun iso_write_cd001(buf, off):
+   store8(buf + off, 67)
+   store8(buf + off + 1, 68)
+   store8(buf + off + 2, 48)
+   store8(buf + off + 3, 48)
+   store8(buf + off + 4, 49)
+   return off + 5
+
+# --- Check "CD001" Identifier at Offset ---
+fun iso_is_cd001(buf, off, len):
+   if off + 5 > len:
+      return 0
+   c0 = load8(buf + off)
+   c1 = load8(buf + off + 1)
+   c2 = load8(buf + off + 2)
+   c3 = load8(buf + off + 3)
+   c4 = load8(buf + off + 4)
+   if c0 != 67:
+      return 0
+   if c1 != 68:
+      return 0
+   if c2 != 48:
+      return 0
+   if c3 != 48:
+      return 0
+   if c4 != 49:
+      return 0
+   return 1
+
+# --- Validate Primary Volume Descriptor at Sector 16 ---
+fun iso_is_pvd(buf, len):
+   base = 32768
+   if len < base + 7:
+      return 0
+   vtype = load8(buf + base)
+   if vtype != 1:
+      return 0
+   ok = iso_is_cd001(buf, base + 1, len)
+   if ok == 0:
+      return 0
+   ver = load8(buf + base + 6)
+   if ver != 1:
+      return 0
+   return 1
+
+# --- Write 2048-Byte Primary Volume Descriptor ---
+fun iso_write_pvd(buf, off, vol_blocks, vol_id_buf, vol_id_len):
+   iso_zero(buf, off, 2048)
+   store8(buf + off, 1)
+   iso_write_cd001(buf, off + 1)
+   store8(buf + off + 6, 1)
+   # System identifier (offset 8, 32B) & Volume identifier (offset 40, 32B)
+   iso_spaces(buf, off + 8, 32)
+   iso_spaces(buf, off + 40, 32)
+   n = vol_id_len
+   if n > 32:
+      n = 32
+   i = 0
+   done = 0
+   cyc done == 0:
+      if i >= n:
+         done = 1
+      else:
+         b = load8(vol_id_buf + i)
+         store8(buf + off + 40 + i, b)
+         i = i + 1
+   # Volume Space Size (offset 80, both-endian u32)
+   iso_put_u32_both(buf, off + 80, vol_blocks)
+   # Volume Set Size = 1 (offset 120), Volume Sequence Number = 1 (offset 124)
+   iso_put_u16_both(buf, off + 120, 1)
+   iso_put_u16_both(buf, off + 124, 1)
+   # Logical Block Size = 2048 (offset 128)
+   iso_put_u16_both(buf, off + 128, 2048)
+   # File Structure Version = 1 (offset 881)
+   store8(buf + off + 881, 1)
+   return off + 2048
+
+# --- Write 2048-Byte Volume Descriptor Set Terminator (type=255) ---
+fun iso_write_vdst(buf, off):
+   iso_zero(buf, off, 2048)
+   store8(buf + off, 255)
+   iso_write_cd001(buf, off + 1)
+   store8(buf + off + 6, 1)
+   return off + 2048
+
+# --- Write 2048-Byte El Torito Boot Record Volume Descriptor (type=0) ---
+fun iso_write_el_torito_brvd(buf, off, catalog_lba):
+   iso_zero(buf, off, 2048)
+   store8(buf + off, 0)
+   iso_write_cd001(buf, off + 1)
+   store8(buf + off + 6, 1)
+   # Boot System Identifier: "EL TORITO SPECIFICATION" (23 bytes at offset 7)
+   store8(buf + off + 7, 69)
+   store8(buf + off + 8, 76)
+   store8(buf + off + 9, 32)
+   store8(buf + off + 10, 84)
+   store8(buf + off + 11, 79)
+   store8(buf + off + 12, 82)
+   store8(buf + off + 13, 73)
+   store8(buf + off + 14, 84)
+   store8(buf + off + 15, 79)
+   store8(buf + off + 16, 32)
+   store8(buf + off + 17, 83)
+   store8(buf + off + 18, 80)
+   store8(buf + off + 19, 69)
+   store8(buf + off + 20, 67)
+   store8(buf + off + 21, 73)
+   store8(buf + off + 22, 70)
+   store8(buf + off + 23, 73)
+   store8(buf + off + 24, 67)
+   store8(buf + off + 25, 65)
+   store8(buf + off + 26, 84)
+   store8(buf + off + 27, 73)
+   store8(buf + off + 28, 79)
+   store8(buf + off + 29, 78)
+   # Boot Catalog LBA pointer (LE u32 at offset 71)
+   iso_put_u32_le(buf, off + 71, catalog_lba)
+   return off + 2048
+
+# --- Write 32-Byte El Torito Validation Entry (platform: 0=x86, 239=UEFI) ---
+fun iso_write_boot_val_entry(buf, off, platform_id):
+   iso_zero(buf, off, 32)
+   store8(buf + off, 1)
+   store8(buf + off + 1, platform_id)
+   # Key bytes 0x55 (85), 0xAA (170) at offsets 30..31
+   store8(buf + off + 30, 85)
+   store8(buf + off + 31, 170)
+   # Compute 16-bit LE additive checksum so sum mod 65536 == 0
+   sum = 0
+   i = 0
+   done = 0
+   cyc done == 0:
+      if i >= 16:
+         done = 1
+      else:
+         lo = load8(buf + off + i * 2)
+         hi = load8(buf + off + i * 2 + 1)
+         word = lo + hi * 256
+         sum = sum + word
+         i = i + 1
+   q = sum / 65536
+   rem = sum - q * 65536
+   csum = 0
+   if rem != 0:
+      csum = 65536 - rem
+   chi = csum / 256
+   clo = csum - chi * 256
+   store8(buf + off + 28, clo)
+   store8(buf + off + 29, chi)
+   return off + 32
+
+fun main():
+   say("PROAR_ISO CORE READY")
+   return 0
