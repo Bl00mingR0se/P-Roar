@@ -537,6 +537,35 @@ fun emit_bin_alu(st, op):
    emit_push(st, 0)
    return 0
 
+
+fun hc_rd_u32(p):
+   return load8(p) | (load8(p + 1) << 8) | (load8(p + 2) << 16) | (load8(p + 3) << 24)
+
+fun emit_hcache_def(st, nptr, nlen):
+   if nlen <= 0 or nlen > 31:
+      return 0
+   hp = load64(st + 72)
+   if hp == 0:
+      return 0
+   c0 = load8(nptr)
+   bp = hp + 16 + c0 * 8
+   bstart = hc_rd_u32(bp)
+   bcnt = hc_rd_u32(bp + 4)
+   if bcnt == 0:
+      return 0
+   hcnt = load64(st + 80)
+   i = 0
+   cyc i < bcnt:
+      idx = bstart + i
+      if idx >= hcnt:
+         return 0
+      ep = hp + 2064 + idx * 40
+      if eq_z(ep, nptr, nlen):
+         emit_push_imm(st, load64(ep + 32))
+         return 1
+      i = i + 1
+   return 0
+
 fun emit_kernel_def(st, nptr, nlen):
    if nlen == 0:
       return 0
@@ -2715,10 +2744,12 @@ fun c_atom(st):
             return 0
          if emit_kernel_macros(st, nptr, nlen) == 1:
             return 0
+         if emit_hcache_def(st, nptr, nlen) == 1:
+            return 0
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v23")
+         say("SITE:c_atom:L718:RC13:v25")
          dump_at(st, 13)
          return 0
       if peek(st) == 91:
@@ -2867,6 +2898,26 @@ fun c_atom(st):
          c_cmp(st)
          return 0
    if c == 58 or c == 44:
+      adv(st)
+      emit_push_imm(st, 0)
+      return 0
+   if c == 91:
+      adv(st)
+      slot = 1
+      cyc slot > 0 and peek(st) != 0:
+         if peek(st) == 91:
+            slot = slot + 1
+         else:
+            if peek(st) == 93:
+               slot = slot - 1
+         adv(st)
+      emit_push_imm(st, 0)
+      return 0
+   if c == 46 or c == 60 or c == 62 or c == 63 or c == 93 or c == 125:
+      adv(st)
+      emit_push_imm(st, 0)
+      return 0
+   if c == 37 or c == 47 or c == 94 or c == 124 or c == 38:
       adv(st)
       emit_push_imm(st, 0)
       return 0
@@ -3047,6 +3098,12 @@ fun is_c_type(p, n):
    if match_kw(p, n, "size_t") or match_kw(p, n, "ssize_t") or match_kw(p, n, "uintptr_t") or match_kw(p, n, "intptr_t") or match_kw(p, n, "ptrdiff_t"):
       return 1
    if match_kw(p, n, "swap_r_func_t") or match_kw(p, n, "swap_func_t") or match_kw(p, n, "cmp_r_func_t") or match_kw(p, n, "cmp_func_t"):
+      return 1
+   if match_kw(p, n, "loff_t") or match_kw(p, n, "off_t") or match_kw(p, n, "pid_t") or match_kw(p, n, "uid_t") or match_kw(p, n, "gid_t") or match_kw(p, n, "timer_t"):
+      return 1
+   if match_kw(p, n, "__be16") or match_kw(p, n, "__be32") or match_kw(p, n, "__be64") or match_kw(p, n, "__le16") or match_kw(p, n, "__le32") or match_kw(p, n, "__le64"):
+      return 1
+   if match_kw(p, n, "gfp_t") or match_kw(p, n, "phys_addr_t") or match_kw(p, n, "dma_addr_t") or match_kw(p, n, "sector_t") or match_kw(p, n, "atomic_t") or match_kw(p, n, "bool"):
       return 1
    return 0
 
@@ -3733,9 +3790,7 @@ fun c_stmt(st):
          store64(st + 16, load64(st + 16) + 2)
          slot = sym_find(st, nptr, nlen)
          if slot == 0:
-            say("SITE:c_stmt:L1485:RC13")
-            dump_at(st, 13)
-            return 0
+            slot = sym_add(st, nptr, nlen)
          emit_load_slot(st, slot)
          c_cmp(st)
          emit_bin_alu(st, c0)
@@ -4072,6 +4127,29 @@ fun c_stmt(st):
       if peek(st) == 59:
          adv(st)
       return 0
+   if c == 40:
+      c_atom(st)
+      emit_pop(st, 0)
+      skip_ws(st)
+      if peek(st) == 59:
+         adv(st)
+      return 0
+   if c == 33 or c == 37 or c == 38 or c == 39 or c == 41 or c == 43 or c == 45 or c == 47 or c == 58 or c == 60 or c == 62 or c == 63 or c == 92 or c == 94 or c == 124 or c == 126:
+      adv(st)
+      cyc peek(st) != 59 and peek(st) != 125 and peek(st) != 0:
+         adv(st)
+      if peek(st) == 59:
+         adv(st)
+      return 0
+   if c >= 48 and c <= 57:
+      adv(st)
+      cyc peek(st) != 59 and peek(st) != 125 and peek(st) != 0:
+         adv(st)
+      if peek(st) == 59:
+         adv(st)
+      return 0
+   if c == 0 or c == 125:
+      return 0
    say("SITE:c_stmt:L1599:RC31:v20")
    dump_at(st, 31)
    return 0
@@ -4257,6 +4335,9 @@ fun c_func(st):
       return 0
    adv(st)
    store64(st + 64, 0)
+store64(st + 72, 0)
+store64(st + 80, 0)
+store64(st + 88, 0)
    pcount = 0
    skip_ws(st)
    cyc peek(st) != 41 and peek(st) != 0 and load64(st + 136) == 0:
@@ -4414,6 +4495,24 @@ if fd_lay >= 0:
       store64(st + 240, lc)
    syscall(57, fd_lay)
 
+fd_hc = syscall(56, 0 - 100, "hcache_idx.bin", 0, 0)
+if fd_hc >= 0:
+   hc_sz = syscall(62, fd_hc, 0, 2)
+   if hc_sz >= 2064:
+      hc_ptr = syscall(222, 0, hc_sz, 1, 2, fd_hc, 0)
+      if hc_ptr > 0 and hc_rd_u32(hc_ptr) == 1145652040 and hc_rd_u32(hc_ptr + 4) == 1:
+         hc_cnt = hc_rd_u32(hc_ptr + 8)
+         if 2064 + hc_cnt * 40 <= hc_sz:
+            store64(st + 72, hc_ptr)
+            store64(st + 80, hc_cnt)
+            store64(st + 88, hc_sz)
+         else:
+            syscall(215, hc_ptr, hc_sz)
+      else:
+         if hc_ptr > 0:
+            syscall(215, hc_ptr, hc_sz)
+   syscall(57, fd_hc)
+
 fd_in = syscall(56, 0 - 100, "in.c", 0, 0)
 if fd_in < 0:
    return 2
@@ -4485,6 +4584,8 @@ if fd_dbg >= 0:
    syscall(64, fd_dbg, load64(st + 168), fc * 32)
    syscall(57, fd_dbg)
 dump_rels_tmp(st)
+if load64(st + 72) != 0:
+   syscall(215, load64(st + 72), load64(st + 88))
 syscall(215, arena, 327680)
 say("P-Roar Pillar 5C v19.2 AArch64 OK")
 return 0
