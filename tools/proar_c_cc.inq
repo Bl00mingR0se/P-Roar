@@ -977,7 +977,7 @@ fun c_atom(st):
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13")
+         say("SITE:c_atom:L718:RC13:v4")
          dump_at(st, 13)
          return 0
       if peek(st) == 91:
@@ -1242,7 +1242,23 @@ fun c_cmp(st):
    return 0
 
 fun is_c_type(p, n):
-   return match_kw(p, n, "int") or match_kw(p, n, "long") or match_kw(p, n, "short") or match_kw(p, n, "char") or match_kw(p, n, "void") or match_kw(p, n, "unsigned") or match_kw(p, n, "signed") or match_kw(p, n, "const") or match_kw(p, n, "static") or match_kw(p, n, "extern") or match_kw(p, n, "volatile") or match_kw(p, n, "register") or match_kw(p, n, "inline") or match_kw(p, n, "bool") or match_kw(p, n, "u8") or match_kw(p, n, "u16") or match_kw(p, n, "u32") or match_kw(p, n, "u64") or match_kw(p, n, "s8") or match_kw(p, n, "s16") or match_kw(p, n, "s32") or match_kw(p, n, "s64") or match_kw(p, n, "uint8_t") or match_kw(p, n, "uint16_t") or match_kw(p, n, "uint32_t") or match_kw(p, n, "uint64_t") or match_kw(p, n, "int8_t") or match_kw(p, n, "int16_t") or match_kw(p, n, "int32_t") or match_kw(p, n, "int64_t") or match_kw(p, n, "size_t") or match_kw(p, n, "ssize_t") or match_kw(p, n, "uintptr_t") or match_kw(p, n, "intptr_t") or match_kw(p, n, "ptrdiff_t") or match_kw(p, n, "float") or match_kw(p, n, "double") or match_kw(p, n, "swap_r_func_t") or match_kw(p, n, "swap_func_t") or match_kw(p, n, "cmp_r_func_t") or match_kw(p, n, "cmp_func_t")
+   if match_kw(p, n, "int") or match_kw(p, n, "long") or match_kw(p, n, "short") or match_kw(p, n, "char") or match_kw(p, n, "void"):
+      return 1
+   if match_kw(p, n, "unsigned") or match_kw(p, n, "signed") or match_kw(p, n, "const") or match_kw(p, n, "static") or match_kw(p, n, "extern"):
+      return 1
+   if match_kw(p, n, "volatile") or match_kw(p, n, "register") or match_kw(p, n, "inline") or match_kw(p, n, "bool") or match_kw(p, n, "float") or match_kw(p, n, "double"):
+      return 1
+   if match_kw(p, n, "u8") or match_kw(p, n, "u16") or match_kw(p, n, "u32") or match_kw(p, n, "u64") or match_kw(p, n, "s8") or match_kw(p, n, "s16") or match_kw(p, n, "s32") or match_kw(p, n, "s64"):
+      return 1
+   if match_kw(p, n, "uint8_t") or match_kw(p, n, "uint16_t") or match_kw(p, n, "uint32_t") or match_kw(p, n, "uint64_t"):
+      return 1
+   if match_kw(p, n, "int8_t") or match_kw(p, n, "int16_t") or match_kw(p, n, "int32_t") or match_kw(p, n, "int64_t"):
+      return 1
+   if match_kw(p, n, "size_t") or match_kw(p, n, "ssize_t") or match_kw(p, n, "uintptr_t") or match_kw(p, n, "intptr_t") or match_kw(p, n, "ptrdiff_t"):
+      return 1
+   if match_kw(p, n, "swap_r_func_t") or match_kw(p, n, "swap_func_t") or match_kw(p, n, "cmp_r_func_t") or match_kw(p, n, "cmp_func_t"):
+      return 1
+   return 0
 
 fun td_add(st, nptr, nlen):
    if nlen <= 0 or nlen > 31:
@@ -2124,7 +2140,7 @@ fun c_stmt(st):
          if peek(st) == 59:
             adv(st)
          return 0
-   say("SITE:c_stmt:L1599:RC31:v3")
+   say("SITE:c_stmt:L1599:RC31:v4")
    dump_at(st, 31)
    return 0
 
