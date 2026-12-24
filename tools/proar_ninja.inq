@@ -1413,7 +1413,7 @@ fun run_tool_compdb(path, arena):
 
 # Main entry - flat 1 MiB mmap arena (1048576 B)
 arena = syscall(222, 0, 1048576, 3, 34, 0 - 1, 0)
-if arena == 0:
+if arena <= 0:
    return 1
 
 cmdbuf = arena

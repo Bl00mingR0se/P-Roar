@@ -403,7 +403,7 @@ fun handle_dir(st):
    return 0
 
 arena = syscall(222, 0, 327680, 3, 34, 0 - 1, 0)
-if arena == 0:
+if arena <= 0:
    return 1
 st = arena + 213504
 store64(st + 0, arena)

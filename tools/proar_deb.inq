@@ -123,7 +123,7 @@ fun deb_emit_tar_pad(fd, zbuf, size):
 
 fun deb_main():
    ar = syscall(222, 0, 65536, 3, 34, 0 - 1, 0)
-   if ar == 0:
+   if ar <= 0:
       return 1
    hdr = ar
    ahdr = ar + 512

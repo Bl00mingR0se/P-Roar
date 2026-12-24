@@ -187,7 +187,7 @@ for kfile in \
   if [ -f "${SWORK}/cc_ok" ]; then
     cc_hits=$((cc_hits + 1))
     cc_stat="OK($(wc -c < "${SWORK}/out.bin")B)"
-    run_arm64 "${BIN_DIR}/inq_imgbuild-arm64" add "$IMG" "$tag" "${SWORK}/out.bin" >/dev/null 2>&1 || true
+    run_arm64 "${BIN_DIR}/inq_imgbuild-arm64" add "$IMG" "$tag" "${SWORK}/out.bin" || echo "[WARN] inq_imgbuild failed"
     ok "${kfile} -> ${cc_stat}"
   else
     note="$(cat "${SWORK}/diag_one.txt" 2>/dev/null || echo "cc_err")"
@@ -198,7 +198,7 @@ for kfile in \
   rm -rf "$SWORK"
 done
 
-run_arm64 "${BIN_DIR}/inq_imgbuild-arm64" seal "$IMG" >/dev/null 2>&1 || true
+run_arm64 "${BIN_DIR}/inq_imgbuild-arm64" seal "$IMG" || echo "[WARN] inq_imgbuild failed"
 
 echo ""
 echo "=== [3/3] Compact Scorecard (all 5 kernel files) ==="

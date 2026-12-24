@@ -9,7 +9,7 @@
 #   4. 48 81 C0 00..  (add rax, 0, 7B)     -> 7x 90
 
 arena = syscall(222, 0, 65536, 3, 34, 0 - 1, 0)
-if arena == 0:
+if arena <= 0:
    return 1
 
 fd_in = syscall(56, 0 - 100, "out.bin", 0, 0)
@@ -21,8 +21,13 @@ if nread <= 0:
    return 3
 
 start = 0
-if nread >= 120 and load8(arena) == 127 and load8(arena + 1) == 69 and load8(arena + 2) == 76 and load8(arena + 3) == 70:
-   start = 120
+if nread >= 20 and load8(arena) == 127 and load8(arena + 1) == 69 and load8(arena + 2) == 76 and load8(arena + 3) == 70:
+   if load8(arena + 18) != 62 or load8(arena + 19) != 0:
+      syscall(215, arena, 65536)
+      say("P-Roar Part C opt skipped: non-x86_64 ELF")
+      return 0
+   if nread >= 120:
+      start = 120
 
 i = start
 hits = 0

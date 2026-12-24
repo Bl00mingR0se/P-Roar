@@ -1000,7 +1000,7 @@ fun emit_ninja_out(out_path, arena):
    return 0
 
 arena = syscall(222, 0, 1048576, 3, 34, 0 - 1, 0)
-if arena == 0:
+if arena <= 0:
    return 1
 
 cmdbuf = arena

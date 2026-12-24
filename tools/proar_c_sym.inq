@@ -42,7 +42,7 @@ fun zero_mem(p, n):
    return 0
 
 arena = syscall(222, 0, 65536, 3, 34, 0 - 1, 0)
-if arena == 0:
+if arena <= 0:
    return 1
 
 fd_in = syscall(56, 0 - 100, "out_opt.bin", 0, 0)

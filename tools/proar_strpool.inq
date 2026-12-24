@@ -136,7 +136,7 @@ fun sp_intern(ar, ptr, len):
 
 fun sp_main():
    ar = syscall(222, 0, 65536, 3, 34, 0 - 1, 0)
-   if ar == 0:
+   if ar <= 0:
       return 1
    sp_init(ar)
    tmp = ar + 57408

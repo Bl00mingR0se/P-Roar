@@ -12,7 +12,7 @@ fun b(st, v):
    return 0
 
 arena = syscall(222, 0, 65536, 3, 34, 0 - 1, 0)
-if arena == 0:
+if arena <= 0:
    return 1
 st = arena + 32768
 store64(st + 0, arena)

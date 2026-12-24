@@ -322,7 +322,7 @@ fun cmd_mapwx(path, hash_str, hdr, iobuf, tmp):
       map_sz = 65536
    # Step 1: mmap RW (PROT_READ|PROT_WRITE = 3, MAP_PRIVATE|MAP_ANONYMOUS = 34)
    rx_base = syscall(222, 0, map_sz, 3, 34, 0 - 1, 0)
-   if rx_base == 0 or rx_base == 0 - 1:
+   if rx_base <= 0:
       syscall(57, fd)
       puts_cstr("proar_dyn mapwx: FAIL mmap RW")
       put_nl(tmp)
@@ -358,7 +358,7 @@ fun cmd_mapwx(path, hash_str, hdr, iobuf, tmp):
    return 0
 
 arena = syscall(222, 0, 65536, 3, 34, 0 - 1, 0)
-if arena == 0 or arena == 0 - 1:
+if arena <= 0:
    return 1
 iobuf = arena
 cmdbuf = arena + 16384

@@ -124,7 +124,7 @@ fun tui_draw_ptools(tmp, mask):
 
 fun tui_main():
    ar = syscall(222, 0, 16384, 3, 34, 0 - 1, 0)
-   if ar == 0:
+   if ar <= 0:
       return 1
    tmp = ar
 

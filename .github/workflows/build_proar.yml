@@ -18,10 +18,10 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Run Inquisition Manifest Runner (latest release)
-        uses: Bl00mingR0se/Inquisition-language@main
+        uses: Bl00mingR0se/Inquisition-language@v1.0.2
         with:
           manifest: build.manifest
-          version: latest
+          version: v1.0.2
 
       - name: Emit all 50 P-Roar ARM64 ELF64 binaries
         shell: bash

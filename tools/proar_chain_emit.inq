@@ -299,7 +299,7 @@ fun run_emit(st):
    return 0
 
 arena = syscall(222, 0, 131072, 3, 34, 0 - 1, 0)
-if arena == 0 or arena == 0 - 1:
+if arena <= 0:
    return 1
 st = arena + 49824
 zero_mem(st, 256)

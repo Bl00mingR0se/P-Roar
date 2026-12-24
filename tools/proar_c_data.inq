@@ -606,7 +606,7 @@ fun run_data(st):
    return 0
 
 arena = syscall(222, 0, 262144, 3, 34, 0 - 1, 0)
-if arena == 0 or arena == 0 - 1:
+if arena <= 0:
    return 1
 if is_dump_mode(arena) == 1:
    rc = dump_dsym(arena)

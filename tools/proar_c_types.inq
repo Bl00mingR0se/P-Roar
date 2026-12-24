@@ -236,7 +236,7 @@ fun skip_comment(buf, p, nread):
 #   128000 .. 128511 : cmdline scratch
 #   128512 .. 128575 : numbuf / count read buf
 arena = syscall(222, 0, 131072, 3, 34, 0 - 1, 0)
-if arena == 0:
+if arena <= 0:
    return 1
 
 if is_dump_mode(arena) == 1:
