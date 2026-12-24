@@ -36,6 +36,26 @@ fun pass_cpool():
 fun pass_lex():
    return 4
 
+# --- Pure Integer Bit Helper (Zero modulo or shift dependency) ---
+fun is_odd(v):
+   q = v / 2
+   rem = v - q * 2
+   if rem == 1:
+      return 1
+   return 0
+
+fun bit_at(mask, bit_index):
+   v = mask
+   i = 0
+   done = 0
+   cyc done == 0:
+      if i >= bit_index:
+         done = 1
+      else:
+         v = v / 2
+         i = i + 1
+   return is_odd(v)
+
 # --- Big-Endian Readers (Direct Memory, Zero Allocation) ---
 fun read_u16_be(buf, off):
    b0 = load8(buf + off)
@@ -148,9 +168,9 @@ fun scan_constant_pool(buf, len):
    cyc done == 0:
       if idx >= cp_count:
          done = 1
-      elif pos >= len:
-         return 0
       else:
+         if pos >= len:
+            return 0
          tag = load8(buf + pos)
          psz = cp_payload_size(buf, pos, len)
          if psz == 0:
@@ -210,80 +230,106 @@ fun count_java_tokens(buf, len):
          done = 1
       else:
          c = load8(buf + pos)
-         if is_ws(c) == 1:
+         handled = 0
+         ws = is_ws(c)
+         if ws == 1:
             pos = pos + 1
-         elif c == 47:
-            # Slash: check // line comment or /* block comment
-            nxt = 0
-            if pos + 1 < len:
-               nxt = load8(buf + pos + 1)
-            if nxt == 47:
-               pos = pos + 2
-               cd = 0
-               cyc cd == 0:
-                  if pos >= len:
-                     cd = 1
-                  elif load8(buf + pos) == 10:
-                     cd = 1
-                     pos = pos + 1
-                  else:
-                     pos = pos + 1
-            elif nxt == 42:
-               pos = pos + 2
-               cd = 0
-               cyc cd == 0:
-                  if pos + 1 >= len:
-                     cd = 1
-                     pos = len
-                  elif load8(buf + pos) == 42:
-                     if load8(buf + pos + 1) == 47:
+            handled = 1
+         if handled == 0:
+            if c == 47:
+               nxt = 0
+               if pos + 1 < len:
+                  nxt = load8(buf + pos + 1)
+               if nxt == 47:
+                  pos = pos + 2
+                  cd = 0
+                  cyc cd == 0:
+                     if pos >= len:
                         cd = 1
-                        pos = pos + 2
                      else:
+                        ch = load8(buf + pos)
                         pos = pos + 1
+                        if ch == 10:
+                           cd = 1
+                  handled = 1
+               else:
+                  if nxt == 42:
+                     pos = pos + 2
+                     cd = 0
+                     cyc cd == 0:
+                        if pos + 1 >= len:
+                           cd = 1
+                           pos = len
+                        else:
+                           c0 = load8(buf + pos)
+                           c1 = load8(buf + pos + 1)
+                           if c0 == 42:
+                              if c1 == 47:
+                                 cd = 1
+                                 pos = pos + 2
+                              else:
+                                 pos = pos + 1
+                           else:
+                              pos = pos + 1
+                     handled = 1
                   else:
+                     toks = toks + 1
                      pos = pos + 1
-            else:
+                     handled = 1
+         if handled == 0:
+            if c == 34:
                toks = toks + 1
                pos = pos + 1
-         elif c == 34:
-            # String literal "..."
-            toks = toks + 1
-            pos = pos + 1
-            sd = 0
-            cyc sd == 0:
-               if pos >= len:
-                  sd = 1
-               elif load8(buf + pos) == 92:
-                  pos = pos + 2
-               elif load8(buf + pos) == 34:
-                  sd = 1
-                  pos = pos + 1
-               else:
-                  pos = pos + 1
-         elif is_alpha(c) == 1:
-            toks = toks + 1
-            pos = pos + 1
-            id_done = 0
-            cyc id_done == 0:
-               if pos >= len:
-                  id_done = 1
-               elif is_alnum(load8(buf + pos)) == 1:
-                  pos = pos + 1
-               else:
-                  id_done = 1
-         elif is_digit(c) == 1:
-            toks = toks + 1
-            pos = pos + 1
-            nd = 0
-            cyc nd == 0:
-               if pos >= len:
-                  nd = 1
-               elif is_digit(load8(buf + pos)) == 1:
-                  pos = pos + 1
-               else:
-                  nd = 1
-         else:
+               sd = 0
+               cyc sd == 0:
+                  if pos >= len:
+                     sd = 1
+                  else:
+                     sch = load8(buf + pos)
+                     if sch == 92:
+                        pos = pos + 2
+                     else:
+                        if sch == 34:
+                           sd = 1
+                           pos = pos + 1
+                        else:
+                           pos = pos + 1
+               handled = 1
+         if handled == 0:
+            al = is_alpha(c)
+            if al == 1:
+               toks = toks + 1
+               pos = pos + 1
+               id_done = 0
+               cyc id_done == 0:
+                  if pos >= len:
+                     id_done = 1
+                  else:
+                     ich = load8(buf + pos)
+                     ok_id = is_alnum(ich)
+                     if ok_id == 1:
+                        pos = pos + 1
+                     else:
+                        id_done = 1
+               handled = 1
+         if handled == 0:
+            dg = is_digit(c)
+            if dg == 1:
+               toks = toks + 1
+               pos = pos + 1
+               nd = 0
+               cyc nd == 0:
+                  if pos >= len:
+                     nd = 1
+                  else:
+                     dch = load8(buf + pos)
+                     ok_dig = is_digit(dch)
+                     if ok_dig == 1:
+                        pos = pos + 1
+                     else:
+                        nd = 1
+               handled = 1
+         if handled == 0:
             toks = toks + 1
             pos = pos + 1
    return toks
@@ -292,35 +338,35 @@ fun count_java_tokens(buf, len):
 # Only invokes the exact sub-pass bits requested in pass_mask.
 # Returns 0 on success, 1 on invalid header/constant pool, 2 if module disabled.
 fun dispatch_java(mod_mask, pass_mask, buf, len):
-   has_java = mod_mask % 2
+   has_java = bit_at(mod_mask, 0)
    if has_java == 0:
-      say("PROAR_JAVA DISABLED (enable with --java=enabled)")
+      say("PROAR_JAVA DISABLED")
       return 2
    if pass_mask == 0:
       return 0
-   want_hdr = pass_mask % 2
+   want_hdr = bit_at(pass_mask, 0)
    if want_hdr == 1:
       ver = check_class_version(buf, len)
       if ver == 0:
-         say("PROAR_JAVA ERR invalid class header or version")
+         say("PROAR_JAVA ERR_HDR")
          return 1
       say("PROAR_JAVA HEADER_OK")
-   want_cp = (pass_mask / 2) % 2
+   want_cp = bit_at(pass_mask, 1)
    if want_cp == 1:
       end_off = scan_constant_pool(buf, len)
       if end_off == 0:
-         say("PROAR_JAVA ERR invalid constant pool")
+         say("PROAR_JAVA ERR_CP")
          return 1
       say("PROAR_JAVA CPOOL_OK")
-   want_lex = (pass_mask / 4) % 2
+   want_lex = bit_at(pass_mask, 2)
    if want_lex == 1:
       ntoks = count_java_tokens(buf, len)
       if ntoks == 0:
-         say("PROAR_JAVA ERR empty java source")
+         say("PROAR_JAVA ERR_LEX")
          return 1
       say("PROAR_JAVA LEX_OK")
    return 0
 
 fun main():
-   say("PROAR_JAVA PASS_A READY (SE24/SE26 ON-DEMAND)")
+   say("PROAR_JAVA PASS_A READY")
    return 0
