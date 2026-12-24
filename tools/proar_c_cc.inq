@@ -1845,7 +1845,7 @@ fun c_atom(st):
                         adv(st)
                      emit_pop(st, 0)
                      emit_pop(st, 9)
-                     emit_insn(st, 2332033033)
+                     emit_insn(st, 2332036393)
                   else:
                      mdone = 1
          emit_push(st, 9)
@@ -1874,7 +1874,7 @@ fun c_atom(st):
                      adv(st)
                   emit_pop(st, 0)
                   emit_pop(st, 9)
-                  emit_insn(st, 2332033033)
+                  emit_insn(st, 2332036393)
                else:
                   mdone = 1
          emit_push(st, 9)
@@ -2841,97 +2841,10 @@ fun c_atom(st):
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v29.1i")
+         say("SITE:c_atom:L718:RC13:v30i")
          dump_at(st, 13)
          return 0
-      if peek(st) == 91:
-         adv(st)
-         c_cmp(st)
-         skip_ws(st)
-         if peek(st) == 93:
-            adv(st)
-         emit_pop(st, 0)
-         emit_lea_disp(st, 1, 0 - (slot * 8))
-         emit_insn(st, 3405777953)
-         emit_insn(st, 4181721120)
-         emit_push(st, 0)
-         return 0
-      if peek(st) == 46 or (peek(st) == 45 and peek_at(st, 1) == 62):
-         is_ptr = 0
-         if peek(st) == 45:
-            is_ptr = 1
-            store64(st + 16, load64(st + 16) + 2)
-            emit_load_slot(st, slot)
-            emit_pop(st, 9)
-         else:
-            adv(st)
-            emit_lea_disp(st, 9, 0 - (slot * 8))
-         skip_ws(st)
-         fs = load64(st + 16)
-         cyc is_alnum(peek(st)):
-            adv(st)
-         foff = layout_find(st, load64(st + 0) + fs, load64(st + 16) - fs)
-         if foff < 0:
-            foff = 0
-         if foff > 0 and foff <= 4095:
-            emit_insn(st, 2432696617 | ((foff & 4095) << 10))
-         mdone = 0
-         cyc mdone == 0:
-            skip_ws(st)
-            if peek(st) == 45 and peek_at(st, 1) == 62:
-               store64(st + 16, load64(st + 16) + 2)
-               emit_insn(st, 4181721376)
-               emit_insn(st, 2852127721)
-               skip_ws(st)
-               fs2 = load64(st + 16)
-               cyc is_alnum(peek(st)):
-                  adv(st)
-               foff2 = layout_find(st, load64(st + 0) + fs2, load64(st + 16) - fs2)
-               if foff2 > 0 and foff2 <= 4095:
-                  emit_insn(st, 2432696617 | ((foff2 & 4095) << 10))
-            else:
-               if peek(st) == 46:
-                  adv(st)
-                  skip_ws(st)
-                  fs2 = load64(st + 16)
-                  cyc is_alnum(peek(st)):
-                     adv(st)
-                  foff2 = layout_find(st, load64(st + 0) + fs2, load64(st + 16) - fs2)
-                  if foff2 > 0 and foff2 <= 4095:
-                     emit_insn(st, 2432696617 | ((foff2 & 4095) << 10))
-               else:
-                  if peek(st) == 40:
-                     adv(st)
-                     emit_push(st, 9)
-                     skip_ws(st)
-                     if peek(st) != 41 and peek(st) != 0:
-                        c_cmp(st)
-                        emit_pop(st, 1)
-                        skip_ws(st)
-                        cyc peek(st) == 44 and load64(st + 136) == 0:
-                           adv(st)
-                           c_cmp(st)
-                           emit_pop(st, 1)
-                           skip_ws(st)
-                     if peek(st) == 41:
-                        adv(st)
-                     emit_pop(st, 9)
-                  else:
-                     mdone = 1
-         if peek(st) == 91:
-            adv(st)
-            emit_push(st, 9)
-            c_cmp(st)
-            skip_ws(st)
-            if peek(st) == 93:
-               adv(st)
-            emit_pop(st, 0)
-            emit_pop(st, 9)
-            emit_insn(st, 4167072032)
-            emit_push(st, 0)
-            return 0
-         emit_insn(st, 4181721376)
-         emit_push(st, 0)
+      if c_postfix_queue(st, slot, 0) == 1:
          return 0
       emit_load_slot(st, slot)
       skip_ws(st)
@@ -3016,9 +2929,223 @@ fun c_atom(st):
    if c == 0 or c == 41 or c == 44 or c == 59:
       emit_push_imm(st, 0)
       return 0
-   say("SITE:c_atom:L807:RC14:v29.1i")
+   say("SITE:c_atom:L807:RC14:v30i")
    dump_at(st, 14)
    return 0
+
+fun c_postfix_queue(st, slot, is_stmt):
+   ar = load64(st + 0)
+   qbase = load64(ar + 327680)
+   qend = qbase
+   gd = 0
+   cyc gd == 0 and qend < 255:
+      skip_ws(st)
+      p0 = peek(st)
+      p1 = peek_at(st, 1)
+      if p0 == 46 and p1 != 46:
+         adv(st)
+         skip_ws(st)
+         fs = load64(st + 16)
+         cyc is_alnum(peek(st)):
+            adv(st)
+         fo = layout_find(st, ar + fs, load64(st + 16) - fs)
+         if fo < 0:
+            fo = 0
+         qb = ar + 327688 + qend * 32
+         store64(qb + 0, 1)
+         store64(qb + 8, fo)
+         store64(qb + 16, 0)
+         store64(qb + 24, 0)
+         qend = qend + 1
+      else:
+         if p0 == 45 and p1 == 62:
+            store64(st + 16, load64(st + 16) + 2)
+            skip_ws(st)
+            fs = load64(st + 16)
+            cyc is_alnum(peek(st)):
+               adv(st)
+            fo = layout_find(st, ar + fs, load64(st + 16) - fs)
+            if fo < 0:
+               fo = 0
+            qb = ar + 327688 + qend * 32
+            store64(qb + 0, 2)
+            store64(qb + 8, fo)
+            store64(qb + 16, 0)
+            store64(qb + 24, 0)
+            qend = qend + 1
+         else:
+            if p0 == 91:
+               adv(st)
+               sp = load64(st + 16)
+               dep = 1
+               cyc dep > 0 and peek(st) != 0:
+                  if peek(st) == 91:
+                     dep = dep + 1
+                  else:
+                     if peek(st) == 93:
+                        dep = dep - 1
+                  if dep > 0:
+                     adv(st)
+               ep = load64(st + 16)
+               if peek(st) == 93:
+                  adv(st)
+               qb = ar + 327688 + qend * 32
+               store64(qb + 0, 3)
+               store64(qb + 8, sp)
+               store64(qb + 16, ep)
+               store64(qb + 24, 0)
+               qend = qend + 1
+            else:
+               if p0 == 40:
+                  adv(st)
+                  sp = load64(st + 16)
+                  dep = 1
+                  cyc dep > 0 and peek(st) != 0:
+                     if peek(st) == 40:
+                        dep = dep + 1
+                     else:
+                        if peek(st) == 41:
+                           dep = dep - 1
+                     if dep > 0:
+                        adv(st)
+                  ep = load64(st + 16)
+                  if peek(st) == 41:
+                     adv(st)
+                  qb = ar + 327688 + qend * 32
+                  store64(qb + 0, 4)
+                  store64(qb + 8, sp)
+                  store64(qb + 16, ep)
+                  store64(qb + 24, 0)
+                  qend = qend + 1
+               else:
+                  if (p0 == 43 and p1 == 43) or (p0 == 45 and p1 == 45):
+                     store64(st + 16, load64(st + 16) + 2)
+                     ok = 5
+                     if p0 == 45:
+                        ok = 6
+                     qb = ar + 327688 + qend * 32
+                     store64(qb + 0, ok)
+                     store64(qb + 8, 0)
+                     store64(qb + 16, 0)
+                     store64(qb + 24, 0)
+                     qend = qend + 1
+                  else:
+                     gd = 1
+   if qend == qbase:
+      return 0
+   after_pos = load64(st + 16)
+   store64(ar + 327680, qend)
+   emit_lea_disp(st, 9, 0 - (slot * 8))
+   qi = qbase
+   is_val = 0
+   cyc qi < qend:
+      qb = ar + 327688 + qi * 32
+      kind = load64(qb + 0)
+      aa = load64(qb + 8)
+      ab = load64(qb + 16)
+      if kind == 1:
+         if is_val == 1:
+            emit_insn(st, 2852127721)
+            is_val = 0
+         if aa > 0 and aa <= 4095:
+            emit_insn(st, 2432696617 | ((aa & 4095) << 10))
+      else:
+         if kind == 2:
+            if is_val == 1:
+               emit_insn(st, 2852127721)
+               is_val = 0
+            else:
+               emit_insn(st, 4181721376)
+               emit_insn(st, 2852127721)
+            if aa > 0 and aa <= 4095:
+               emit_insn(st, 2432696617 | ((aa & 4095) << 10))
+         else:
+            if kind == 3:
+               if is_val == 1:
+                  emit_insn(st, 2852127721)
+                  is_val = 0
+               emit_push(st, 9)
+               store64(st + 16, aa)
+               c_cmp(st)
+               emit_pop(st, 0)
+               emit_pop(st, 9)
+               emit_insn(st, 2332036393)
+               store64(st + 16, after_pos)
+            else:
+               if kind == 4:
+                  if is_val == 0:
+                     emit_insn(st, 4181721376)
+                  emit_push(st, 0)
+                  store64(st + 16, aa)
+                  acnt = 0
+                  skip_ws(st)
+                  if load64(st + 16) < ab and peek(st) != 0:
+                     c_cmp(st)
+                     acnt = 1
+                     skip_ws(st)
+                     cyc load64(st + 16) < ab and peek(st) == 44 and acnt < 16 and load64(st + 136) == 0:
+                        adv(st)
+                        c_cmp(st)
+                        acnt = acnt + 1
+                        skip_ws(st)
+                  bd = acnt - 1
+                  cyc bd >= 0:
+                     if bd < 8:
+                        emit_pop_arg(st, bd)
+                     else:
+                        emit_pop(st, 10)
+                     bd = bd - 1
+                  emit_pop(st, 9)
+                  emit_insn(st, 3594453280)
+                  is_val = 1
+                  store64(st + 16, after_pos)
+               else:
+                  if kind == 5 or kind == 6:
+                     if is_val == 0:
+                        emit_insn(st, 4181721376)
+                     emit_push(st, 0)
+                     emit_push_imm(st, 1)
+                     op_k = 43
+                     if kind == 6:
+                        op_k = 45
+                     emit_bin_alu(st, op_k)
+                     emit_pop(st, 0)
+                     if is_val == 0:
+                        emit_insn(st, 4177527072)
+                     is_val = 1
+      qi = qi + 1
+   store64(ar + 327680, qbase)
+   store64(st + 16, after_pos)
+   if is_stmt == 0:
+      if is_val == 0:
+         emit_insn(st, 4181721376)
+      emit_push(st, 0)
+      return 1
+   skip_ws(st)
+   a0 = peek(st)
+   a1 = peek_at(st, 1)
+   if is_val == 0 and a0 == 61 and a1 != 61:
+      adv(st)
+      emit_push(st, 9)
+      c_cmp(st)
+      emit_pop(st, 0)
+      emit_pop(st, 9)
+      emit_insn(st, 4177527072)
+   else:
+      if is_val == 0 and (a0 == 43 or a0 == 45 or a0 == 38 or a0 == 124 or a0 == 94) and a1 == 61:
+         store64(st + 16, load64(st + 16) + 2)
+         emit_push(st, 9)
+         emit_insn(st, 4181721376)
+         emit_push(st, 0)
+         c_cmp(st)
+         emit_bin_alu(st, a0)
+         emit_pop(st, 0)
+         emit_pop(st, 9)
+         emit_insn(st, 4177527072)
+      else:
+         if is_val == 0:
+            emit_insn(st, 4181721376)
+   return 1
 
 fun c_mul(st):
    c_atom(st)
@@ -4005,321 +4132,11 @@ fun c_stmt(st):
       if c0 == 58:
          adv(st)
          return 0
-      if c0 == 45 and c1 == 62:
-         store64(st + 16, load64(st + 16) + 2)
+      if c0 == 46 or (c0 == 45 and c1 == 62) or c0 == 91:
          slot = sym_find(st, nptr, nlen)
          if slot == 0:
             slot = sym_add(st, nptr, nlen)
-         emit_load_slot(st, slot)
-         emit_pop(st, 9)
-         skip_ws(st)
-         fs = load64(st + 16)
-         cyc is_alnum(peek(st)):
-            adv(st)
-         foff = layout_find(st, load64(st + 0) + fs, load64(st + 16) - fs)
-         if foff > 0 and foff <= 4095:
-            emit_insn(st, 2432696617 | ((foff & 4095) << 10))
-         cdone = 0
-         cyc cdone == 0:
-            skip_ws(st)
-            if peek(st) == 46:
-               adv(st)
-               skip_ws(st)
-               fs = load64(st + 16)
-               cyc is_alnum(peek(st)):
-                  adv(st)
-               foff = layout_find(st, load64(st + 0) + fs, load64(st + 16) - fs)
-               if foff > 0 and foff <= 4095:
-                  emit_insn(st, 2432696617 | ((foff & 4095) << 10))
-            else:
-               if peek(st) == 45 and peek_at(st, 1) == 62:
-                  store64(st + 16, load64(st + 16) + 2)
-                  emit_insn(st, 4181721376)
-                  emit_push(st, 0)
-                  emit_pop(st, 9)
-                  skip_ws(st)
-                  fs = load64(st + 16)
-                  cyc is_alnum(peek(st)):
-                     adv(st)
-                  foff = layout_find(st, load64(st + 0) + fs, load64(st + 16) - fs)
-                  if foff > 0 and foff <= 4095:
-                     emit_insn(st, 2432696617 | ((foff & 4095) << 10))
-               else:
-                  if peek(st) == 91:
-                     adv(st)
-                     emit_push(st, 9)
-                     c_cmp(st)
-                     skip_ws(st)
-                     if peek(st) == 93:
-                        adv(st)
-                     emit_pop(st, 0)
-                     emit_pop(st, 9)
-                     emit_insn(st, 2332033033)
-                  else:
-                     cdone = 1
-         emit_push(st, 9)
-         skip_ws(st)
-         a0 = peek(st)
-         a1 = peek_at(st, 1)
-         if (a0 == 43 or a0 == 45 or a0 == 38 or a0 == 124 or a0 == 94) and a1 == 61:
-            store64(st + 16, load64(st + 16) + 2)
-            emit_pop(st, 9)
-            emit_push(st, 9)
-            emit_insn(st, 4181721376)
-            emit_push(st, 0)
-            c_cmp(st)
-            emit_bin_alu(st, a0)
-            emit_pop(st, 0)
-            emit_pop(st, 9)
-            emit_insn(st, 4177527072)
-         else:
-            if a0 == 40:
-               adv(st)
-               emit_pop(st, 9)
-               emit_insn(st, 4181721376)
-               emit_push(st, 0)
-               acnt = 0
-               skip_ws(st)
-               if peek(st) != 41 and peek(st) != 0:
-                  c_cmp(st)
-                  acnt = 1
-                  skip_ws(st)
-                  cyc peek(st) == 44 and acnt < 16 and load64(st + 136) == 0:
-                     adv(st)
-                     c_cmp(st)
-                     acnt = acnt + 1
-                     skip_ws(st)
-               if peek(st) == 41:
-                  adv(st)
-               bd = acnt - 1
-               cyc bd >= 0:
-                  if bd < 8:
-                     emit_pop_arg(st, bd)
-                  else:
-                     emit_pop(st, 10)
-                  bd = bd - 1
-               emit_pop(st, 9)
-               emit_insn(st, 3594453280)
-            else:
-               if (a0 == 43 and a1 == 43) or (a0 == 45 and a1 == 45):
-                  store64(st + 16, load64(st + 16) + 2)
-                  emit_pop(st, 9)
-                  emit_insn(st, 4181721376)
-                  emit_push(st, 0)
-                  emit_push_imm(st, 1)
-                  emit_bin_alu(st, a0)
-                  emit_pop(st, 0)
-                  emit_insn(st, 4177527072)
-               else:
-                  if a0 == 61 and a1 != 61:
-                     adv(st)
-                     c_cmp(st)
-                     emit_pop(st, 0)
-                     emit_pop(st, 9)
-                     emit_insn(st, 4177527072)
-                  else:
-                     emit_pop(st, 9)
-                     if a0 == 59 or a0 == 41 or a0 == 44 or a0 == 125 or a0 == 0:
-                        emit_insn(st, 4181721376)
-                     else:
-                        store64(st + 16, s)
-                        c_cmp(st)
-                        emit_pop(st, 0)
-         skip_ws(st)
-         if peek(st) == 59:
-            adv(st)
-         return 0
-      if c0 == 46:
-         adv(st)
-         slot = sym_find(st, nptr, nlen)
-         if slot == 0:
-            slot = sym_add(st, nptr, nlen)
-         emit_lea_disp(st, 9, 0 - (slot * 8))
-         skip_ws(st)
-         fs = load64(st + 16)
-         cyc is_alnum(peek(st)):
-            adv(st)
-         foff = layout_find(st, load64(st + 0) + fs, load64(st + 16) - fs)
-         if foff > 0 and foff <= 4095:
-            emit_insn(st, 2432696617 | ((foff & 4095) << 10))
-         cdone = 0
-         cyc cdone == 0:
-            skip_ws(st)
-            if peek(st) == 46:
-               adv(st)
-               skip_ws(st)
-               fs = load64(st + 16)
-               cyc is_alnum(peek(st)):
-                  adv(st)
-               foff = layout_find(st, load64(st + 0) + fs, load64(st + 16) - fs)
-               if foff > 0 and foff <= 4095:
-                  emit_insn(st, 2432696617 | ((foff & 4095) << 10))
-            else:
-               if peek(st) == 45 and peek_at(st, 1) == 62:
-                  store64(st + 16, load64(st + 16) + 2)
-                  emit_insn(st, 4181721376)
-                  emit_push(st, 0)
-                  emit_pop(st, 9)
-                  skip_ws(st)
-                  fs = load64(st + 16)
-                  cyc is_alnum(peek(st)):
-                     adv(st)
-                  foff = layout_find(st, load64(st + 0) + fs, load64(st + 16) - fs)
-                  if foff > 0 and foff <= 4095:
-                     emit_insn(st, 2432696617 | ((foff & 4095) << 10))
-               else:
-                  if peek(st) == 91:
-                     adv(st)
-                     emit_push(st, 9)
-                     c_cmp(st)
-                     skip_ws(st)
-                     if peek(st) == 93:
-                        adv(st)
-                     emit_pop(st, 0)
-                     emit_pop(st, 9)
-                     emit_insn(st, 2332033033)
-                  else:
-                     cdone = 1
-         emit_push(st, 9)
-         skip_ws(st)
-         a0 = peek(st)
-         a1 = peek_at(st, 1)
-         if (a0 == 43 or a0 == 45 or a0 == 38 or a0 == 124 or a0 == 94) and a1 == 61:
-            store64(st + 16, load64(st + 16) + 2)
-            emit_pop(st, 9)
-            emit_push(st, 9)
-            emit_insn(st, 4181721376)
-            emit_push(st, 0)
-            c_cmp(st)
-            emit_bin_alu(st, a0)
-            emit_pop(st, 0)
-            emit_pop(st, 9)
-            emit_insn(st, 4177527072)
-         else:
-            if a0 == 40:
-               adv(st)
-               emit_pop(st, 9)
-               emit_insn(st, 4181721376)
-               emit_push(st, 0)
-               acnt = 0
-               skip_ws(st)
-               if peek(st) != 41 and peek(st) != 0:
-                  c_cmp(st)
-                  acnt = 1
-                  skip_ws(st)
-                  cyc peek(st) == 44 and acnt < 16 and load64(st + 136) == 0:
-                     adv(st)
-                     c_cmp(st)
-                     acnt = acnt + 1
-                     skip_ws(st)
-               if peek(st) == 41:
-                  adv(st)
-               bd = acnt - 1
-               cyc bd >= 0:
-                  if bd < 8:
-                     emit_pop_arg(st, bd)
-                  else:
-                     emit_pop(st, 10)
-                  bd = bd - 1
-               emit_pop(st, 9)
-               emit_insn(st, 3594453280)
-            else:
-               if (a0 == 43 and a1 == 43) or (a0 == 45 and a1 == 45):
-                  store64(st + 16, load64(st + 16) + 2)
-                  emit_pop(st, 9)
-                  emit_insn(st, 4181721376)
-                  emit_push(st, 0)
-                  emit_push_imm(st, 1)
-                  emit_bin_alu(st, a0)
-                  emit_pop(st, 0)
-                  emit_insn(st, 4177527072)
-               else:
-                  if a0 == 61 and a1 != 61:
-                     adv(st)
-                     c_cmp(st)
-                     emit_pop(st, 0)
-                     emit_pop(st, 9)
-                     emit_insn(st, 4177527072)
-                  else:
-                     emit_pop(st, 9)
-                     if a0 == 59 or a0 == 41 or a0 == 44 or a0 == 125 or a0 == 0:
-                        emit_insn(st, 4181721376)
-                     else:
-                        store64(st + 16, s)
-                        c_cmp(st)
-                        emit_pop(st, 0)
-         skip_ws(st)
-         if peek(st) == 59:
-            adv(st)
-         return 0
-      if c0 == 91:
-         adv(st)
-         slot = sym_find(st, nptr, nlen)
-         if slot == 0:
-            slot = sym_add(st, nptr, nlen)
-         c_cmp(st)
-         skip_ws(st)
-         if peek(st) == 93:
-            adv(st)
-         skip_ws(st)
-         afoff = 0
-         has_af = 0
-         if peek(st) == 46:
-            has_af = 1
-            adv(st)
-            skip_ws(st)
-            afs = load64(st + 16)
-            cyc is_alnum(peek(st)):
-               adv(st)
-            afoff = layout_find(st, load64(st + 0) + afs, load64(st + 16) - afs)
-            if afoff < 0:
-               afoff = 0
-            skip_ws(st)
-         if peek(st) == 61 and peek_at(st, 1) != 61:
-            adv(st)
-            c_cmp(st)
-            emit_pop(st, 2)
-            emit_pop(st, 0)
-            emit_lea_disp(st, 1, 0 - (slot * 8))
-            emit_insn(st, 3405777953)
-            if has_af == 1 and afoff > 0 and afoff <= 4095:
-               emit_insn(st, 2432696353 | ((afoff & 4095) << 10))
-            emit_insn(st, 4177526818)
-         else:
-            if (peek(st) == 43 or peek(st) == 45 or peek(st) == 38 or peek(st) == 124 or peek(st) == 94 or peek(st) == 42 or peek(st) == 47 or peek(st) == 37) and peek_at(st, 1) == 61:
-               aop = peek(st)
-               store64(st + 16, load64(st + 16) + 2)
-               emit_pop(st, 0)
-               emit_lea_disp(st, 1, 0 - (slot * 8))
-               emit_insn(st, 3405777953)
-               if has_af == 1 and afoff > 0 and afoff <= 4095:
-                  emit_insn(st, 2432696353 | ((afoff & 4095) << 10))
-               emit_push(st, 1)
-               emit_insn(st, 4181721120)
-               emit_push(st, 0)
-               c_cmp(st)
-               if aop == 42:
-                  emit_pop(st, 1)
-                  emit_pop(st, 0)
-                  emit_insn(st, 2600468480)
-                  emit_push(st, 0)
-               else:
-                  if aop == 47 or aop == 37:
-                     emit_pop(st, 1)
-                     emit_pop(st, 0)
-                     emit_insn(st, 2596277248)
-                     emit_push(st, 0)
-                  else:
-                     emit_bin_alu(st, aop)
-               emit_pop(st, 0)
-               emit_pop(st, 1)
-               emit_insn(st, 4177526816)
-            else:
-               emit_pop(st, 0)
-               if peek(st) != 59 and peek(st) != 41 and peek(st) != 44 and peek(st) != 125 and peek(st) != 0:
-                  store64(st + 16, s)
-                  c_cmp(st)
-                  emit_pop(st, 0)
+         c_postfix_queue(st, slot, 1)
          skip_ws(st)
          if peek(st) == 59:
             adv(st)
@@ -4351,7 +4168,7 @@ fun c_stmt(st):
          return 0
    if c == 0 or c == 125:
       return 0
-   say("SITE:c_stmt:L1599:RC31:v29.1i")
+   say("SITE:c_stmt:L1599:RC31:v30i")
    dump_at(st, 31)
    return 0
 
@@ -4707,7 +4524,7 @@ fun c_func(st):
       syscall(64, fdt, load64(st + 24) + foff, fend - foff)
    return 0
 
-arena = syscall(222, 0, 327680, 3, 34, 0 - 1, 0)
+arena = syscall(222, 0, 335872, 3, 34, 0 - 1, 0)
 if arena == 0:
    return 1
 st = arena + 102656
@@ -4738,6 +4555,7 @@ store64(st + 240, 0)
 store64(st + 248, 0 - 1)
 store64(arena + 124672, 0)
 store64(arena + 126728, 0)
+store64(arena + 327680, 0)
 fd_lay = syscall(56, 0 - 100, "layout.tmp", 0, 0)
 if fd_lay >= 0:
    ln = syscall(63, fd_lay, arena + 119552, 8)
