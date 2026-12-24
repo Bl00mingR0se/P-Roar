@@ -1,8 +1,8 @@
 #!/bin/sh
-# Apache License 2.0 - Installs all 23 P-Roar ARM64 binaries into $PREFIX/bin
+# Apache License 2.0 - Installs all 50 P-Roar ARM64 binaries into $PREFIX/bin
 set -eu
 SRC="${1:-$TMPDIR/proar_dl}"
-for t in inq_imgbuild proar_pp proar_abi_a64 proar_cc proar_ld proar_sec proar_graph proar_mkparse proar_sepolicy_check proar_pcache proar_cxx proar_chunk proar_c_pp proar_c_types proar_c_data proar_c_cc proar_c_opt proar_c_sym proar_c_libc proar_c_obj proar_c_link proar_chain_link proar_chain_emit; do
+for t in inq_imgbuild proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_graph proar_hidl proar_iso proar_java proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack; do
   if [ -f "$SRC/${t}-arm64" ]; then
     cp -f "$SRC/${t}-arm64" "$PREFIX/bin/$t"
     chmod +x "$PREFIX/bin/$t"
