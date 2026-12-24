@@ -99,6 +99,69 @@ fun can_drop_source(cur_stage):
       return 1
    return 0
 
+# =====================================================================
+# RESOURCE GROUP: GrapheneOS Vendor / Kernel Blob Passthrough Classifier
+# =====================================================================
+
+fun blob_kind_none():
+   return 0
+
+fun blob_kind_image():
+   # Prebuilt .img (boot.img, vendor.img, dtbo.img, super.img)
+   return 1
+
+fun blob_kind_kmod():
+   # Prebuilt kernel module .ko
+   return 2
+
+fun blob_kind_firmware():
+   # Prebuilt firmware .bin / .mbn
+   return 3
+
+# --- Classify Prebuilt Vendor/Kernel Blob by Extension ---
+fun fetch_classify_blob(buf, start, end):
+   slen = end - start
+   if slen >= 3:
+      e0 = load8(buf + end - 3)
+      e1 = load8(buf + end - 2)
+      e2 = load8(buf + end - 1)
+      # ".ko"
+      if e0 == 46:
+         if e1 == 107:
+            if e2 == 111:
+               return 2
+   if slen >= 4:
+      q0 = load8(buf + end - 4)
+      q1 = load8(buf + end - 3)
+      q2 = load8(buf + end - 2)
+      q3 = load8(buf + end - 1)
+      # ".img"
+      if q0 == 46:
+         if q1 == 105:
+            if q2 == 109:
+               if q3 == 103:
+                  return 1
+      # ".bin"
+      if q0 == 46:
+         if q1 == 98:
+            if q2 == 105:
+               if q3 == 110:
+                  return 3
+      # ".mbn"
+      if q0 == 46:
+         if q1 == 109:
+            if q2 == 98:
+               if q3 == 110:
+                  return 3
+   return 0
+
+# --- Returns 1 When File Should Be Pulled & Staged Only (No Recompile) ---
+fun fetch_is_passthrough_blob(buf, start, end):
+   k = fetch_classify_blob(buf, start, end)
+   if k > 0:
+      return 1
+   return 0
+
 fun main():
-   say("PROAR_FETCH READY (PULL-COMPILE-DROP)")
+   say("PROAR_FETCH READY (PULL-COMPILE-DROP+BLOBS)")
    return 0
