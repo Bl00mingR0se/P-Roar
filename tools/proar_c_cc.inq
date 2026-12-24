@@ -537,6 +537,312 @@ fun emit_bin_alu(st, op):
    emit_push(st, 0)
    return 0
 
+fun emit_kernel_def(st, nptr, nlen):
+   if match_kw(nptr, nlen, "ACTION_AGAIN"):
+      emit_push_imm(st, 2)
+      return 1
+   if match_kw(nptr, nlen, "ACTION_CONTINUE"):
+      emit_push_imm(st, 1)
+      return 1
+   if match_kw(nptr, nlen, "AES_BLOCK_SIZE"):
+      emit_push_imm(st, 16)
+      return 1
+   if match_kw(nptr, nlen, "ALARMTIMER_STATE_ENQUEUED"):
+      emit_push_imm(st, 1)
+      return 1
+   if match_kw(nptr, nlen, "ASN1_EOC"):
+      emit_push_imm(st, 0)
+      return 1
+   if match_kw(nptr, nlen, "ASN1_OID"):
+      emit_push_imm(st, 6)
+      return 1
+   if match_kw(nptr, nlen, "ASSOC_ARRAY_FAN_OUT"):
+      emit_push_imm(st, 16)
+      return 1
+   if match_kw(nptr, nlen, "AS_MM_ALL_LOCKS"):
+      emit_push_imm(st, 2)
+      return 1
+   if match_kw(nptr, nlen, "AUDIT_SUBJ_USER"):
+      emit_push_imm(st, 13)
+      return 1
+   if match_kw(nptr, nlen, "BDI_CAP_STRICTLIMIT"):
+      emit_push_imm(st, 2)
+      return 1
+   if match_kw(nptr, nlen, "BLAKE2S_BLOCK_SIZE"):
+      emit_push_imm(st, 64)
+      return 1
+   if match_kw(nptr, nlen, "BPF_F_ID"):
+      emit_push_imm(st, 32)
+      return 1
+   if match_kw(nptr, nlen, "BPF_F_NO_PREALLOC"):
+      emit_push_imm(st, 1)
+      return 1
+   if match_kw(nptr, nlen, "BPF_F_STACK_BUILD_ID"):
+      emit_push_imm(st, 32)
+      return 1
+   if match_kw(nptr, nlen, "BPF_JMP"):
+      emit_push_imm(st, 5)
+      return 1
+   if match_kw(nptr, nlen, "BPF_NOEXIST"):
+      emit_push_imm(st, 1)
+      return 1
+   if match_kw(nptr, nlen, "BPF_STDERR"):
+      emit_push_imm(st, 2)
+      return 1
+   if match_kw(nptr, nlen, "BPF_STREAM_MAX_CAPACITY"):
+      emit_push_imm(st, 100000)
+      return 1
+   if match_kw(nptr, nlen, "BTF_KIND_TYPEDEF"):
+      emit_push_imm(st, 8)
+      return 1
+   if match_kw(nptr, nlen, "CACHE_FLUSH_IS_SAFE"):
+      emit_push_imm(st, 1)
+      return 1
+   if match_kw(nptr, nlen, "CAP_OPT_NONE"):
+      emit_push_imm(st, 0)
+      return 1
+   if match_kw(nptr, nlen, "CLEANCACHE_NO_BACKEND"):
+      emit_push_imm(st, 0 - 2)
+      return 1
+   if match_kw(nptr, nlen, "CLOCK_SOURCE_IS_CONTINUOUS"):
+      emit_push_imm(st, 1)
+      return 1
+   if match_kw(nptr, nlen, "CLONE_NEWNS"):
+      emit_push_imm(st, 131072)
+      return 1
+   if match_kw(nptr, nlen, "CPU_PROFILING"):
+      emit_push_imm(st, 1)
+      return 1
+   if match_kw(nptr, nlen, "CRC32_POLY_LE"):
+      emit_push_imm(st, 3988292384)
+      return 1
+   if match_kw(nptr, nlen, "CRC8_TABLE_SIZE"):
+      emit_push_imm(st, 256)
+      return 1
+   if match_kw(nptr, nlen, "CS_HRES_COARSE"):
+      emit_push_imm(st, 0)
+      return 1
+   if match_kw(nptr, nlen, "DMA_ATTR_MMIO"):
+      emit_push_imm(st, 1024)
+      return 1
+   if match_kw(nptr, nlen, "DMA_FROM_DEVICE"):
+      emit_push_imm(st, 2)
+      return 1
+   if match_kw(nptr, nlen, "DQL_HIST_LEN"):
+      emit_push_imm(st, 4)
+      return 1
+   if match_kw(nptr, nlen, "EXECMEM_ROX_CACHE"):
+      emit_push_imm(st, 2)
+      return 1
+   if match_kw(nptr, nlen, "FAULT_FLAG_REMOTE"):
+      emit_push_imm(st, 128)
+      return 1
+   if match_kw(nptr, nlen, "FSHIFT"):
+      emit_push_imm(st, 11)
+      return 1
+   if match_kw(nptr, nlen, "FTRACE_OPS_FL_PID"):
+      emit_push_imm(st, 8192)
+      return 1
+   if match_kw(nptr, nlen, "HUGE_MAX_HSTATE"):
+      emit_push_imm(st, 1)
+      return 1
+   if match_kw(nptr, nlen, "IORESOURCE_TYPE_BITS"):
+      emit_push_imm(st, 7936)
+      return 1
+   if match_kw(nptr, nlen, "IO_TLB_SEGSIZE"):
+      emit_push_imm(st, 128)
+      return 1
+   if match_kw(nptr, nlen, "IRQD_WAKEUP_ARMED"):
+      emit_push_imm(st, 524288)
+      return 1
+   if match_kw(nptr, nlen, "IRQ_POLL_F_DISABLE"):
+      emit_push_imm(st, 1)
+      return 1
+   if match_kw(nptr, nlen, "ITIMER_REAL"):
+      emit_push_imm(st, 0)
+      return 1
+   if match_kw(nptr, nlen, "KDB_ARGCOUNT"):
+      emit_push_imm(st, 0 - 2)
+      return 1
+   if match_kw(nptr, nlen, "KEXEC_ON_CRASH"):
+      emit_push_imm(st, 1)
+      return 1
+   if match_kw(nptr, nlen, "KOBJ_NS_TYPE_NONE"):
+      emit_push_imm(st, 0)
+      return 1
+   if match_kw(nptr, nlen, "LOCAL_DISTANCE"):
+      emit_push_imm(st, 10)
+      return 1
+   if match_kw(nptr, nlen, "LT_BACKTRACEDEPTH"):
+      emit_push_imm(st, 12)
+      return 1
+   if match_kw(nptr, nlen, "LZO_E_ERROR"):
+      emit_push_imm(st, 0 - 1)
+      return 1
+   if match_kw(nptr, nlen, "MADV_HUGEPAGE"):
+      emit_push_imm(st, 14)
+      return 1
+   if match_kw(nptr, nlen, "MAX_DL_PRIO"):
+      emit_push_imm(st, 0)
+      return 1
+   if match_kw(nptr, nlen, "MAX_FILTER_STR_VAL"):
+      emit_push_imm(st, 256)
+      return 1
+   if match_kw(nptr, nlen, "MAX_PAGE_ORDER"):
+      emit_push_imm(st, 10)
+      return 1
+   if match_kw(nptr, nlen, "MAX_PID"):
+      emit_push_imm(st, 8191)
+      return 1
+   if match_kw(nptr, nlen, "MAX_RT_PRIO"):
+      emit_push_imm(st, 100)
+      return 1
+   if match_kw(nptr, nlen, "MAX_WBITS"):
+      emit_push_imm(st, 15)
+      return 1
+   if match_kw(nptr, nlen, "MD5_BLOCK_SIZE"):
+      emit_push_imm(st, 64)
+      return 1
+   if match_kw(nptr, nlen, "MUTEX_DEBUG_INIT"):
+      emit_push_imm(st, 17)
+      return 1
+   if match_kw(nptr, nlen, "NET_DIM_PARAMS_NUM_PROFILES"):
+      emit_push_imm(st, 5)
+      return 1
+   if match_kw(nptr, nlen, "OSQ_UNLOCKED_VAL"):
+      emit_push_imm(st, 0)
+      return 1
+   if match_kw(nptr, nlen, "PADATA_INIT"):
+      emit_push_imm(st, 1)
+      return 1
+   if match_kw(nptr, nlen, "PAGE_POISON"):
+      emit_push_imm(st, 170)
+      return 1
+   if match_kw(nptr, nlen, "PANIC_CPU_INVALID"):
+      emit_push_imm(st, 0 - 1)
+      return 1
+   if match_kw(nptr, nlen, "PERF_SAMPLE_STACK_USER"):
+      emit_push_imm(st, 8192)
+      return 1
+   if match_kw(nptr, nlen, "PF_KTHREAD"):
+      emit_push_imm(st, 2097152)
+      return 1
+   if match_kw(nptr, nlen, "PF_NOFREEZE"):
+      emit_push_imm(st, 32768)
+      return 1
+   if match_kw(nptr, nlen, "POLYVAL_BLOCK_SIZE"):
+      emit_push_imm(st, 16)
+      return 1
+   if match_kw(nptr, nlen, "POSIX_FADV_NORMAL"):
+      emit_push_imm(st, 0)
+      return 1
+   if match_kw(nptr, nlen, "PTRS_PER_PMD"):
+      emit_push_imm(st, 1)
+      return 1
+   if match_kw(nptr, nlen, "PVMW_SYNC"):
+      emit_push_imm(st, 1)
+      return 1
+   if match_kw(nptr, nlen, "RATELIMIT_INITIALIZED"):
+      emit_push_imm(st, 2)
+      return 1
+   if match_kw(nptr, nlen, "RB_BLACK"):
+      emit_push_imm(st, 1)
+      return 1
+   if match_kw(nptr, nlen, "RCUREF_RELEASED"):
+      emit_push_imm(st, 3221225472)
+      return 1
+   if match_kw(nptr, nlen, "RSEQ_CPU_ID_UNINITIALIZED"):
+      emit_push_imm(st, 0 - 1)
+      return 1
+   if match_kw(nptr, nlen, "SB_I_NOEXEC"):
+      emit_push_imm(st, 2)
+      return 1
+   if match_kw(nptr, nlen, "SCHED_PROFILING"):
+      emit_push_imm(st, 2)
+      return 1
+   if match_kw(nptr, nlen, "SECUREBITS_DEFAULT"):
+      emit_push_imm(st, 0)
+      return 1
+   if match_kw(nptr, nlen, "SEMMSL"):
+      emit_push_imm(st, 32000)
+      return 1
+   if match_kw(nptr, nlen, "SG_CHUNK_SIZE"):
+      emit_push_imm(st, 128)
+      return 1
+   if match_kw(nptr, nlen, "SHA1_BLOCK_SIZE"):
+      emit_push_imm(st, 64)
+      return 1
+   if match_kw(nptr, nlen, "SHA512_BLOCK_SIZE"):
+      emit_push_imm(st, 128)
+      return 1
+   if match_kw(nptr, nlen, "SIGNAL_UNKILLABLE"):
+      emit_push_imm(st, 64)
+      return 1
+   if match_kw(nptr, nlen, "SIGSYS"):
+      emit_push_imm(st, 31)
+      return 1
+   if match_kw(nptr, nlen, "SINGLE_DEPTH_NESTING"):
+      emit_push_imm(st, 1)
+      return 1
+   if match_kw(nptr, nlen, "SIPHASH_CONST_0"):
+      emit_push_imm(st, 8317987319222330741)
+      return 1
+   if match_kw(nptr, nlen, "SKF_NET_OFF"):
+      emit_push_imm(st, 0 - 1048576)
+      return 1
+   if match_kw(nptr, nlen, "SM3_BLOCK_SIZE"):
+      emit_push_imm(st, 64)
+      return 1
+   if match_kw(nptr, nlen, "STATIC_CALL_SITE_TAIL"):
+      emit_push_imm(st, 1)
+      return 1
+   if match_kw(nptr, nlen, "STA_UNSYNC"):
+      emit_push_imm(st, 64)
+      return 1
+   if match_kw(nptr, nlen, "STB_WEAK"):
+      emit_push_imm(st, 2)
+      return 1
+   if match_kw(nptr, nlen, "STMP_OFFSET_REG_CLR"):
+      emit_push_imm(st, 8)
+      return 1
+   if match_kw(nptr, nlen, "STRING_UNITS_MASK"):
+      emit_push_imm(st, 1)
+      return 1
+   if match_kw(nptr, nlen, "SUID_DUMP_USER"):
+      emit_push_imm(st, 1)
+      return 1
+   if match_kw(nptr, nlen, "TIF_NOTIFY_RESUME"):
+      emit_push_imm(st, 0)
+      return 1
+   if match_kw(nptr, nlen, "TIF_USER_RETURN_NOTIFY"):
+      emit_push_imm(st, 7)
+      return 1
+   if match_kw(nptr, nlen, "TRACE_EXPORT_FUNCTION"):
+      emit_push_imm(st, 1)
+      return 1
+   if match_kw(nptr, nlen, "TS_COMM_LEN"):
+      emit_push_imm(st, 32)
+      return 1
+   if match_kw(nptr, nlen, "UMH_KILLABLE"):
+      emit_push_imm(st, 4)
+      return 1
+   if match_kw(nptr, nlen, "UNWIND_PENDING_BIT"):
+      emit_push_imm(st, 0)
+      return 1
+   if match_kw(nptr, nlen, "USER_EVENT_REG_PERSIST"):
+      emit_push_imm(st, 1)
+      return 1
+   if match_kw(nptr, nlen, "WQ_FLAG_EXCLUSIVE"):
+      emit_push_imm(st, 1)
+      return 1
+   if match_kw(nptr, nlen, "WRITER_BIAS"):
+      emit_push_imm(st, 1073741824)
+      return 1
+   if match_kw(nptr, nlen, "total_swap_pages"):
+      emit_push_imm(st, 0)
+      return 1
+   return 0
+
 fun c_atom(st):
    skip_ws(st)
    c = peek(st)
@@ -1904,10 +2210,12 @@ fun c_atom(st):
          if nlen > 7 and load8(nptr) == 67 and load8(nptr + 1) == 79 and load8(nptr + 2) == 78 and load8(nptr + 3) == 70 and load8(nptr + 4) == 73 and load8(nptr + 5) == 71 and load8(nptr + 6) == 95:
             emit_push_imm(st, 0)
             return 0
+         if emit_kernel_def(st, nptr, nlen) == 1:
+            return 0
          say("MISS:")
          syscall(64, 1, nptr, nlen)
          say("")
-         say("SITE:c_atom:L718:RC13:v19")
+         say("SITE:c_atom:L718:RC13:v21")
          dump_at(st, 13)
          return 0
       if peek(st) == 91:
