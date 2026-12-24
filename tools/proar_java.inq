@@ -367,6 +367,116 @@ fun dispatch_java(mod_mask, pass_mask, buf, len):
       say("PROAR_JAVA LEX_OK")
    return 0
 
+# =====================================================================
+# CORE BATCH 2: JVMS SE 24/26 Big-Endian Classfile & Bytecode Emitters
+# =====================================================================
+
+fun jvm_put_u16_be(buf, off, val):
+   hi = val / 256
+   lo = val - hi * 256
+   store8(buf + off, hi)
+   store8(buf + off + 1, lo)
+   return off + 2
+
+fun jvm_put_u32_be(buf, off, val):
+   v = val
+   q0 = v / 256
+   b3 = v - q0 * 256
+   v = q0
+   q1 = v / 256
+   b2 = v - q1 * 256
+   v = q1
+   q2 = v / 256
+   b1 = v - q2 * 256
+   v = q2
+   q3 = v / 256
+   b0 = v - q3 * 256
+   store8(buf + off, b0)
+   store8(buf + off + 1, b1)
+   store8(buf + off + 2, b2)
+   store8(buf + off + 3, b3)
+   return off + 4
+
+# --- Emit 8-Byte ClassFile Magic + Version (e.g. major=65/68/70) ---
+fun jvm_write_header(buf, off, major_ver):
+   # 0xCAFEBABE = 202, 254, 186, 190
+   store8(buf + off, 202)
+   store8(buf + off + 1, 254)
+   store8(buf + off + 2, 186)
+   store8(buf + off + 3, 190)
+   jvm_put_u16_be(buf, off + 4, 0)
+   jvm_put_u16_be(buf, off + 6, major_ver)
+   return off + 8
+
+# --- Constant Pool Emitters ---
+fun jvm_cp_utf8(buf, off, src, src_len):
+   store8(buf + off, 1)
+   jvm_put_u16_be(buf, off + 1, src_len)
+   i = 0
+   done = 0
+   cyc done == 0:
+      if i >= src_len:
+         done = 1
+      else:
+         b = load8(src + i)
+         store8(buf + off + 3 + i, b)
+         i = i + 1
+   return off + 3 + src_len
+
+fun jvm_cp_class(buf, off, name_idx):
+   store8(buf + off, 7)
+   jvm_put_u16_be(buf, off + 1, name_idx)
+   return off + 3
+
+fun jvm_cp_name_and_type(buf, off, name_idx, desc_idx):
+   store8(buf + off, 12)
+   jvm_put_u16_be(buf, off + 1, name_idx)
+   jvm_put_u16_be(buf, off + 3, desc_idx)
+   return off + 5
+
+fun jvm_cp_methodref(buf, off, class_idx, nat_idx):
+   store8(buf + off, 10)
+   jvm_put_u16_be(buf, off + 1, class_idx)
+   jvm_put_u16_be(buf, off + 3, nat_idx)
+   return off + 5
+
+# --- JVM Bytecode Instruction Emitters ---
+fun jvm_emit_op0(buf, off, op):
+   store8(buf + off, op)
+   return off + 1
+
+fun jvm_emit_bipush(buf, off, byte_val):
+   store8(buf + off, 16)
+   q = byte_val / 256
+   store8(buf + off + 1, byte_val - q * 256)
+   return off + 2
+
+fun jvm_emit_sipush(buf, off, short_val):
+   store8(buf + off, 17)
+   jvm_put_u16_be(buf, off + 1, short_val)
+   return off + 3
+
+fun jvm_emit_invokevirtual(buf, off, mref_idx):
+   store8(buf + off, 182)
+   jvm_put_u16_be(buf, off + 1, mref_idx)
+   return off + 3
+
+fun jvm_emit_branch(buf, off, op, rel_off):
+   store8(buf + off, op)
+   jvm_put_u16_be(buf, off + 1, rel_off)
+   return off + 3
+
+# --- Code Attribute Header (14 Bytes Before Bytecode Stream) ---
+# attribute_length = 2 (max_stack) + 2 (max_locals) + 4 (code_len) + code_len + 2 (ex) + 2 (attrs) = 12 + code_len
+fun jvm_emit_code_attr_hdr(buf, off, name_idx, max_stack, max_locals, code_len):
+   attr_len = 12 + code_len
+   jvm_put_u16_be(buf, off, name_idx)
+   jvm_put_u32_be(buf, off + 2, attr_len)
+   jvm_put_u16_be(buf, off + 6, max_stack)
+   jvm_put_u16_be(buf, off + 8, max_locals)
+   jvm_put_u32_be(buf, off + 10, code_len)
+   return off + 14
+
 fun main():
-   say("PROAR_JAVA PASS_A READY")
+   say("PROAR_JAVA CORE_2 READY")
    return 0
