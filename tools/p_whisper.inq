@@ -1,0 +1,345 @@
+# P-Whisper V1: Pure-.inq Controlled Batch Feeder for P-Roar (ARM64 Linux)
+# Companion app in Bl00mingR0se/P-Roar (tools/p_whisper.inq)
+# Zero Rust | Zero LLVM | Zero libc | Zero eager-and OOB reads
+# Reads:  whisper_in.txt (newline-separated relative .c paths)
+#         whisper_cfg.txt (optional: batch_size=N, mode=debug|full)
+# Writes: whisper_batches.tsv (deterministic load-ordered batch manifest)
+
+fun out_flush(arena, st):
+   olen = load64(st + 0)
+   if olen <= 0:
+      return 0
+   fd = load64(st + 8)
+   ob = arena + 65536
+   off = 0
+   cyc off < olen:
+      nw = syscall(64, fd, ob + off, olen - off)
+      if nw <= 0:
+         store64(st + 16, 1)
+         return 0
+      off = off + nw
+   store64(st + 0, 0)
+   return 1
+
+fun out_b(arena, st, b):
+   olen = load64(st + 0)
+   if olen >= 64000:
+      out_flush(arena, st)
+      olen = load64(st + 0)
+   store8(arena + 65536 + olen, b)
+   store64(st + 0, olen + 1)
+   return 0
+
+fun out_mem(arena, st, p, n):
+   i = 0
+   cyc i < n:
+      out_b(arena, st, load8(p + i))
+      i = i + 1
+   return 0
+
+fun out_u64(arena, st, v):
+   if v == 0:
+      out_b(arena, st, 48)
+      return 0
+   nb = arena + 368896
+   k = 0
+   x = v
+   cyc x > 0:
+      d = x - (x / 10) * 10
+      store8(nb + k, 48 + d)
+      k = k + 1
+      x = x / 10
+   cyc k > 0:
+      k = k - 1
+      out_b(arena, st, load8(nb + k))
+   return 0
+
+fun starts_with(p, n, kw, klen):
+   if n < klen:
+      return 0
+   i = 0
+   cyc i < klen:
+      if load8(p + i) != load8(kw + i):
+         return 0
+      i = i + 1
+   return 1
+
+fun classify_tier(p, n):
+   if starts_with(p, n, "init/", 5) == 1:
+      return 1
+   if starts_with(p, n, "kernel/", 7) == 1:
+      return 2
+   if starts_with(p, n, "mm/", 3) == 1:
+      return 3
+   if starts_with(p, n, "ipc/", 4) == 1:
+      return 4
+   if starts_with(p, n, "lib/", 4) == 1:
+      return 5
+   return 6
+
+fun parse_u64_at(p, pos, n):
+   v = 0
+   cyc pos < n:
+      c = load8(p + pos)
+      if c >= 48:
+         if c <= 57:
+            v = v * 10 + (c - 48)
+            pos = pos + 1
+         else:
+            return v
+      else:
+         return v
+   return v
+
+fun load_cfg(arena, st):
+   store64(st + 24, 8)
+   store64(st + 32, 0)
+   fd = syscall(56, 0 - 100, "whisper_cfg.txt", 0, 0)
+   if fd < 0:
+      return 0
+   cb = arena + 131072
+   nr = syscall(63, fd, cb, 4095)
+   syscall(57, fd)
+   if nr <= 0:
+      return 0
+   pos = 0
+   cyc pos < nr:
+      ls = pos
+      scanning = 1
+      cyc pos < nr and scanning == 1:
+         if load8(cb + pos) == 10:
+            scanning = 0
+         else:
+            pos = pos + 1
+      le = pos
+      if le > ls:
+         if load8(cb + le - 1) == 13:
+            le = le - 1
+      llen = le - ls
+      if starts_with(cb + ls, llen, "batch_size=", 11) == 1:
+         bs = parse_u64_at(cb + ls, 11, llen)
+         if bs >= 1:
+            if bs <= 256:
+               store64(st + 24, bs)
+      if starts_with(cb + ls, llen, "mode=full", 9) == 1:
+         store64(st + 32, 1)
+      if starts_with(cb + ls, llen, "mode=debug", 10) == 1:
+         store64(st + 32, 0)
+      pos = pos + 1
+   return 1
+
+fun count_includes(buf, n):
+   cnt = 0
+   pos = 0
+   at_bol = 1
+   cyc pos < n:
+      c = load8(buf + pos)
+      if at_bol == 1:
+         if c == 32 or c == 9:
+            pos = pos + 1
+         else:
+            if c == 35:
+               q = pos + 1
+               ws = 1
+               cyc q < n and ws == 1:
+                  qc = load8(buf + q)
+                  if qc == 32 or qc == 9:
+                     q = q + 1
+                  else:
+                     ws = 0
+               if starts_with(buf + q, n - q, "include", 7) == 1:
+                  cnt = cnt + 1
+               at_bol = 0
+               pos = pos + 1
+            else:
+               if c == 10:
+                  at_bol = 1
+               else:
+                  at_bol = 0
+               pos = pos + 1
+      else:
+         if c == 10:
+            at_bol = 1
+         pos = pos + 1
+   return cnt
+
+fun cmp_rec(recs, ia, ib, mode):
+   ra = recs + ia * 48
+   rb = recs + ib * 48
+   ta = load64(ra + 32)
+   tb = load64(rb + 32)
+   sa = load64(ra + 40)
+   sb = load64(rb + 40)
+   if mode == 0:
+      if sa < sb:
+         return 0 - 1
+      if sa > sb:
+         return 1
+      if ta < tb:
+         return 0 - 1
+      if ta > tb:
+         return 1
+      return 0
+   if ta < tb:
+      return 0 - 1
+   if ta > tb:
+      return 1
+   if sa > sb:
+      return 0 - 1
+   if sa < sb:
+      return 1
+   return 0
+
+fun sort_order(recs, ord, cnt, mode):
+   i = 1
+   cyc i < cnt:
+      key = load64(ord + i * 8)
+      j = i
+      moving = 1
+      cyc j > 0 and moving == 1:
+         prev = load64(ord + (j - 1) * 8)
+         if cmp_rec(recs, key, prev, mode) < 0:
+            store64(ord + j * 8, prev)
+            j = j - 1
+         else:
+            moving = 0
+      store64(ord + j * 8, key)
+      i = i + 1
+   return 0
+
+fun write_header(arena, st):
+   out_mem(arena, st, "batch_id", 8)
+   out_b(arena, st, 9)
+   out_mem(arena, st, "seq", 3)
+   out_b(arena, st, 9)
+   out_mem(arena, st, "tier", 4)
+   out_b(arena, st, 9)
+   out_mem(arena, st, "score", 5)
+   out_b(arena, st, 9)
+   out_mem(arena, st, "src_bytes", 9)
+   out_b(arena, st, 9)
+   out_mem(arena, st, "inc_cnt", 7)
+   out_b(arena, st, 9)
+   out_mem(arena, st, "rel_path", 8)
+   out_b(arena, st, 10)
+   return 0
+
+arena = syscall(222, 0, 2097152, 3, 34, 0 - 1, 0)
+if arena <= 0:
+   return 1
+st = arena + 139264
+recs = arena + 139520
+ord = arena + 336128
+pbuf = arena + 135168
+sbuf = arena + 0
+store64(st + 0, 0)
+store64(st + 8, 0 - 1)
+store64(st + 16, 0)
+load_cfg(arena, st)
+batch_size = load64(st + 24)
+mode = load64(st + 32)
+
+fd_in = syscall(56, 0 - 100, "whisper_in.txt", 0, 0)
+if fd_in < 0:
+   syscall(215, arena, 2097152)
+   return 2
+in_sz = syscall(62, fd_in, 0, 2)
+if in_sz <= 0:
+   syscall(57, fd_in)
+   syscall(215, arena, 2097152)
+   return 3
+in_ptr = syscall(222, 0, in_sz, 1, 2, fd_in, 0)
+syscall(57, fd_in)
+if in_ptr <= 0:
+   syscall(215, arena, 2097152)
+   return 3
+
+cnt = 0
+missing = 0
+pos = 0
+cyc pos < in_sz:
+   ls = pos
+   scanning = 1
+   cyc pos < in_sz and scanning == 1:
+      if load8(in_ptr + pos) == 10:
+         scanning = 0
+      else:
+         pos = pos + 1
+   le = pos
+   if le > ls:
+      if load8(in_ptr + le - 1) == 13:
+         le = le - 1
+   plen = le - ls
+   if plen > 0:
+      if plen < 4000:
+         if cnt < 4096:
+            k = 0
+            cyc k < plen:
+               store8(pbuf + k, load8(in_ptr + ls + k))
+               k = k + 1
+            store8(pbuf + plen, 0)
+            fd_f = syscall(56, 0 - 100, pbuf, 0, 0)
+            if fd_f >= 0:
+               fsz = syscall(62, fd_f, 0, 2)
+               if fsz < 0:
+                  fsz = 0
+               syscall(62, fd_f, 0, 0)
+               nr = syscall(63, fd_f, sbuf, 65536)
+               syscall(57, fd_f)
+               if nr < 0:
+                  nr = 0
+               inc = count_includes(sbuf, nr)
+               tier = classify_tier(pbuf, plen)
+               score = fsz + inc * 1024
+               rec = recs + cnt * 48
+               store64(rec + 0, ls)
+               store64(rec + 8, plen)
+               store64(rec + 16, fsz)
+               store64(rec + 24, inc)
+               store64(rec + 32, tier)
+               store64(rec + 40, score)
+               store64(ord + cnt * 8, cnt)
+               cnt = cnt + 1
+            else:
+               missing = missing + 1
+   pos = pos + 1
+
+sort_order(recs, ord, cnt, mode)
+
+fd_out = syscall(56, 0 - 100, "whisper_batches.tsv", 577, 420)
+if fd_out < 0:
+   syscall(215, in_ptr, in_sz)
+   syscall(215, arena, 2097152)
+   return 5
+store64(st + 8, fd_out)
+write_header(arena, st)
+
+i = 0
+cyc i < cnt:
+   ri = load64(ord + i * 8)
+   rec = recs + ri * 48
+   bid = i / batch_size
+   out_u64(arena, st, bid)
+   out_b(arena, st, 9)
+   out_u64(arena, st, i)
+   out_b(arena, st, 9)
+   out_u64(arena, st, load64(rec + 32))
+   out_b(arena, st, 9)
+   out_u64(arena, st, load64(rec + 40))
+   out_b(arena, st, 9)
+   out_u64(arena, st, load64(rec + 16))
+   out_b(arena, st, 9)
+   out_u64(arena, st, load64(rec + 24))
+   out_b(arena, st, 9)
+   out_mem(arena, st, in_ptr + load64(rec + 0), load64(rec + 8))
+   out_b(arena, st, 10)
+   i = i + 1
+
+out_flush(arena, st)
+syscall(57, fd_out)
+syscall(215, in_ptr, in_sz)
+syscall(215, arena, 2097152)
+if load64(st + 16) != 0:
+   return 6
+say("P-WHISPER OK")
+return 0
