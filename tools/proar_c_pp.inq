@@ -234,17 +234,17 @@ fun mac_hash(nptr, nlen):
    h = 2166136261
    i = 0
    cyc i < nlen:
-      h = ((h ^ load8(nptr + i)) * 16777619) & 32767
+      h = ((h ^ load8(nptr + i)) * 16777619) & 131071
       i = i + 1
-   return h & 32767
+   return h & 131071
 
 fun mac_find(st, nptr, nlen):
    mp = load64(st + 32)
    ht = load64(st + 136)
    h = mac_hash(nptr, nlen)
    probes = 0
-   cyc probes < 32768:
-      idx = load64(ht + ((h + probes) & 32767) * 8)
+   cyc probes < 131072:
+      idx = load64(ht + ((h + probes) & 131071) * 8)
       if idx == 0:
          return 0
       base = mp + (idx - 1) * 1024
@@ -347,7 +347,7 @@ fun mac_set(st, nptr, nlen, vptr, vlen):
       copy_z(ex + 128, vptr, vlen)
       return 0
    mc = load64(st + 40)
-   if mc >= 16384:
+   if mc >= 65536:
       say("PP_OVF:mac_tab")
       return 0
    base = load64(st + 32) + mc * 1024
@@ -356,11 +356,11 @@ fun mac_set(st, nptr, nlen, vptr, vlen):
    ht = load64(st + 136)
    h = mac_hash(nptr, nlen)
    probes = 0
-   cyc probes < 32768:
-      slot_i = (h + probes) & 32767
+   cyc probes < 131072:
+      slot_i = (h + probes) & 131071
       if load64(ht + slot_i * 8) == 0:
          store64(ht + slot_i * 8, mc + 1)
-         probes = 32768
+         probes = 131072
       else:
          probes = probes + 1
    store64(st + 40, mc + 1)
@@ -475,7 +475,7 @@ fun miopt_skip(st, nptr, nlen):
 fun miopt_record(st, nptr, nlen, gptr, glen):
    mt = load64(st + 144)
    mc = load64(st + 152)
-   if mt == 0 or mc >= 1024 or glen <= 0 or glen > 127:
+   if mt == 0 or mc >= 4096 or glen <= 0 or glen > 127:
       return 0
    ph = path_hash64(nptr, nlen)
    slot = mt + mc * 256
@@ -560,11 +560,11 @@ fun detect_inc_guard(hdr_ptr, hsz, gbuf):
 
 fun include_file(st, fd_inc, depth, nptr, nlen):
    inc_cnt = load64(st + 88)
-   if inc_cnt >= 512:
+   if inc_cnt >= 4096:
       say("PP_OVF:inc_depth")
       syscall(57, fd_inc)
       return 0
-   if depth >= 32:
+   if depth >= 64:
       say("PP_OVF:inc_nest")
       syscall(57, fd_inc)
       return 0
@@ -1073,19 +1073,19 @@ store64(st + 0, arena)
 store64(st + 8, 0)
 store64(st + 16, arena + 98304)
 store64(st + 24, 0)
-mac_ptr = syscall(222, 0, 16781312, 3, 34, 0 - 1, 0)
+mac_ptr = syscall(222, 0, 67112960, 3, 34, 0 - 1, 0)
 if mac_ptr <= 0:
    syscall(215, arena, 393216)
    return 1
-ht_ptr = syscall(222, 0, 262144, 3, 34, 0 - 1, 0)
+ht_ptr = syscall(222, 0, 1048576, 3, 34, 0 - 1, 0)
 if ht_ptr <= 0:
-   syscall(215, mac_ptr, 16781312)
+   syscall(215, mac_ptr, 67112960)
    syscall(215, arena, 393216)
    return 1
-mi_ptr = syscall(222, 0, 262144, 3, 34, 0 - 1, 0)
+mi_ptr = syscall(222, 0, 1048576, 3, 34, 0 - 1, 0)
 if mi_ptr <= 0:
-   syscall(215, ht_ptr, 262144)
-   syscall(215, mac_ptr, 16781312)
+   syscall(215, ht_ptr, 1048576)
+   syscall(215, mac_ptr, 67112960)
    syscall(215, arena, 393216)
    return 1
 store64(st + 32, mac_ptr)
@@ -1233,9 +1233,9 @@ if in_mmap_sz > 0:
    syscall(215, in_ptr, in_mmap_sz)
 if load64(st + 96) != 0:
    syscall(215, load64(st + 96), load64(st + 104))
-syscall(215, load64(st + 144), 262144)
-syscall(215, load64(st + 136), 262144)
-syscall(215, load64(st + 32), 16781312)
+syscall(215, load64(st + 144), 1048576)
+syscall(215, load64(st + 136), 1048576)
+syscall(215, load64(st + 32), 67112960)
 syscall(215, arena, 393216)
 say("P-Roar Part A V80.1 ARM64+rescan+asm+ctr OK")
 return 0
