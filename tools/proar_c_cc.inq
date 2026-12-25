@@ -1897,6 +1897,10 @@ fun c_atom(st):
             return 0
       c_postfix_val(st)
       return 0
+   if c == 43 and peek_at(st, 1) != 43 and peek_at(st, 1) != 61:
+      adv(st)
+      c_atom(st)
+      return 0
    if c == 45:
       adv(st)
       c_atom(st)
