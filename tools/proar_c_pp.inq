@@ -781,7 +781,19 @@ fun handle_dir(st, depth):
                   return 0
                fd_inc = try_open_prefix(fbuf, "", 0, src + fs, flen)
                if fd_inc < 0:
+                  fd_inc = try_open_prefix(fbuf, "arch/arm64/include/generated/", 29, src + fs, flen)
+               if fd_inc < 0:
+                  fd_inc = try_open_prefix(fbuf, "include/generated/", 18, src + fs, flen)
+               if fd_inc < 0:
                   fd_inc = try_open_prefix(fbuf, "include/", 8, src + fs, flen)
+               if fd_inc < 0:
+                  fd_inc = try_open_prefix(fbuf, "arch/arm64/include/", 19, src + fs, flen)
+               if fd_inc < 0:
+                  fd_inc = try_open_prefix(fbuf, "include/uapi/", 13, src + fs, flen)
+               if fd_inc < 0:
+                  fd_inc = try_open_prefix(fbuf, "arch/arm64/include/uapi/", 24, src + fs, flen)
+               if fd_inc < 0:
+                  fd_inc = try_open_prefix(fbuf, "sysinc/", 7, src + fs, flen)
                if fd_inc >= 0:
                   skip_eol(st)
                   include_file(st, fd_inc, depth, src + fs, flen)
