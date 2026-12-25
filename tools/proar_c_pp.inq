@@ -693,6 +693,48 @@ fun fat_hdr_include(st, depth, nptr, nlen):
       hit = hit + 1
    return 0
 
+fun dbg_u64(st, v):
+   dbuf = load64(st + 0) + 297984
+   if v == 0:
+      store8(dbuf, 48)
+      syscall(64, 1, dbuf, 1)
+      return 0
+   dn = 0
+   t = v
+   cyc t > 0:
+      store8(dbuf + dn, 48 + (t % 10))
+      dn = dn + 1
+      t = t / 10
+   i = 0
+   j = dn - 1
+   cyc i < j:
+      ch = load8(dbuf + i)
+      store8(dbuf + i, load8(dbuf + j))
+      store8(dbuf + j, ch)
+      i = i + 1
+      j = j - 1
+   syscall(64, 1, dbuf, dn)
+   return 0
+
+fun dbg_rpass(st, rp, a, b):
+   dbuf = load64(st + 0) + 298048
+   store8(dbuf, 82)
+   store8(dbuf + 1, 80)
+   store8(dbuf + 2, 32)
+   syscall(64, 1, dbuf, 3)
+   dbg_u64(st, rp)
+   store8(dbuf, 58)
+   store8(dbuf + 1, 32)
+   syscall(64, 1, dbuf, 2)
+   dbg_u64(st, a)
+   store8(dbuf, 45)
+   store8(dbuf + 1, 62)
+   syscall(64, 1, dbuf, 2)
+   dbg_u64(st, b)
+   store8(dbuf, 10)
+   syscall(64, 1, dbuf, 1)
+   return 0
+
 fun handle_dir(st, depth):
    src = load64(st + 112)
    n = load64(st + 72)
@@ -1527,6 +1569,7 @@ if load64(st + 168) == 1:
                   syscall(57, fd_o2)
                   syscall(215, r_ptr, r_sz)
                   syscall(38, 0 - 100, "stage_a.i.part2", 0 - 100, "stage_a.i.part")
+                  dbg_rpass(st, rpass, r_sz, r2_sz)
                   if r2_sz == r_sz:
                      same_sz = same_sz + 1
                      if same_sz >= 2:
