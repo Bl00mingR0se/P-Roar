@@ -137,36 +137,40 @@ cyc pos < in_sz:
       le = le - 1
    llen = le - ls
    if llen == 0:
-      skip = 1
-   elif load8(in_ptr + ls) == 35:
-      skip = 1
+      ign = 1
    else:
-      i = ls
-      ok = 1
-      cyc i < le:
-         if is_cap_char(load8(in_ptr + i)) == 0:
-            ok = 0
-            i = le
-         else:
-            i = i + 1
-      if ok == 0:
-         syscall(57, fd_out)
-         syscall(215, in_ptr, in_sz)
-         syscall(215, arena, 131072)
-         say("FAULT_C:cpucaps_unhandled_stmt")
-         return 2
-      out_s(st, "#define ARM64_", 14)
-      out_s(st, in_ptr + ls, llen)
-      pad = 40 - llen
-      cyc pad > 0:
-         out_b(st, 32)
-         pad = pad - 1
-      out_b(st, 9)
-      out_u64(st, cap_num)
-      out_b(st, 10)
-      cap_num = cap_num + 1
-
-out_s(st, "#define ARM64_NCAPS\t\t\t\t", 23)
+      if load8(in_ptr + ls) == 35:
+         ign = 1
+      else:
+         i = ls
+         ok = 1
+         cyc i < le:
+            if is_cap_char(load8(in_ptr + i)) == 0:
+               ok = 0
+               i = le
+            else:
+               i = i + 1
+         if ok == 0:
+            syscall(57, fd_out)
+            syscall(215, in_ptr, in_sz)
+            syscall(215, arena, 131072)
+            say("FAULT_C:cpucaps_unhandled_stmt")
+            return 2
+         out_s(st, "#define ARM64_", 14)
+         out_s(st, in_ptr + ls, llen)
+         pad = 40 - llen
+         cyc pad > 0:
+            out_b(st, 32)
+            pad = pad - 1
+         out_b(st, 9)
+         out_u64(st, cap_num)
+         out_b(st, 10)
+         cap_num = cap_num + 1
+out_s(st, "#define ARM64_NCAPS", 19)
+out_b(st, 9)
+out_b(st, 9)
+out_b(st, 9)
+out_b(st, 9)
 out_u64(st, cap_num)
 out_s(st, "\n\n#endif /* __ASM_CPUCAP_DEFS_H */\n", 35)
 
