@@ -79,29 +79,35 @@ fun skip_paren_group(st):
    ap = load64(st + 8)
    nr = load64(st + 72)
    s = load64(st + 112)
-   if ap < nr and load8(s + ap) == 40:
-      ap = ap + 1
-      d = 1
-      cyc ap < nr and d > 0:
-         ch = load8(s + ap)
-         if ch == 34 or ch == 39:
-            q = ch
-            ap = ap + 1
-            cyc ap < nr and load8(s + ap) != q:
-               if load8(s + ap) == 92 and ap + 1 < nr:
-                  ap = ap + 2
-               else:
-                  ap = ap + 1
-            if ap < nr:
+   if ap < nr:
+      if load8(s + ap) == 40:
+         ap = ap + 1
+         d = 1
+         cyc ap < nr and d > 0:
+            ch = load8(s + ap)
+            if ch == 34 or ch == 39:
+               q = ch
                ap = ap + 1
-         else:
-            if ch == 40:
-               d = d + 1
+               sq_done = 0
+               cyc ap < nr and sq_done == 0:
+                  sch = load8(s + ap)
+                  if sch == 92:
+                     if ap + 1 < nr:
+                        ap = ap + 2
+                     else:
+                        ap = ap + 1
+                  else:
+                     ap = ap + 1
+                     if sch == q:
+                        sq_done = 1
             else:
-               if ch == 41:
-                  d = d - 1
-            ap = ap + 1
-      store64(st + 8, ap)
+               if ch == 40:
+                  d = d + 1
+               else:
+                  if ch == 41:
+                     d = d - 1
+               ap = ap + 1
+         store64(st + 8, ap)
    return 0
 
 fun emit_obj_macro(st, mptr, depth):
@@ -410,8 +416,13 @@ fun skip_hws(st):
    p = load64(st + 8)
    n = load64(st + 72)
    src = load64(st + 112)
-   cyc p < n and (load8(src + p) == 32 or load8(src + p) == 9):
-      p = p + 1
+   hd = 0
+   cyc p < n and hd == 0:
+      hc = load8(src + p)
+      if hc == 32 or hc == 9:
+         p = p + 1
+      else:
+         hd = 1
    store64(st + 8, p)
    return 0
 
@@ -420,8 +431,12 @@ fun read_ident(st):
    p = load64(st + 8)
    n = load64(st + 72)
    s = p
-   cyc p < n and is_alnum(load8(src + p)):
-      p = p + 1
+   rd = 0
+   cyc p < n and rd == 0:
+      if is_alnum(load8(src + p)):
+         p = p + 1
+      else:
+         rd = 1
    store64(st + 8, p)
    store64(st + 80, s)
    return p - s
@@ -430,10 +445,15 @@ fun skip_eol(st):
    src = load64(st + 112)
    p = load64(st + 8)
    n = load64(st + 72)
-   cyc p < n and load8(src + p) != 10:
-      p = p + 1
-   if p < n and load8(src + p) == 10:
-      p = p + 1
+   ed = 0
+   cyc p < n and ed == 0:
+      if load8(src + p) == 10:
+         ed = 1
+      else:
+         p = p + 1
+   if p < n:
+      if load8(src + p) == 10:
+         p = p + 1
    store64(st + 8, p)
    return 0
 
@@ -513,7 +533,9 @@ fun skip_ws_cmts(p, sz, pos):
 
 fun detect_inc_guard(hdr_ptr, hsz, gbuf):
    pos = skip_ws_cmts(hdr_ptr, hsz, 0)
-   if pos >= hsz or load8(hdr_ptr + pos) != 35:
+   if pos >= hsz:
+      return 0
+   if load8(hdr_ptr + pos) != 35:
       return 0
    pos = pos + 1
    cyc pos < hsz and (load8(hdr_ptr + pos) == 32 or load8(hdr_ptr + pos) == 9):
@@ -535,7 +557,9 @@ fun detect_inc_guard(hdr_ptr, hsz, gbuf):
    cyc pos < hsz and load8(hdr_ptr + pos) != 10:
       pos = pos + 1
    pos = skip_ws_cmts(hdr_ptr, hsz, pos)
-   if pos >= hsz or load8(hdr_ptr + pos) != 35:
+   if pos >= hsz:
+      return 0
+   if load8(hdr_ptr + pos) != 35:
       return 0
    pos = pos + 1
    cyc pos < hsz and (load8(hdr_ptr + pos) == 32 or load8(hdr_ptr + pos) == 9):
@@ -677,8 +701,10 @@ fun handle_dir(st, depth):
             cyc bp < n and load8(src + bp) != 10 and load8(src + bp) != 13:
                if load8(src + bp) == 92 and bp + 1 < n and (load8(src + bp + 1) == 10 or load8(src + bp + 1) == 13):
                   bp = bp + 2
-                  if bp < n and load8(src + bp) == 10 and load8(src + bp - 1) == 13:
-                     bp = bp + 1
+                  if bp < n:
+                     if bp > 0:
+                        if load8(src + bp) == 10 and load8(src + bp - 1) == 13:
+                           bp = bp + 1
                   if pl < 894:
                      store8(pbuf + pl, 32)
                      pl = pl + 1
@@ -694,29 +720,32 @@ fun handle_dir(st, depth):
                         v_over = 1
                      bp = bp + 1
                      qdone = 0
-                     cyc bp < n and qdone == 0 and load8(src + bp) != 10 and load8(src + bp) != 13:
+                     cyc bp < n and qdone == 0:
                         qc = load8(src + bp)
-                        if qc == 92 and bp + 1 < n:
-                           nc = load8(src + bp + 1)
-                           if nc == 10 or nc == 13:
-                              qdone = 1
+                        if qc == 10 or qc == 13:
+                           qdone = 1
+                        else:
+                           if qc == 92 and bp + 1 < n:
+                              nc = load8(src + bp + 1)
+                              if nc == 10 or nc == 13:
+                                 qdone = 1
+                              else:
+                                 if pl < 893:
+                                    store8(pbuf + pl, qc)
+                                    store8(pbuf + pl + 1, nc)
+                                    pl = pl + 2
+                                 else:
+                                    v_over = 1
+                                 bp = bp + 2
                            else:
-                              if pl < 893:
+                              if pl < 894:
                                  store8(pbuf + pl, qc)
-                                 store8(pbuf + pl + 1, nc)
-                                 pl = pl + 2
+                                 pl = pl + 1
                               else:
                                  v_over = 1
-                              bp = bp + 2
-                        else:
-                           if pl < 894:
-                              store8(pbuf + pl, qc)
-                              pl = pl + 1
-                           else:
-                              v_over = 1
-                           bp = bp + 1
-                           if qc == qch:
-                              qdone = 1
+                              bp = bp + 1
+                              if qc == qch:
+                                 qdone = 1
                   else:
                      if load8(src + bp) == 47 and bp + 1 < n and load8(src + bp + 1) == 42:
                         bp = bp + 2
@@ -756,8 +785,10 @@ fun handle_dir(st, depth):
          cyc p < n and load8(src + p) != 10 and load8(src + p) != 13:
             if load8(src + p) == 92 and p + 1 < n and (load8(src + p + 1) == 10 or load8(src + p + 1) == 13):
                p = p + 2
-               if p < n and load8(src + p) == 10 and load8(src + p - 1) == 13:
-                  p = p + 1
+               if p < n:
+                  if p > 0:
+                     if load8(src + p) == 10 and load8(src + p - 1) == 13:
+                        p = p + 1
                if pl < 894:
                   store8(pbuf + pl, 32)
                   pl = pl + 1
@@ -773,29 +804,32 @@ fun handle_dir(st, depth):
                      v_over = 1
                   p = p + 1
                   qdone = 0
-                  cyc p < n and qdone == 0 and load8(src + p) != 10 and load8(src + p) != 13:
+                  cyc p < n and qdone == 0:
                      qc = load8(src + p)
-                     if qc == 92 and p + 1 < n:
-                        nc = load8(src + p + 1)
-                        if nc == 10 or nc == 13:
-                           qdone = 1
+                     if qc == 10 or qc == 13:
+                        qdone = 1
+                     else:
+                        if qc == 92 and p + 1 < n:
+                           nc = load8(src + p + 1)
+                           if nc == 10 or nc == 13:
+                              qdone = 1
+                           else:
+                              if pl < 893:
+                                 store8(pbuf + pl, qc)
+                                 store8(pbuf + pl + 1, nc)
+                                 pl = pl + 2
+                              else:
+                                 v_over = 1
+                              p = p + 2
                         else:
-                           if pl < 893:
+                           if pl < 894:
                               store8(pbuf + pl, qc)
-                              store8(pbuf + pl + 1, nc)
-                              pl = pl + 2
+                              pl = pl + 1
                            else:
                               v_over = 1
-                           p = p + 2
-                     else:
-                        if pl < 894:
-                           store8(pbuf + pl, qc)
-                           pl = pl + 1
-                        else:
-                           v_over = 1
-                        p = p + 1
-                        if qc == qch:
-                           qdone = 1
+                           p = p + 1
+                           if qc == qch:
+                              qdone = 1
                else:
                   if load8(src + p) == 47 and p + 1 < n and load8(src + p + 1) == 42:
                      p = p + 2
@@ -1347,6 +1381,7 @@ if load64(st + 168) == 1:
                   store64(st + 8, 0)
                   store64(st + 24, 0)
                   store64(st + 56, 0)
+                  store64(st + 64, 0)
                   store64(st + 72, r_sz)
                   store64(st + 112, r_ptr)
                   store64(st + 120, fd_o2)
