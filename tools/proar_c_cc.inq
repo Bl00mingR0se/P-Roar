@@ -2844,7 +2844,7 @@ fun c_atom(st):
          if match_kw(nptr, nlen, "struct"):
             emit_push_imm(st, 0)
             return 0
-         if match_kw(nptr, nlen, "unsigned"):
+         if match_kw(nptr, nlen, "unsigned") or match_kw(nptr, nlen, "signed"):
             emit_push_imm(st, 0)
             return 0
          if match_kw(nptr, nlen, "const"):
@@ -5488,6 +5488,14 @@ fun c_stmt(st):
             adv(st)
             c_stmt(st)
             return 0
+         if peek(st) == 59:
+            adv(st)
+         return 0
+      if c0 == 60 or c0 == 62 or c0 == 33 or c0 == 38 or c0 == 124 or c0 == 94 or c0 == 43 or c0 == 45 or c0 == 42 or c0 == 47 or c0 == 37 or c0 == 63:
+         store64(st + 16, s)
+         c_cmp(st)
+         emit_pop(st, 0)
+         skip_ws(st)
          if peek(st) == 59:
             adv(st)
          return 0
