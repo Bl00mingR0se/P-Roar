@@ -2,7 +2,7 @@
 # 4-Map Memory Layout (zero GC, zero daemon, zero libc):
 #   1. src_map     (PROT_READ mmap)    -> st+0 (ptr), st+8 (len), st+112 (mmap_sz)
 #   2. code_map    (RW anon 2 MiB)     -> st+24 (ptr), st+32 (len)
-#   3. fn_map      (RW anon 32 KiB)    -> st+168 (ptr, 1024 x 32B), st+176 (count)
+#   3. fn_map      (RW anon 256 KiB)   -> st+168 (ptr, 8192 x 32B), st+176 (count)
 #   4. arena_map   (RW anon 360568 B)  -> st+128 (ptr); verified by tools/check_mem_layout.py
 #   + sidecar_maps (0444 PROT_READ)    -> hc(st+72), kc(ar+335872), lc(ar+335904), pp(ar+335936)
 fun src_ptr(st, off):
@@ -450,7 +450,7 @@ fun fn_add(st, nptr, nlen, off):
    if nlen > 23:
       nlen = 23
    fc = load64(st + 176)
-   if fc >= 1024:
+   if fc >= 8192:
       store64(st + 136, 15)
       return 0
    base = load64(st + 168) + fc * 32
@@ -2812,6 +2812,9 @@ fun c_atom(st):
             emit_push_imm(st, 0)
             return 0
          if match_kw(nptr, nlen, "PAGE_SHIFT"):
+            emit_push_imm(st, 12)
+            return 0
+         if match_kw(nptr, nlen, "CONFIG_PAGE_SHIFT"):
             emit_push_imm(st, 12)
             return 0
          if match_kw(nptr, nlen, "KASAN_GRANULE_SIZE"):
@@ -6109,7 +6112,7 @@ store64(st + 136, 0)
 store64(st + 144, 0)
 store64(st + 152, arena + 102912)
 store64(st + 160, 0)
-fnbuf = syscall(222, 0, 32768, 3, 34, 0 - 1, 0)
+fnbuf = syscall(222, 0, 262144, 3, 34, 0 - 1, 0)
 if fnbuf <= 0:
    syscall(215, load64(st + 24), 2097152)
    syscall(215, arena, 360568)
@@ -6126,14 +6129,14 @@ store64(st + 240, 0)
 store64(st + 248, 0 - 1)
 tdbuf = syscall(222, 0, 262144, 3, 34, 0 - 1, 0)
 if tdbuf <= 0:
-   syscall(215, load64(st + 168), 32768)
+   syscall(215, load64(st + 168), 262144)
    syscall(215, load64(st + 24), 2097152)
    syscall(215, arena, 360568)
    return 1
 globbuf = syscall(222, 0, 524288, 3, 34, 0 - 1, 0)
 if globbuf <= 0:
    syscall(215, tdbuf, 262144)
-   syscall(215, load64(st + 168), 32768)
+   syscall(215, load64(st + 168), 262144)
    syscall(215, load64(st + 24), 2097152)
    syscall(215, arena, 360568)
    return 1
@@ -6340,11 +6343,11 @@ if load64(arena + 335976) != 0:
 if load64(arena + 124680) != 0:
    syscall(215, load64(arena + 124680), 262144)
 if load64(st + 168) != 0:
-   syscall(215, load64(st + 168), 32768)
+   syscall(215, load64(st + 168), 262144)
 if load64(st + 24) != 0:
    syscall(215, load64(st + 24), 2097152)
 if load64(st + 112) > 0:
    syscall(215, load64(st + 0), load64(st + 112))
 syscall(215, arena, 360568)
-say("P-Roar Pillar 5C v19.5 AArch64+4map+fn1024 OK")
+say("P-Roar Pillar 5C v19.6 AArch64+4map+fn8192 OK")
 return 0
