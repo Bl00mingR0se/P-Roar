@@ -244,6 +244,8 @@ fun macro_add(st, nptr, nlen, val):
    ar = load64(st + 128)
    lc = load64(ar + 131072)
    if lc >= 512:
+      say("OVF:macro_long:RC18")
+      store64(st + 136, 18)
       return 0
    lbase = ar + 131080 + lc * 64
    copy_z(lbase, nptr, nlen)
@@ -291,6 +293,8 @@ fun layout_add(st, nptr, nlen, off):
       return 0
    lc = load64(st + 240)
    if lc >= 128:
+      say("OVF:layout_tab:RC19")
+      store64(st + 136, 19)
       return 0
    lp = load64(st + 232)
    base = lp + lc * 40
@@ -468,6 +472,8 @@ fun fn_find(st, nptr, nlen):
 fun call_patch_add(st, nptr, nlen, poff):
    pc = load64(st + 192)
    if pc >= 2048:
+      say("OVF:call_patch:RC16")
+      store64(st + 136, 16)
       return 0
    if nlen > 23:
       nlen = 23
@@ -4007,6 +4013,8 @@ fun td_add(st, nptr, nlen):
    ar = load64(st + 128)
    cnt = load64(ar + 124672)
    if cnt >= 64:
+      say("OVF:td_tab:RC20")
+      store64(st + 136, 20)
       return 0
    base = ar + 124680
    copy_z(base + cnt * 32, nptr, nlen)
@@ -4035,6 +4043,8 @@ fun glob_add(st, nptr, nlen):
    ar = load64(st + 128)
    cnt = load64(ar + 335968)
    if cnt >= 512:
+      say("OVF:glob_tab:RC21")
+      store64(st + 136, 21)
       return 0
    base = ar + 335976
    copy_z(base + cnt * 32, nptr, nlen)
@@ -4103,7 +4113,7 @@ fun miss_add(st, nptr, nlen):
       say("MISS_CTX:")
       syscall(64, 1, load64(st + 0) + off, rem)
       say("")
-   say("SITE:c_atom:L3120:RC13:v75")
+   say("SITE:c_atom:L3120:RC13:v75.5")
    return 1
 
 fun tu_is_decl_kw(p, n):
