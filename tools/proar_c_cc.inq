@@ -2,7 +2,7 @@
 # 4-Map Memory Layout (zero GC, zero daemon, zero libc):
 #   1. src_map     (PROT_READ mmap)    -> st+0 (ptr), st+8 (len), st+112 (mmap_sz)
 #   2. code_map    (RW anon 2 MiB)     -> st+24 (ptr), st+32 (len)
-#   3. fn_map      (RW anon 256 KiB)   -> st+168 (ptr, 8192 x 32B), st+176 (count)
+#   3. fn_map      (RW anon 512 KiB)   -> st+168 (ptr, 16384 x 32B hash), st+176 (count)
 #   4. arena_map   (RW anon 360568 B)  -> st+128 (ptr); verified by tools/check_mem_layout.py
 #   + sidecar_maps (0444 PROT_READ)    -> hc(st+72), kc(ar+335872), lc(ar+335904), pp(ar+335936)
 fun src_ptr(st, off):
@@ -446,6 +446,14 @@ fun emit_sse2_op(st, op):
    emit_push(st, 0)
    return 0
 
+fun fn_hash(nptr, nlen):
+   h = 5381
+   i = 0
+   cyc i < nlen:
+      h = ((h * 33) + load8(nptr + i)) & 16383
+      i = i + 1
+   return h
+
 fun fn_add(st, nptr, nlen, off):
    if nlen > 23:
       nlen = 23
@@ -453,23 +461,38 @@ fun fn_add(st, nptr, nlen, off):
    if fc >= 8192:
       store64(st + 136, 15)
       return 0
-   base = load64(st + 168) + fc * 32
-   copy_z(base, nptr, nlen)
-   store64(base + 24, off)
-   store64(st + 176, fc + 1)
+   fp = load64(st + 168)
+   h = fn_hash(nptr, nlen)
+   probes = 0
+   cyc probes < 16384:
+      base = fp + h * 32
+      if load8(base) == 0:
+         copy_z(base, nptr, nlen)
+         store64(base + 24, off)
+         store64(st + 176, fc + 1)
+         return 0
+      if eq_z(base, nptr, nlen):
+         store64(base + 24, off)
+         return 0
+      h = (h + 1) & 16383
+      probes = probes + 1
+   store64(st + 136, 15)
    return 0
 
 fun fn_find(st, nptr, nlen):
    if nlen > 23:
       nlen = 23
    fp = load64(st + 168)
-   fc = load64(st + 176)
-   i = 0
-   cyc i < fc:
-      base = fp + i * 32
+   h = fn_hash(nptr, nlen)
+   probes = 0
+   cyc probes < 16384:
+      base = fp + h * 32
+      if load8(base) == 0:
+         return 0
       if eq_z(base, nptr, nlen):
          return base + 24
-      i = i + 1
+      h = (h + 1) & 16383
+      probes = probes + 1
    return 0
 
 fun call_patch_add(st, nptr, nlen, poff):
@@ -6112,7 +6135,7 @@ store64(st + 136, 0)
 store64(st + 144, 0)
 store64(st + 152, arena + 102912)
 store64(st + 160, 0)
-fnbuf = syscall(222, 0, 262144, 3, 34, 0 - 1, 0)
+fnbuf = syscall(222, 0, 524288, 3, 34, 0 - 1, 0)
 if fnbuf <= 0:
    syscall(215, load64(st + 24), 2097152)
    syscall(215, arena, 360568)
@@ -6129,14 +6152,14 @@ store64(st + 240, 0)
 store64(st + 248, 0 - 1)
 tdbuf = syscall(222, 0, 262144, 3, 34, 0 - 1, 0)
 if tdbuf <= 0:
-   syscall(215, load64(st + 168), 262144)
+   syscall(215, load64(st + 168), 524288)
    syscall(215, load64(st + 24), 2097152)
    syscall(215, arena, 360568)
    return 1
 globbuf = syscall(222, 0, 524288, 3, 34, 0 - 1, 0)
 if globbuf <= 0:
    syscall(215, tdbuf, 262144)
-   syscall(215, load64(st + 168), 262144)
+   syscall(215, load64(st + 168), 524288)
    syscall(215, load64(st + 24), 2097152)
    syscall(215, arena, 360568)
    return 1
@@ -6343,11 +6366,11 @@ if load64(arena + 335976) != 0:
 if load64(arena + 124680) != 0:
    syscall(215, load64(arena + 124680), 262144)
 if load64(st + 168) != 0:
-   syscall(215, load64(st + 168), 262144)
+   syscall(215, load64(st + 168), 524288)
 if load64(st + 24) != 0:
    syscall(215, load64(st + 24), 2097152)
 if load64(st + 112) > 0:
    syscall(215, load64(st + 0), load64(st + 112))
 syscall(215, arena, 360568)
-say("P-Roar Pillar 5C v19.6 AArch64+4map+fn8192 OK")
+say("P-Roar Pillar 5C v19.7 AArch64+4map+fnhash OK")
 return 0
