@@ -140,9 +140,12 @@ fun emit_obj_macro(st, mptr, depth):
                if load64(st + 168) == 0:
                   store64(st + 168, 1)
             sub = mac_find_all(st, mptr + 128 + ts, tlen)
-            if sub != 0 and sub != mptr and load64(sub + 1024) == 0:
-               emit_obj_macro(st, sub, depth + 1)
-            else:
+            did_sub = 0
+            if sub != 0 and sub != mptr:
+               if load64(sub + 1024) == 0:
+                  emit_obj_macro(st, sub, depth + 1)
+                  did_sub = 1
+            if did_sub == 0:
                qi = 0
                cyc qi < tlen:
                   out_b(st, load8(mptr + 128 + ts + qi))
@@ -496,8 +499,12 @@ fun skip_ws_cmts(p, sz, pos):
          else:
             if ch == 47 and pos + 1 < sz and load8(p + pos + 1) == 42:
                pos = pos + 2
-               cyc pos + 1 < sz and not (load8(p + pos) == 42 and load8(p + pos + 1) == 47):
-                  pos = pos + 1
+               in_cm = 1
+               cyc pos + 1 < sz and in_cm == 1:
+                  if load8(p + pos) == 42 and load8(p + pos + 1) == 47:
+                     in_cm = 0
+                  else:
+                     pos = pos + 1
                if pos + 1 < sz:
                   pos = pos + 2
             else:
@@ -834,8 +841,12 @@ fun process_buf(st, depth):
          else:
             if c == 47 and c1 == 42:
                p = p + 2
-               cyc p < nread and not (load8(in_ptr + p) == 42 and load8(in_ptr + p + 1) == 47):
-                  p = p + 1
+               in_cm2 = 1
+               cyc p + 1 < nread and in_cm2 == 1:
+                  if load8(in_ptr + p) == 42 and load8(in_ptr + p + 1) == 47:
+                     in_cm2 = 0
+                  else:
+                     p = p + 1
                if p < nread:
                   p = p + 2
                store64(st + 8, p)
