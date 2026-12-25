@@ -164,6 +164,43 @@ fun emit_builtin_expect(st):
       store64(st + 8, ap)
    return 0
 
+fun is_asm_qual(p, n):
+   if match_kw(p, n, "volatile") or match_kw(p, n, "__volatile") or match_kw(p, n, "__volatile__"):
+      return 1
+   if match_kw(p, n, "inline") or match_kw(p, n, "__inline") or match_kw(p, n, "__inline__"):
+      return 1
+   if match_kw(p, n, "goto") or match_kw(p, n, "__goto__"):
+      return 1
+   return 0
+
+fun skip_asm_ws(st):
+   p = load64(st + 8)
+   n = load64(st + 72)
+   s = load64(st + 112)
+   cyc p < n and (load8(s + p) == 32 or load8(s + p) == 9 or load8(s + p) == 10 or load8(s + p) == 13):
+      p = p + 1
+   store64(st + 8, p)
+   return 0
+
+fun out_u64(st, v):
+   if v == 0:
+      out_b(st, 48)
+      return 0
+   dbuf = load64(st + 0) + 299100
+   dl = 0
+   x = v
+   cyc x > 0 and dl < 24:
+      q = x / 10
+      rem = x - q * 10
+      store8(dbuf + dl, 48 + rem)
+      dl = dl + 1
+      x = q
+   i = dl - 1
+   cyc i >= 0:
+      out_b(st, load8(dbuf + i))
+      i = i - 1
+   return 0
+
 fun is_gnuc_skip_kw(p, n):
    if match_kw(p, n, "__extension__") or match_kw(p, n, "__restrict") or match_kw(p, n, "__restrict__"):
       return 1
@@ -923,18 +960,31 @@ fun process_buf(st, depth):
                               if is_gnuc_skip_kw(iptr, ilen) == 1:
                                  out_b(st, 32)
                               else:
-                                 if match_kw(iptr, ilen, "__asm__") or match_kw(iptr, ilen, "__asm") or match_kw(iptr, ilen, "asm"):
-                                    skip_hws(st)
-                                    ap2 = load64(st + 8)
-                                    if ap2 < nread and is_alpha(load8(in_ptr + ap2)):
-                                       wl = read_ident(st)
-                                       wl = wl
-                                    skip_paren_group(st)
+                                 if match_kw(iptr, ilen, "__COUNTER__"):
+                                    cv = load64(st + 160)
+                                    out_u64(st, cv)
+                                    store64(st + 160, cv + 1)
                                  else:
-                                    k = 0
-                                    cyc k < ilen:
-                                       out_b(st, load8(iptr + k))
-                                       k = k + 1
+                                    if match_kw(iptr, ilen, "__asm__") or match_kw(iptr, ilen, "__asm") or match_kw(iptr, ilen, "asm"):
+                                       aq_done = 0
+                                       cyc aq_done == 0:
+                                          skip_asm_ws(st)
+                                          ap2 = load64(st + 8)
+                                          if ap2 < nread and is_alpha(load8(in_ptr + ap2)):
+                                             qs = ap2
+                                             wl = read_ident(st)
+                                             if is_asm_qual(in_ptr + qs, wl) == 0:
+                                                store64(st + 8, qs)
+                                                aq_done = 1
+                                          else:
+                                             aq_done = 1
+                                       skip_asm_ws(st)
+                                       skip_paren_group(st)
+                                    else:
+                                       k = 0
+                                       cyc k < ilen:
+                                          out_b(st, load8(iptr + k))
+                                          k = k + 1
                   else:
                      if is_digit(c):
                         np = p
@@ -1006,6 +1056,7 @@ store64(st + 32, mac_ptr)
 store64(st + 136, ht_ptr)
 store64(st + 144, mi_ptr)
 store64(st + 152, 0)
+store64(st + 160, 0)
 store64(st + 40, 0)
 store64(st + 48, arena + 212992)
 store64(st + 56, 0)
@@ -1118,5 +1169,5 @@ syscall(215, load64(st + 144), 262144)
 syscall(215, load64(st + 136), 262144)
 syscall(215, load64(st + 32), 16781312)
 syscall(215, arena, 327680)
-say("P-Roar Part A V79.1 ARM64+mmap16k+hash+miopt OK")
+say("P-Roar Part A V80 ARM64+mmap16k+hash+miopt+asm+ctr OK")
 return 0
