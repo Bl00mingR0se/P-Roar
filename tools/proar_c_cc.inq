@@ -91,7 +91,7 @@ fun patch_rel32(st, ppos, target):
       return 0
    cp = load64(st + 24)
    b3 = load8(cp + ppos + 3)
-   off = delta >> 2
+   off = delta / 4
    top = b3 & 252
    if top == 20 or top == 148:
       if off < (0 - 33554432) or off > 33554431:
