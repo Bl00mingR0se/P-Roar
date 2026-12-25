@@ -1500,6 +1500,7 @@ if load64(st + 64) != 0:
    return 4
 if load64(st + 168) == 1:
    rpass = 0
+   same_sz = 0
    store64(st + 176, 1)
    cyc rpass < 16 and load64(st + 176) == 1:
       store64(st + 176, 0)
@@ -1522,9 +1523,16 @@ if load64(st + 168) == 1:
                   store64(st + 168, 2)
                   process_buf(st, 0)
                   out_flush(st)
+                  r2_sz = syscall(62, fd_o2, 0, 2)
                   syscall(57, fd_o2)
                   syscall(215, r_ptr, r_sz)
                   syscall(38, 0 - 100, "stage_a.i.part2", 0 - 100, "stage_a.i.part")
+                  if r2_sz == r_sz:
+                     same_sz = same_sz + 1
+                     if same_sz >= 2:
+                        store64(st + 176, 0)
+                  else:
+                     same_sz = 0
                else:
                   syscall(215, r_ptr, r_sz)
          else:
