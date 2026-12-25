@@ -1,0 +1,189 @@
+# Apache License 2.0
+# P-Roar Lane C: Pure .inq 1-to-1 port of Linux 6.18 arch/arm64/tools/gen-cpucaps.awk
+# Reads  arch/arm64/tools/cpucaps
+# Writes arch/arm64/include/generated/asm/cpucap-defs.h (atomic .part -> final)
+# Zero awk | Zero shell | Zero libc | Zero external tools
+
+fun out_flush(st):
+   olen = load64(st + 16)
+   if olen <= 0:
+      return 0
+   fd = load64(st + 8)
+   nw = syscall(64, fd, load64(st + 0), olen)
+   if nw != olen:
+      store64(st + 24, 1)
+      return 1
+   store64(st + 16, 0)
+   return 0
+
+fun out_b(st, b):
+   olen = load64(st + 16)
+   if olen >= 65000:
+      if out_flush(st) != 0:
+         return 0
+      olen = 0
+   store8(load64(st + 0) + olen, b & 255)
+   store64(st + 16, olen + 1)
+   return 0
+
+fun out_s(st, s, n):
+   i = 0
+   cyc i < n:
+      out_b(st, load8(s + i))
+      i = i + 1
+   return 0
+
+fun out_u64(st, v):
+   dbuf = load64(st + 32)
+   if v == 0:
+      out_b(st, 48)
+      return 0
+   n = 0
+   cyc v > 0:
+      q = v / 10
+      r = v - q * 10
+      store8(dbuf + n, 48 + r)
+      n = n + 1
+      v = q
+   cyc n > 0:
+      n = n - 1
+      out_b(st, load8(dbuf + n))
+   return 0
+
+fun is_cap_char(c):
+   if c >= 65 and c <= 90:
+      return 1
+   if c >= 48 and c <= 57:
+      return 1
+   if c == 95 or c == 118:
+      return 1
+   return 0
+
+fun mk_dir_ok(path):
+   rc = syscall(34, 0 - 100, path, 493)
+   if rc == 0 or rc == (0 - 17):
+      return 0
+   return 1
+
+arena = syscall(222, 0, 131072, 3, 34, 0 - 1, 0)
+if arena <= 0:
+   say("FAULT_C:mmap_arena")
+   return 1
+
+st = arena + 65536
+store64(st + 0, arena)
+store64(st + 8, 0 - 1)
+store64(st + 16, 0)
+store64(st + 24, 0)
+store64(st + 32, arena + 66048)
+
+fd_in = syscall(56, 0 - 100, "arch/arm64/tools/cpucaps", 0, 0)
+if fd_in < 0:
+   say("FAULT_C:open_cpucaps")
+   syscall(215, arena, 131072)
+   return 1
+
+in_sz = syscall(62, fd_in, 0, 2)
+if in_sz <= 0:
+   syscall(57, fd_in)
+   say("FAULT_C:empty_cpucaps")
+   syscall(215, arena, 131072)
+   return 1
+
+in_ptr = syscall(222, 0, in_sz, 1, 2, fd_in, 0)
+syscall(57, fd_in)
+if in_ptr <= 0:
+   say("FAULT_C:mmap_cpucaps")
+   syscall(215, arena, 131072)
+   return 1
+
+if mk_dir_ok("arch/arm64/include/generated") != 0:
+   syscall(215, in_ptr, in_sz)
+   say("FAULT_C:mkdir_generated")
+   syscall(215, arena, 131072)
+   return 1
+
+if mk_dir_ok("arch/arm64/include/generated/asm") != 0:
+   syscall(215, in_ptr, in_sz)
+   say("FAULT_C:mkdir_asm")
+   syscall(215, arena, 131072)
+   return 1
+
+fd_out = syscall(56, 0 - 100, "arch/arm64/include/generated/asm/cpucap-defs.h.part", 577, 420)
+if fd_out < 0:
+   syscall(215, in_ptr, in_sz)
+   say("FAULT_C:open_out")
+   syscall(215, arena, 131072)
+   return 1
+store64(st + 8, fd_out)
+
+out_s(st, "#ifndef __ASM_CPUCAP_DEFS_H\n", 28)
+out_s(st, "#define __ASM_CPUCAP_DEFS_H\n\n", 29)
+out_s(st, "/* Generated file - do not edit */\n\n", 36)
+
+cap_num = 0
+line_no = 0
+pos = 0
+
+cyc pos < in_sz:
+   line_no = line_no + 1
+   ls = pos
+   cyc pos < in_sz and load8(in_ptr + pos) != 10:
+      pos = pos + 1
+   le = pos
+   if pos < in_sz and load8(in_ptr + pos) == 10:
+      pos = pos + 1
+   if le > ls and load8(in_ptr + le - 1) == 13:
+      le = le - 1
+   llen = le - ls
+   if llen == 0:
+      skip = 1
+   elif load8(in_ptr + ls) == 35:
+      skip = 1
+   else:
+      i = ls
+      ok = 1
+      cyc i < le:
+         if is_cap_char(load8(in_ptr + i)) == 0:
+            ok = 0
+            i = le
+         else:
+            i = i + 1
+      if ok == 0:
+         syscall(57, fd_out)
+         syscall(215, in_ptr, in_sz)
+         syscall(215, arena, 131072)
+         say("FAULT_C:cpucaps_unhandled_stmt")
+         return 2
+      out_s(st, "#define ARM64_", 14)
+      out_s(st, in_ptr + ls, llen)
+      pad = 40 - llen
+      cyc pad > 0:
+         out_b(st, 32)
+         pad = pad - 1
+      out_b(st, 9)
+      out_u64(st, cap_num)
+      out_b(st, 10)
+      cap_num = cap_num + 1
+
+out_s(st, "#define ARM64_NCAPS\t\t\t\t", 23)
+out_u64(st, cap_num)
+out_s(st, "\n\n#endif /* __ASM_CPUCAP_DEFS_H */\n", 35)
+
+out_flush(st)
+syscall(57, fd_out)
+syscall(215, in_ptr, in_sz)
+
+if load64(st + 24) != 0:
+   syscall(215, arena, 131072)
+   say("FAULT_C:write_fail")
+   return 3
+
+rc = syscall(38, 0 - 100, "arch/arm64/include/generated/asm/cpucap-defs.h.part", 0 - 100, "arch/arm64/include/generated/asm/cpucap-defs.h")
+syscall(215, arena, 131072)
+if rc < 0:
+   say("FAULT_C:rename_fail")
+   return 4
+
+say("GEN arch/arm64/include/generated/asm/cpucap-defs.h OK")
+return 0
