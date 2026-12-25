@@ -78,17 +78,29 @@ fun skip_paren_group(st):
    skip_hws(st)
    ap = load64(st + 8)
    nr = load64(st + 72)
-   if ap < nr and load8(load64(st + 112) + ap) == 40:
+   s = load64(st + 112)
+   if ap < nr and load8(s + ap) == 40:
       ap = ap + 1
       d = 1
       cyc ap < nr and d > 0:
-         ch = load8(load64(st + 112) + ap)
-         if ch == 40:
-            d = d + 1
+         ch = load8(s + ap)
+         if ch == 34 or ch == 39:
+            q = ch
+            ap = ap + 1
+            cyc ap < nr and load8(s + ap) != q:
+               if load8(s + ap) == 92 and ap + 1 < nr:
+                  ap = ap + 2
+               else:
+                  ap = ap + 1
+            if ap < nr:
+               ap = ap + 1
          else:
-            if ch == 41:
-               d = d - 1
-         ap = ap + 1
+            if ch == 40:
+               d = d + 1
+            else:
+               if ch == 41:
+                  d = d - 1
+            ap = ap + 1
       store64(st + 8, ap)
    return 0
 
@@ -124,6 +136,9 @@ fun emit_obj_macro(st, mptr, depth):
             cyc is_alnum(load8(mptr + 128 + k)):
                k = k + 1
             tlen = k - ts
+            if match_kw(mptr + 128 + ts, tlen, "asm") or match_kw(mptr + 128 + ts, tlen, "__asm__") or match_kw(mptr + 128 + ts, tlen, "__asm") or match_kw(mptr + 128 + ts, tlen, "__COUNTER__"):
+               if load64(st + 168) == 0:
+                  store64(st + 168, 1)
             sub = mac_find_all(st, mptr + 128 + ts, tlen)
             if sub != 0 and sub != mptr and load64(sub + 1024) == 0:
                emit_obj_macro(st, sub, depth + 1)
@@ -827,7 +842,9 @@ fun process_buf(st, depth):
                   if is_alpha(c):
                      ilen = read_ident(st)
                      iptr = in_ptr + load64(st + 80)
-                     mptr = mac_find_all(st, iptr, ilen)
+                     mptr = 0
+                     if load64(st + 168) != 2:
+                        mptr = mac_find_all(st, iptr, ilen)
                      if mptr > 0:
                         if load8(mptr + 128) == 1:
                            skip_hws(st)
@@ -941,6 +958,9 @@ fun process_buf(st, depth):
                                                 vj = vj + 1
                                              matched = 1
                                        if matched == 0:
+                                          if match_kw(mptr + 128 + ts, tlen, "asm") or match_kw(mptr + 128 + ts, tlen, "__asm__") or match_kw(mptr + 128 + ts, tlen, "__asm") or match_kw(mptr + 128 + ts, tlen, "__COUNTER__"):
+                                             if load64(st + 168) == 0:
+                                                store64(st + 168, 1)
                                           qi = 0
                                           cyc qi < tlen:
                                              out_b(st, load8(mptr + 128 + ts + qi))
@@ -1057,6 +1077,7 @@ store64(st + 136, ht_ptr)
 store64(st + 144, mi_ptr)
 store64(st + 152, 0)
 store64(st + 160, 0)
+store64(st + 168, 0)
 store64(st + 40, 0)
 store64(st + 48, arena + 212992)
 store64(st + 56, 0)
@@ -1155,6 +1176,32 @@ if load64(st + 64) != 0:
    if in_mmap_sz > 0:
       syscall(215, in_ptr, in_mmap_sz)
    return 4
+if load64(st + 168) == 1:
+   fd_r = syscall(56, 0 - 100, "stage_a.i.part", 0, 0)
+   if fd_r >= 0:
+      r_sz = syscall(62, fd_r, 0, 2)
+      if r_sz > 0:
+         r_ptr = syscall(222, 0, r_sz, 1, 2, fd_r, 0)
+         syscall(57, fd_r)
+         if r_ptr > 0:
+            fd_o2 = syscall(56, 0 - 100, "stage_a.i.part2", 577, 420)
+            if fd_o2 >= 0:
+               store64(st + 8, 0)
+               store64(st + 24, 0)
+               store64(st + 56, 0)
+               store64(st + 72, r_sz)
+               store64(st + 112, r_ptr)
+               store64(st + 120, fd_o2)
+               store64(st + 168, 2)
+               process_buf(st, 0)
+               out_flush(st)
+               syscall(57, fd_o2)
+               syscall(215, r_ptr, r_sz)
+               syscall(38, 0 - 100, "stage_a.i.part2", 0 - 100, "stage_a.i.part")
+            else:
+               syscall(215, r_ptr, r_sz)
+      else:
+         syscall(57, fd_r)
 rc = syscall(38, 0 - 100, "stage_a.i.part", 0 - 100, "stage_a.i")
 if rc < 0:
    if in_mmap_sz > 0:
@@ -1169,5 +1216,5 @@ syscall(215, load64(st + 144), 262144)
 syscall(215, load64(st + 136), 262144)
 syscall(215, load64(st + 32), 16781312)
 syscall(215, arena, 327680)
-say("P-Roar Part A V80 ARM64+mmap16k+hash+miopt+asm+ctr OK")
+say("P-Roar Part A V80.1 ARM64+rescan+asm+ctr OK")
 return 0
