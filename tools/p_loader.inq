@@ -120,9 +120,9 @@ fun term_enable(ar, orig_t, raw_t):
    if rc != 0:
       return 0
    copy_bytes(raw_t, orig_t, 64)
-   lf = load32(raw_t + 12)
-   lf = lf & 4294967285
-   store32(raw_t + 12, lf)
+   b0 = load8(raw_t + 12)
+   b0 = b0 & 244
+   store8(raw_t + 12, b0)
    store8(raw_t + 23, 1)
    store8(raw_t + 22, 0)
    syscall(29, 0, 21506, raw_t)
@@ -252,12 +252,12 @@ fun draw_cat_row(ar, row, idx, active_cat, pane, label, llen):
       ob_sgr(ar, ar, "0;37", 4)
    ob_b(ar, ar, 32)
    ob_mem(ar, ar, label, llen)
-   ob_pad_to(ar, ar, llen + 1, 18)
+   ob_pad_to(ar, ar, llen + 1, 16)
    ob_sgr(ar, ar, "0", 1)
    return 0
 
 fun draw_opt_row(ar, row, idx, opt_cur, pane, checked, label, llen):
-   ob_goto(ar, ar, row, 21)
+   ob_goto(ar, ar, row, 19)
    if idx == opt_cur:
       if pane == 1:
          ob_sgr(ar, ar, "42;30;1", 7)
@@ -270,7 +270,7 @@ fun draw_opt_row(ar, row, idx, opt_cur, pane, checked, label, llen):
    else:
       ob_mem(ar, ar, " [ ] ", 5)
    ob_mem(ar, ar, label, llen)
-   ob_pad_to(ar, ar, llen + 5, 36)
+   ob_pad_to(ar, ar, llen + 5, 29)
    ob_sgr(ar, ar, "0", 1)
    return 0
 
@@ -287,12 +287,12 @@ fun draw_ui(ar):
    # Top ms-edit style bar
    ob_goto(ar, ar, 1, 1)
    ob_sgr(ar, ar, "44;37;1", 7)
-   ob_mem(ar, ar, " P-Loader V2.1 | P-Whisper | 64-Bit Only | RAM: 2.5GB  ", 55)
+   ob_mem(ar, ar, " P-Loader V2.3 | P-Whisper | 64-Bit | 2.5GB Max ", 48)
    ob_sgr(ar, ar, "0", 1)
    # Box top border
    ob_goto(ar, ar, 2, 1)
    ob_sgr(ar, ar, "0;36", 4)
-   ob_mem(ar, ar, "+------------------+------------------------------------+", 57)
+   ob_mem(ar, ar, "+----------------+-----------------------------+", 48)
    ob_sgr(ar, ar, "0", 1)
    # Side borders rows 3..10
    r = 3
@@ -300,18 +300,18 @@ fun draw_ui(ar):
       ob_goto(ar, ar, r, 1)
       ob_sgr(ar, ar, "0;36", 4)
       ob_mem(ar, ar, "|", 1)
-      ob_goto(ar, ar, r, 20)
+      ob_goto(ar, ar, r, 18)
       ob_mem(ar, ar, "|", 1)
-      ob_goto(ar, ar, r, 57)
+      ob_goto(ar, ar, r, 48)
       ob_mem(ar, ar, "|", 1)
       ob_sgr(ar, ar, "0", 1)
       r = r + 1
    # Clear right pane interior
    r = 3
    cyc r <= 10:
-      ob_goto(ar, ar, r, 21)
+      ob_goto(ar, ar, r, 19)
       ob_sgr(ar, ar, "0", 1)
-      ob_pad_to(ar, ar, 0, 36)
+      ob_pad_to(ar, ar, 0, 29)
       r = r + 1
    # Left pane categories (rows 3..8)
    draw_cat_row(ar, 3, 0, cat, pane, "Target OS", 9)
@@ -319,7 +319,7 @@ fun draw_ui(ar):
    draw_cat_row(ar, 5, 2, cat, pane, "Kernel", 6)
    draw_cat_row(ar, 6, 3, cat, pane, "Config Tool", 11)
    draw_cat_row(ar, 7, 4, cat, pane, "Prepare Chain", 13)
-   draw_cat_row(ar, 8, 5, cat, pane, "Sign Tool (opt)", 15)
+   draw_cat_row(ar, 8, 5, cat, pane, "Sign (opt)", 10)
    # Right pane options
    if cat == 0:
       draw_opt_row(ar, 3, 0, opt, pane, 1, "android (active)", 16)
@@ -336,11 +336,11 @@ fun draw_ui(ar):
          c1 = 1
       if arch_i == 2:
          c2 = 1
-      draw_opt_row(ar, 3, 0, opt, pane, c0, "arm64 (4K / shift 12)", 21)
-      draw_opt_row(ar, 4, 1, opt, pane, c1, "arm64_16k (16K / shift 14)", 26)
-      draw_opt_row(ar, 5, 2, opt, pane, c2, "x86_64 (4K / shift 12)", 22)
+      draw_opt_row(ar, 3, 0, opt, pane, c0, "arm64 (4K/sh 12)", 16)
+      draw_opt_row(ar, 4, 1, opt, pane, c1, "arm64_16k (16K/sh 14)", 21)
+      draw_opt_row(ar, 5, 2, opt, pane, c2, "x86_64 (4K/sh 12)", 17)
    if cat == 2:
-      draw_opt_row(ar, 3, 0, opt, pane, 1, "common-6.18 / 17-qpr2 GKI", 25)
+      draw_opt_row(ar, 3, 0, opt, pane, 1, "common-6.18 17-qpr2", 19)
    if cat == 3:
       t0 = 0
       t1 = 0
@@ -348,8 +348,8 @@ fun draw_ui(ar):
          t0 = 1
       if tool_i == 1:
          t1 = 1
-      draw_opt_row(ar, 3, 0, opt, pane, t0, "kleaf / bazel (active)", 22)
-      draw_opt_row(ar, 4, 1, opt, pane, t1, "GKI / kbuild  (active)", 22)
+      draw_opt_row(ar, 3, 0, opt, pane, t0, "kleaf/bazel (active)", 20)
+      draw_opt_row(ar, 4, 1, opt, pane, t1, "GKI/kbuild  (active)", 20)
       draw_opt_row(ar, 5, 2, opt, pane, 0, "ART / JIT     (planned)", 23)
       draw_opt_row(ar, 6, 3, opt, pane, 0, "AIDL          (planned)", 23)
       draw_opt_row(ar, 7, 4, opt, pane, 0, "Bazzite       (planned)", 23)
@@ -361,7 +361,7 @@ fun draw_ui(ar):
          p0 = 1
       if prep_i == 1:
          p1 = 1
-      draw_opt_row(ar, 3, 0, opt, pane, p0, "Kbuild prepare chain (ON)", 25)
+      draw_opt_row(ar, 3, 0, opt, pane, p0, "Kbuild prepare (ON)", 19)
       draw_opt_row(ar, 4, 1, opt, pane, p1, "Skip prepare chain", 18)
    if cat == 5:
       s0 = 0
@@ -370,28 +370,28 @@ fun draw_ui(ar):
          s0 = 1
       if sign_i == 1:
          s1 = 1
-      draw_opt_row(ar, 3, 0, opt, pane, s0, "unlinked (separate tool)", 24)
-      draw_opt_row(ar, 4, 1, opt, pane, s1, "link external sign hook", 23)
+      draw_opt_row(ar, 3, 0, opt, pane, s0, "unlinked (separate)", 19)
+      draw_opt_row(ar, 4, 1, opt, pane, s1, "link external hook", 18)
    # WHY explanation line (never assume — state what P-Loader needs + why)
-   ob_goto(ar, ar, 10, 21)
+   ob_goto(ar, ar, 10, 19)
    ob_sgr(ar, ar, "0;33", 4)
    if cat == 0:
-      ob_mem(ar, ar, "WHY: picks OS ABI/profile module", 32)
+      ob_mem(ar, ar, "WHY: OS ABI/profile module", 26)
    if cat == 1:
-      ob_mem(ar, ar, "WHY: sets CONFIG_PAGE_SHIFT value", 33)
+      ob_mem(ar, ar, "WHY: sets CONFIG_PAGE_SHIFT", 27)
    if cat == 2:
-      ob_mem(ar, ar, "WHY: matches headers & Kbuild map", 33)
+      ob_mem(ar, ar, "WHY: headers & Kbuild map", 25)
    if cat == 3:
-      ob_mem(ar, ar, "WHY: selects input/order schema", 31)
+      ob_mem(ar, ar, "WHY: input & order schema", 25)
    if cat == 4:
-      ob_mem(ar, ar, "WHY: builds bounds/asm-offsets first", 36)
+      ob_mem(ar, ar, "WHY: bounds/asm-offsets 1st", 27)
    if cat == 5:
-      ob_mem(ar, ar, "WHY: optional separate signing tool", 35)
+      ob_mem(ar, ar, "WHY: separate signing tool", 26)
    ob_sgr(ar, ar, "0", 1)
    # Box bottom border
    ob_goto(ar, ar, 11, 1)
    ob_sgr(ar, ar, "0;36", 4)
-   ob_mem(ar, ar, "+------------------+------------------------------------+", 57)
+   ob_mem(ar, ar, "+----------------+-----------------------------+", 48)
    ob_sgr(ar, ar, "0", 1)
    # Bottom ms-edit status bar (row 12)
    ob_goto(ar, ar, 12, 1)
@@ -421,7 +421,7 @@ fun draw_ui(ar):
    ob_sgr(ar, ar, "41;37;1", 7)
    ob_mem(ar, ar, " [q] Quit ", 10)
    ob_sgr(ar, ar, "0", 1)
-   ob_mem(ar, ar, "  Tap row | Arrows/jk | Tab", 27)
+   ob_mem(ar, ar, " Tap | Arrows/jk | Tab", 22)
    ob_flush(ar, ar, 1)
    return 0
 
@@ -470,14 +470,14 @@ fun handle_mouse(ar, col, row):
          return 1
       return 0
    # Left pane categories rows 3..8, cols 1..19
-   if col >= 1 and col <= 19:
+   if col >= 1 and col <= 17:
       if row >= 3 and row <= 8:
          store64(ar + 56, row - 3)
          store64(ar + 64, 0)
          store64(ar + 72, 0)
       return 0
    # Right pane options rows 3..10, cols 21..56
-   if col >= 21 and col <= 56:
+   if col >= 19 and col <= 47:
       cat = load64(ar + 56)
       cnt = cat_opt_count(cat)
       oi = row - 3
@@ -522,7 +522,7 @@ cyc done == 0:
       done = 1
    else:
       c0 = load8(inb)
-      if c0 == 113 or c0 == 81:
+      if c0 == 3 or c0 == 113 or c0 == 81:
          done = 1
       if c0 == 115 or c0 == 83:
          save_profile(ar)
