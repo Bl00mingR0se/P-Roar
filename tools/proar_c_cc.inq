@@ -769,10 +769,11 @@ fun emit_hcache_def(st, nptr, nlen):
 
 fun emit_hcache_bool(st, nptr, nlen):
    ep = find_hcache_ep(st, nptr, nlen)
-   if ep != 0 and load64(ep + 8) != 0:
-      emit_push_imm(st, 1)
-   else:
-      emit_push_imm(st, 0)
+   if ep != 0:
+      if load64(ep + 8) != 0:
+         emit_push_imm(st, 1)
+         return 0
+   emit_push_imm(st, 0)
    return 0
 
 fun find_lcache_sym(st, nptr, nlen):
