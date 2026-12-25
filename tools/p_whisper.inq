@@ -1,9 +1,10 @@
-# P-Whisper V1: Pure-.inq Controlled Batch Feeder for P-Roar (ARM64 Linux)
+# P-Whisper V1.1: Pure-.inq Controlled Batch Feeder for P-Roar (ARM64 Linux)
 # Companion app in Bl00mingR0se/P-Roar (tools/p_whisper.inq)
 # Zero Rust | Zero LLVM | Zero libc | Zero eager-and OOB reads
 # Reads:  whisper_in.txt (newline-separated relative .c paths)
 #         whisper_cfg.txt (optional: batch_size=N, mode=debug|full)
 # Writes: whisper_batches.tsv (deterministic load-ordered batch manifest)
+#         whisper.tail (atomic completion sentinel with count/batches/missing)
 
 fun out_flush(arena, st):
    olen = load64(st + 0)
@@ -224,6 +225,28 @@ fun write_header(arena, st):
    out_b(arena, st, 10)
    return 0
 
+fun write_tail_file(arena, st, cnt, nbatches, missing):
+   fd_t = syscall(56, 0 - 100, "whisper.tail", 577, 420)
+   if fd_t < 0:
+      store64(st + 16, 1)
+      return 0
+   store64(st + 0, 0)
+   store64(st + 8, fd_t)
+   out_mem(arena, st, "TAIL", 4)
+   out_b(arena, st, 9)
+   out_mem(arena, st, "count=", 6)
+   out_u64(arena, st, cnt)
+   out_b(arena, st, 9)
+   out_mem(arena, st, "batches=", 8)
+   out_u64(arena, st, nbatches)
+   out_b(arena, st, 9)
+   out_mem(arena, st, "missing=", 8)
+   out_u64(arena, st, missing)
+   out_b(arena, st, 10)
+   out_flush(arena, st)
+   syscall(57, fd_t)
+   return 1
+
 arena = syscall(222, 0, 2097152, 3, 34, 0 - 1, 0)
 if arena <= 0:
    return 1
@@ -337,6 +360,13 @@ cyc i < cnt:
 
 out_flush(arena, st)
 syscall(57, fd_out)
+
+nbatches = 0
+if cnt > 0:
+   nbatches = ((cnt - 1) / batch_size) + 1
+if load64(st + 16) == 0:
+   write_tail_file(arena, st, cnt, nbatches, missing)
+
 syscall(215, in_ptr, in_sz)
 syscall(215, arena, 2097152)
 if load64(st + 16) != 0:
