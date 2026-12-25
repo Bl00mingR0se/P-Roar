@@ -378,262 +378,278 @@ cyc pos < in_sz:
    cyc p < le and (load8(in_ptr + p) == 32 or load8(in_ptr + p) == 9):
       p = p + 1
    if p >= le:
-      skip = 1
-   elif load8(in_ptr + p) == 35:
-      skip = 1
+      ign = 1
    else:
-      nf = 0
-      cyc p < le and nf < 8:
-         ts = p
-         cyc p < le and load8(in_ptr + p) != 32 and load8(in_ptr + p) != 9:
-            p = p + 1
-         store64(tok_s + nf * 8, in_ptr + ts)
-         store64(tok_l + nf * 8, p - ts)
-         nf = nf + 1
-         cyc p < le and (load8(in_ptr + p) == 32 or load8(in_ptr + p) == 9):
-            p = p + 1
-      t0 = load64(tok_s)
-      l0 = load64(tok_l)
-      bc = blk_cur(st)
-
-      if bc == 0 and eq_s(t0, l0, "SysregFields", 12) == 1:
-         if nf != 2:
-            syscall(57, fd_out)
-            return fail_c(in_ptr, in_sz, arena, "FAULT_C:sysregfields_nf")
-         blk_push(st, 1)
-         t1 = load64(tok_s + 8)
-         l1 = load64(tok_l + 8)
-         if seen_add(def_names, st + 88, 1024, t1, l1) != 0:
-            syscall(57, fd_out)
-            return fail_c(in_ptr, in_sz, arena, "FAULT_C:dup_sysregfields")
-         copy_b(reg_buf, t1, l1)
-         store64(st + 64, l1)
-         res_init(res0_buf, st + 40)
-         res_init(res1_buf, st + 48)
-         res_init(unkn_buf, st + 56)
-         store64(st + 112, 63)
-
-      elif bc == 1 and eq_s(t0, l0, "EndSysregFields", 15) == 1:
-         if nf != 1 or load64(st + 112) > 0:
-            syscall(57, fd_out)
-            return fail_c(in_ptr, in_sz, arena, "FAULT_C:end_sysregfields")
-         rl = load64(st + 64)
-         emit_res_def(st, reg_buf, rl, "_RES0", 5, res0_buf, load64(st + 40))
-         emit_res_def(st, reg_buf, rl, "_RES1", 5, res1_buf, load64(st + 48))
-         emit_res_def(st, reg_buf, rl, "_UNKN", 5, unkn_buf, load64(st + 56))
-         out_b(st, 10)
-         store64(st + 64, 0)
-         store64(st + 40, 0 - 1)
-         store64(st + 48, 0 - 1)
-         store64(st + 56, 0 - 1)
-         blk_pop(st)
-
-      elif bc == 0 and eq_s(t0, l0, "Sysreg", 6) == 1:
-         if nf != 7:
-            syscall(57, fd_out)
-            return fail_c(in_ptr, in_sz, arena, "FAULT_C:sysreg_nf")
-         blk_push(st, 2)
-         t1 = load64(tok_s + 8)
-         l1 = load64(tok_l + 8)
-         if seen_add(def_names, st + 88, 1024, t1, l1) != 0:
-            syscall(57, fd_out)
-            return fail_c(in_ptr, in_sz, arena, "FAULT_C:dup_sysreg")
-         copy_b(reg_buf, t1, l1)
-         store64(st + 64, l1)
-         res_init(res0_buf, st + 40)
-         res_init(res1_buf, st + 48)
-         res_init(unkn_buf, st + 56)
-         op0 = load64(tok_s + 16)
-         op0l = load64(tok_l + 16)
-         op1 = load64(tok_s + 24)
-         op1l = load64(tok_l + 24)
-         crn = load64(tok_s + 32)
-         crnl = load64(tok_l + 32)
-         crm = load64(tok_s + 40)
-         crml = load64(tok_l + 40)
-         op2 = load64(tok_s + 48)
-         op2l = load64(tok_l + 48)
-
-         out_s(st, "#define REG_", 12)
-         out_s(st, t1, l1)
-         def_pad(st, 12 + l1)
-         out_b(st, 83)
-         out_s(st, op0, op0l)
-         out_b(st, 95)
-         out_s(st, op1, op1l)
-         out_s(st, "_C", 2)
-         out_s(st, crn, crnl)
-         out_s(st, "_C", 2)
-         out_s(st, crm, crml)
-         out_b(st, 95)
-         out_s(st, op2, op2l)
-         out_b(st, 10)
-
-         out_s(st, "#define SYS_", 12)
-         out_s(st, t1, l1)
-         def_pad(st, 12 + l1)
-         out_s(st, "sys_reg(", 8)
-         out_s(st, op0, op0l)
-         out_s(st, ", ", 2)
-         out_s(st, op1, op1l)
-         out_s(st, ", ", 2)
-         out_s(st, crn, crnl)
-         out_s(st, ", ", 2)
-         out_s(st, crm, crml)
-         out_s(st, ", ", 2)
-         out_s(st, op2, op2l)
-         out_s(st, ")\n", 2)
-
-         out_s(st, "#define SYS_", 12)
-         out_s(st, t1, l1)
-         out_s(st, "_Op0", 4)
-         def_pad(st, 12 + l1 + 4)
-         out_s(st, op0, op0l)
-         out_b(st, 10)
-
-         out_s(st, "#define SYS_", 12)
-         out_s(st, t1, l1)
-         out_s(st, "_Op1", 4)
-         def_pad(st, 12 + l1 + 4)
-         out_s(st, op1, op1l)
-         out_b(st, 10)
-
-         out_s(st, "#define SYS_", 12)
-         out_s(st, t1, l1)
-         out_s(st, "_CRn", 4)
-         def_pad(st, 12 + l1 + 4)
-         out_s(st, crn, crnl)
-         out_b(st, 10)
-
-         out_s(st, "#define SYS_", 12)
-         out_s(st, t1, l1)
-         out_s(st, "_CRm", 4)
-         def_pad(st, 12 + l1 + 4)
-         out_s(st, crm, crml)
-         out_b(st, 10)
-
-         out_s(st, "#define SYS_", 12)
-         out_s(st, t1, l1)
-         out_s(st, "_Op2", 4)
-         def_pad(st, 12 + l1 + 4)
-         out_s(st, op2, op2l)
-         out_b(st, 10)
-         out_b(st, 10)
-         store64(st + 112, 63)
-
-      elif bc == 2 and eq_s(t0, l0, "EndSysreg", 9) == 1:
-         if nf != 1 or load64(st + 112) > 0:
-            syscall(57, fd_out)
-            return fail_c(in_ptr, in_sz, arena, "FAULT_C:end_sysreg")
-         rl = load64(st + 64)
-         l_r0 = load64(st + 40)
-         l_r1 = load64(st + 48)
-         l_uk = load64(st + 56)
-         emit_res_def(st, reg_buf, rl, "_RES0", 5, res0_buf, l_r0)
-         emit_res_def(st, reg_buf, rl, "_RES1", 5, res1_buf, l_r1)
-         emit_res_def(st, reg_buf, rl, "_UNKN", 5, unkn_buf, l_uk)
-         if l_r0 >= 0 or l_r1 >= 0 or l_uk >= 0:
-            out_b(st, 10)
-         store64(st + 64, 0)
-         store64(st + 40, 0 - 1)
-         store64(st + 48, 0 - 1)
-         store64(st + 56, 0 - 1)
-         blk_pop(st)
-
-      elif bc == 2 and (eq_s(t0, l0, "Fields", 6) == 1 or eq_s(t0, l0, "Mapping", 7) == 1):
-         if nf != 2 or load64(st + 112) != 63:
-            syscall(57, fd_out)
-            return fail_c(in_ptr, in_sz, arena, "FAULT_C:fields_mapping")
-         out_s(st, "/* For ", 7)
-         out_s(st, reg_buf, load64(st + 64))
-         out_s(st, " fields see ", 12)
-         out_s(st, load64(tok_s + 8), load64(tok_l + 8))
-         out_s(st, " */\n\n", 5)
-         store64(st + 112, 0)
-         store64(st + 40, 0 - 1)
-         store64(st + 48, 0 - 1)
-         store64(st + 56, 0 - 1)
-
-      elif (bc == 1 or bc == 2) and eq_s(t0, l0, "Res0", 4) == 1:
-         if nf != 2 or parse_bitdef(st, load64(tok_s + 8), load64(tok_l + 8)) != 0:
-            syscall(57, fd_out)
-            return fail_c(in_ptr, in_sz, arena, "FAULT_C:res0_bad")
-         res_add_genmask(res0_buf, st + 40, dbuf, load64(st + 120), load64(st + 128))
-
-      elif (bc == 1 or bc == 2) and eq_s(t0, l0, "Res1", 4) == 1:
-         if nf != 2 or parse_bitdef(st, load64(tok_s + 8), load64(tok_l + 8)) != 0:
-            syscall(57, fd_out)
-            return fail_c(in_ptr, in_sz, arena, "FAULT_C:res1_bad")
-         res_add_genmask(res1_buf, st + 48, dbuf, load64(st + 120), load64(st + 128))
-
-      elif (bc == 1 or bc == 2) and eq_s(t0, l0, "Unkn", 4) == 1:
-         if nf != 2 or parse_bitdef(st, load64(tok_s + 8), load64(tok_l + 8)) != 0:
-            syscall(57, fd_out)
-            return fail_c(in_ptr, in_sz, arena, "FAULT_C:unkn_bad")
-         res_add_genmask(unkn_buf, st + 56, dbuf, load64(st + 120), load64(st + 128))
-
-      elif (bc == 1 or bc == 2) and eq_s(t0, l0, "Field", 5) == 1:
-         if nf != 3 or parse_bitdef(st, load64(tok_s + 8), load64(tok_l + 8)) != 0:
-            syscall(57, fd_out)
-            return fail_c(in_ptr, in_sz, arena, "FAULT_C:field_bad")
-         def_reg_field(st, reg_buf, load64(st + 64), load64(tok_s + 16), load64(tok_l + 16), load64(st + 120), load64(st + 128))
-         out_b(st, 10)
-
-      elif (bc == 1 or bc == 2) and eq_s(t0, l0, "Raz", 3) == 1:
-         if nf != 2 or parse_bitdef(st, load64(tok_s + 8), load64(tok_l + 8)) != 0:
-            syscall(57, fd_out)
-            return fail_c(in_ptr, in_sz, arena, "FAULT_C:raz_bad")
-
-      elif (bc == 1 or bc == 2) and (eq_s(t0, l0, "SignedEnum", 10) == 1 or eq_s(t0, l0, "UnsignedEnum", 12) == 1 or eq_s(t0, l0, "Enum", 4) == 1):
-         if nf != 3 or parse_bitdef(st, load64(tok_s + 8), load64(tok_l + 8)) != 0:
-            syscall(57, fd_out)
-            return fail_c(in_ptr, in_sz, arena, "FAULT_C:enum_bad")
-         blk_push(st, 3)
-         t2 = load64(tok_s + 16)
-         l2 = load64(tok_l + 16)
-         copy_b(field_buf, t2, l2)
-         store64(st + 72, l2)
-         def_reg_field(st, reg_buf, load64(st + 64), field_buf, l2, load64(st + 120), load64(st + 128))
-         if l0 == 10:
-            def_field_sign(st, reg_buf, load64(st + 64), field_buf, l2, "true", 4)
-         elif l0 == 12:
-            def_field_sign(st, reg_buf, load64(st + 64), field_buf, l2, "false", 5)
-         store64(st + 80, 0)
-
-      elif bc == 3 and eq_s(t0, l0, "EndEnum", 7) == 1:
-         if nf != 1:
-            syscall(57, fd_out)
-            return fail_c(in_ptr, in_sz, arena, "FAULT_C:end_enum")
-         store64(st + 72, 0)
-         store64(st + 80, 0)
-         out_b(st, 10)
-         blk_pop(st)
-
-      elif bc == 3 and is_bin_enum(t0, l0) == 1:
-         if nf != 2:
-            syscall(57, fd_out)
-            return fail_c(in_ptr, in_sz, arena, "FAULT_C:enum_val_nf")
-         if seen_add(seen_enum, st + 80, 256, t0, l0) != 0:
-            syscall(57, fd_out)
-            return fail_c(in_ptr, in_sz, arena, "FAULT_C:dup_enum_val")
-         t1 = load64(tok_s + 8)
-         l1 = load64(tok_l + 8)
-         rl = load64(st + 64)
-         fl = load64(st + 72)
-         out_s(st, "#define ", 8)
-         out_s(st, reg_buf, rl)
-         out_b(st, 95)
-         out_s(st, field_buf, fl)
-         out_b(st, 95)
-         out_s(st, t1, l1)
-         def_pad(st, 8 + rl + 1 + fl + 1 + l1)
-         out_s(st, "UL(", 3)
-         out_s(st, t0, l0)
-         out_s(st, ")\n", 2)
-
+      if load8(in_ptr + p) == 35:
+         ign = 1
       else:
-         syscall(57, fd_out)
-         return fail_c(in_ptr, in_sz, arena, "FAULT_C:sysreg_unhandled_stmt")
+         nf = 0
+         cyc p < le and nf < 8:
+            ts = p
+            cyc p < le and load8(in_ptr + p) != 32 and load8(in_ptr + p) != 9:
+               p = p + 1
+            store64(tok_s + nf * 8, in_ptr + ts)
+            store64(tok_l + nf * 8, p - ts)
+            nf = nf + 1
+            cyc p < le and (load8(in_ptr + p) == 32 or load8(in_ptr + p) == 9):
+               p = p + 1
+         t0 = load64(tok_s)
+         l0 = load64(tok_l)
+         bc = blk_cur(st)
+
+         handled = 0
+         if handled == 0 and bc == 0 and eq_s(t0, l0, "SysregFields", 12) == 1:
+            handled = 1
+            if nf != 2:
+               syscall(57, fd_out)
+               return fail_c(in_ptr, in_sz, arena, "FAULT_C:sysregfields_nf")
+            blk_push(st, 1)
+            t1 = load64(tok_s + 8)
+            l1 = load64(tok_l + 8)
+            if seen_add(def_names, st + 88, 1024, t1, l1) != 0:
+               syscall(57, fd_out)
+               return fail_c(in_ptr, in_sz, arena, "FAULT_C:dup_sysregfields")
+            copy_b(reg_buf, t1, l1)
+            store64(st + 64, l1)
+            res_init(res0_buf, st + 40)
+            res_init(res1_buf, st + 48)
+            res_init(unkn_buf, st + 56)
+            store64(st + 112, 63)
+
+         if handled == 0 and (bc == 1 and eq_s(t0, l0, "EndSysregFields", 15) == 1):
+            handled = 1
+            if nf != 1 or load64(st + 112) > 0:
+               syscall(57, fd_out)
+               return fail_c(in_ptr, in_sz, arena, "FAULT_C:end_sysregfields")
+            rl = load64(st + 64)
+            emit_res_def(st, reg_buf, rl, "_RES0", 5, res0_buf, load64(st + 40))
+            emit_res_def(st, reg_buf, rl, "_RES1", 5, res1_buf, load64(st + 48))
+            emit_res_def(st, reg_buf, rl, "_UNKN", 5, unkn_buf, load64(st + 56))
+            out_b(st, 10)
+            store64(st + 64, 0)
+            store64(st + 40, 0 - 1)
+            store64(st + 48, 0 - 1)
+            store64(st + 56, 0 - 1)
+            blk_pop(st)
+
+         if handled == 0 and (bc == 0 and eq_s(t0, l0, "Sysreg", 6) == 1):
+            handled = 1
+            if nf != 7:
+               syscall(57, fd_out)
+               return fail_c(in_ptr, in_sz, arena, "FAULT_C:sysreg_nf")
+            blk_push(st, 2)
+            t1 = load64(tok_s + 8)
+            l1 = load64(tok_l + 8)
+            if seen_add(def_names, st + 88, 1024, t1, l1) != 0:
+               syscall(57, fd_out)
+               return fail_c(in_ptr, in_sz, arena, "FAULT_C:dup_sysreg")
+            copy_b(reg_buf, t1, l1)
+            store64(st + 64, l1)
+            res_init(res0_buf, st + 40)
+            res_init(res1_buf, st + 48)
+            res_init(unkn_buf, st + 56)
+            op0 = load64(tok_s + 16)
+            op0l = load64(tok_l + 16)
+            op1 = load64(tok_s + 24)
+            op1l = load64(tok_l + 24)
+            crn = load64(tok_s + 32)
+            crnl = load64(tok_l + 32)
+            crm = load64(tok_s + 40)
+            crml = load64(tok_l + 40)
+            op2 = load64(tok_s + 48)
+            op2l = load64(tok_l + 48)
+
+            out_s(st, "#define REG_", 12)
+            out_s(st, t1, l1)
+            def_pad(st, 12 + l1)
+            out_b(st, 83)
+            out_s(st, op0, op0l)
+            out_b(st, 95)
+            out_s(st, op1, op1l)
+            out_s(st, "_C", 2)
+            out_s(st, crn, crnl)
+            out_s(st, "_C", 2)
+            out_s(st, crm, crml)
+            out_b(st, 95)
+            out_s(st, op2, op2l)
+            out_b(st, 10)
+
+            out_s(st, "#define SYS_", 12)
+            out_s(st, t1, l1)
+            def_pad(st, 12 + l1)
+            out_s(st, "sys_reg(", 8)
+            out_s(st, op0, op0l)
+            out_s(st, ", ", 2)
+            out_s(st, op1, op1l)
+            out_s(st, ", ", 2)
+            out_s(st, crn, crnl)
+            out_s(st, ", ", 2)
+            out_s(st, crm, crml)
+            out_s(st, ", ", 2)
+            out_s(st, op2, op2l)
+            out_s(st, ")\n", 2)
+
+            out_s(st, "#define SYS_", 12)
+            out_s(st, t1, l1)
+            out_s(st, "_Op0", 4)
+            def_pad(st, 12 + l1 + 4)
+            out_s(st, op0, op0l)
+            out_b(st, 10)
+
+            out_s(st, "#define SYS_", 12)
+            out_s(st, t1, l1)
+            out_s(st, "_Op1", 4)
+            def_pad(st, 12 + l1 + 4)
+            out_s(st, op1, op1l)
+            out_b(st, 10)
+
+            out_s(st, "#define SYS_", 12)
+            out_s(st, t1, l1)
+            out_s(st, "_CRn", 4)
+            def_pad(st, 12 + l1 + 4)
+            out_s(st, crn, crnl)
+            out_b(st, 10)
+
+            out_s(st, "#define SYS_", 12)
+            out_s(st, t1, l1)
+            out_s(st, "_CRm", 4)
+            def_pad(st, 12 + l1 + 4)
+            out_s(st, crm, crml)
+            out_b(st, 10)
+
+            out_s(st, "#define SYS_", 12)
+            out_s(st, t1, l1)
+            out_s(st, "_Op2", 4)
+            def_pad(st, 12 + l1 + 4)
+            out_s(st, op2, op2l)
+            out_b(st, 10)
+            out_b(st, 10)
+            store64(st + 112, 63)
+
+         if handled == 0 and (bc == 2 and eq_s(t0, l0, "EndSysreg", 9) == 1):
+            handled = 1
+            if nf != 1 or load64(st + 112) > 0:
+               syscall(57, fd_out)
+               return fail_c(in_ptr, in_sz, arena, "FAULT_C:end_sysreg")
+            rl = load64(st + 64)
+            l_r0 = load64(st + 40)
+            l_r1 = load64(st + 48)
+            l_uk = load64(st + 56)
+            emit_res_def(st, reg_buf, rl, "_RES0", 5, res0_buf, l_r0)
+            emit_res_def(st, reg_buf, rl, "_RES1", 5, res1_buf, l_r1)
+            emit_res_def(st, reg_buf, rl, "_UNKN", 5, unkn_buf, l_uk)
+            if l_r0 >= 0 or l_r1 >= 0 or l_uk >= 0:
+               out_b(st, 10)
+            store64(st + 64, 0)
+            store64(st + 40, 0 - 1)
+            store64(st + 48, 0 - 1)
+            store64(st + 56, 0 - 1)
+            blk_pop(st)
+
+         if handled == 0 and (bc == 2 and (eq_s(t0, l0, "Fields", 6) == 1 or eq_s(t0, l0, "Mapping", 7) == 1)):
+            handled = 1
+            if nf != 2 or load64(st + 112) != 63:
+               syscall(57, fd_out)
+               return fail_c(in_ptr, in_sz, arena, "FAULT_C:fields_mapping")
+            out_s(st, "/* For ", 7)
+            out_s(st, reg_buf, load64(st + 64))
+            out_s(st, " fields see ", 12)
+            out_s(st, load64(tok_s + 8), load64(tok_l + 8))
+            out_s(st, " */\n\n", 5)
+            store64(st + 112, 0)
+            store64(st + 40, 0 - 1)
+            store64(st + 48, 0 - 1)
+            store64(st + 56, 0 - 1)
+
+         if handled == 0 and ((bc == 1 or bc == 2) and eq_s(t0, l0, "Res0", 4) == 1):
+            handled = 1
+            if nf != 2 or parse_bitdef(st, load64(tok_s + 8), load64(tok_l + 8)) != 0:
+               syscall(57, fd_out)
+               return fail_c(in_ptr, in_sz, arena, "FAULT_C:res0_bad")
+            res_add_genmask(res0_buf, st + 40, dbuf, load64(st + 120), load64(st + 128))
+
+         if handled == 0 and ((bc == 1 or bc == 2) and eq_s(t0, l0, "Res1", 4) == 1):
+            handled = 1
+            if nf != 2 or parse_bitdef(st, load64(tok_s + 8), load64(tok_l + 8)) != 0:
+               syscall(57, fd_out)
+               return fail_c(in_ptr, in_sz, arena, "FAULT_C:res1_bad")
+            res_add_genmask(res1_buf, st + 48, dbuf, load64(st + 120), load64(st + 128))
+
+         if handled == 0 and ((bc == 1 or bc == 2) and eq_s(t0, l0, "Unkn", 4) == 1):
+            handled = 1
+            if nf != 2 or parse_bitdef(st, load64(tok_s + 8), load64(tok_l + 8)) != 0:
+               syscall(57, fd_out)
+               return fail_c(in_ptr, in_sz, arena, "FAULT_C:unkn_bad")
+            res_add_genmask(unkn_buf, st + 56, dbuf, load64(st + 120), load64(st + 128))
+
+         if handled == 0 and ((bc == 1 or bc == 2) and eq_s(t0, l0, "Field", 5) == 1):
+            handled = 1
+            if nf != 3 or parse_bitdef(st, load64(tok_s + 8), load64(tok_l + 8)) != 0:
+               syscall(57, fd_out)
+               return fail_c(in_ptr, in_sz, arena, "FAULT_C:field_bad")
+            def_reg_field(st, reg_buf, load64(st + 64), load64(tok_s + 16), load64(tok_l + 16), load64(st + 120), load64(st + 128))
+            out_b(st, 10)
+
+         if handled == 0 and ((bc == 1 or bc == 2) and eq_s(t0, l0, "Raz", 3) == 1):
+            handled = 1
+            if nf != 2 or parse_bitdef(st, load64(tok_s + 8), load64(tok_l + 8)) != 0:
+               syscall(57, fd_out)
+               return fail_c(in_ptr, in_sz, arena, "FAULT_C:raz_bad")
+
+         if handled == 0 and ((bc == 1 or bc == 2) and (eq_s(t0, l0, "SignedEnum", 10) == 1 or eq_s(t0, l0, "UnsignedEnum", 12) == 1 or eq_s(t0, l0, "Enum", 4) == 1)):
+            handled = 1
+            if nf != 3 or parse_bitdef(st, load64(tok_s + 8), load64(tok_l + 8)) != 0:
+               syscall(57, fd_out)
+               return fail_c(in_ptr, in_sz, arena, "FAULT_C:enum_bad")
+            blk_push(st, 3)
+            t2 = load64(tok_s + 16)
+            l2 = load64(tok_l + 16)
+            copy_b(field_buf, t2, l2)
+            store64(st + 72, l2)
+            def_reg_field(st, reg_buf, load64(st + 64), field_buf, l2, load64(st + 120), load64(st + 128))
+            if l0 == 10:
+               def_field_sign(st, reg_buf, load64(st + 64), field_buf, l2, "true", 4)
+            else:
+               if l0 == 12:
+                  def_field_sign(st, reg_buf, load64(st + 64), field_buf, l2, "false", 5)
+            store64(st + 80, 0)
+
+         if handled == 0 and (bc == 3 and eq_s(t0, l0, "EndEnum", 7) == 1):
+            handled = 1
+            if nf != 1:
+               syscall(57, fd_out)
+               return fail_c(in_ptr, in_sz, arena, "FAULT_C:end_enum")
+            store64(st + 72, 0)
+            store64(st + 80, 0)
+            out_b(st, 10)
+            blk_pop(st)
+
+         if handled == 0 and (bc == 3 and is_bin_enum(t0, l0) == 1):
+            handled = 1
+            if nf != 2:
+               syscall(57, fd_out)
+               return fail_c(in_ptr, in_sz, arena, "FAULT_C:enum_val_nf")
+            if seen_add(seen_enum, st + 80, 256, t0, l0) != 0:
+               syscall(57, fd_out)
+               return fail_c(in_ptr, in_sz, arena, "FAULT_C:dup_enum_val")
+            t1 = load64(tok_s + 8)
+            l1 = load64(tok_l + 8)
+            rl = load64(st + 64)
+            fl = load64(st + 72)
+            out_s(st, "#define ", 8)
+            out_s(st, reg_buf, rl)
+            out_b(st, 95)
+            out_s(st, field_buf, fl)
+            out_b(st, 95)
+            out_s(st, t1, l1)
+            def_pad(st, 8 + rl + 1 + fl + 1 + l1)
+            out_s(st, "UL(", 3)
+            out_s(st, t0, l0)
+            out_s(st, ")\n", 2)
+
+         if handled == 0:
+            syscall(57, fd_out)
+            return fail_c(in_ptr, in_sz, arena, "FAULT_C:sysreg_unhandled_stmt")
 
 if load64(st + 104) != 0:
    syscall(57, fd_out)
