@@ -956,8 +956,10 @@ fun process_buf(st, depth):
                                                    blp = ts - 1
                                                    cyc blp >= 0 and (load8(mptr + 128 + blp) == 32 or load8(mptr + 128 + blp) == 9):
                                                       blp = blp - 1
-                                                   if blp >= 1 and load8(mptr + 128 + blp) == 35 and load8(mptr + 128 + blp - 1) == 35:
-                                                      adj_paste = 1
+                                                   if blp >= 1:
+                                                      if load8(mptr + 128 + blp) == 35:
+                                                         if load8(mptr + 128 + blp - 1) == 35:
+                                                            adj_paste = 1
                                                    brp = bi
                                                    cyc load8(mptr + 128 + brp) == 32 or load8(mptr + 128 + brp) == 9:
                                                       brp = brp + 1
@@ -968,18 +970,23 @@ fun process_buf(st, depth):
                                                    cyc load8(aptr_arg + alen_arg) != 0:
                                                       alen_arg = alen_arg + 1
                                                    am = 0
-                                                   if adj_paste == 0 and alen_arg > 0 and is_alpha(load8(aptr_arg)):
-                                                      aok = 1
-                                                      ak = 0
-                                                      cyc ak < alen_arg:
-                                                         if is_alnum(load8(aptr_arg + ak)) == 0:
-                                                            aok = 0
-                                                         ak = ak + 1
-                                                      if aok == 1:
-                                                         am = mac_find_all(st, aptr_arg, alen_arg)
-                                                   if am > 0 and load8(am + 128) != 1:
-                                                      emit_obj_macro(st, am, 0)
-                                                   else:
+                                                   if adj_paste == 0:
+                                                      if alen_arg > 0:
+                                                         if is_alpha(load8(aptr_arg)):
+                                                            aok = 1
+                                                            ak = 0
+                                                            cyc ak < alen_arg:
+                                                               if is_alnum(load8(aptr_arg + ak)) == 0:
+                                                                  aok = 0
+                                                               ak = ak + 1
+                                                            if aok == 1:
+                                                               am = mac_find_all(st, aptr_arg, alen_arg)
+                                                   did_exp = 0
+                                                   if am > 0:
+                                                      if load8(am + 128) != 1:
+                                                         emit_obj_macro(st, am, 0)
+                                                         did_exp = 1
+                                                   if did_exp == 0:
                                                       ai = 0
                                                       cyc ai < alen_arg:
                                                          out_b(st, load8(aptr_arg + ai))
