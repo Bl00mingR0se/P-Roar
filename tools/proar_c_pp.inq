@@ -859,6 +859,7 @@ fun process_buf(st, depth):
                      iptr = in_ptr + load64(st + 80)
                      mptr = mac_find_all(st, iptr, ilen)
                      if mptr > 0:
+                        store64(st + 176, 1)
                         if load8(mptr + 128) == 1:
                            skip_hws(st)
                            if load64(st + 8) < nread and load8(in_ptr + load64(st + 8)) == 40:
@@ -1191,7 +1192,9 @@ if load64(st + 64) != 0:
    return 4
 if load64(st + 168) == 1:
    rpass = 0
-   cyc rpass < 2:
+   store64(st + 176, 1)
+   cyc rpass < 8 and load64(st + 176) == 1:
+      store64(st + 176, 0)
       fd_r = syscall(56, 0 - 100, "stage_a.i.part", 0, 0)
       if fd_r >= 0:
          r_sz = syscall(62, fd_r, 0, 2)
