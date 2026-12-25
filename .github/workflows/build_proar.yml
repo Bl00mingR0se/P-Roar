@@ -12,22 +12,25 @@ permissions:
 
 jobs:
   build-arm64:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout P-Roar
         uses: actions/checkout@v4
 
-      - name: Run Inquisition Manifest Runner (latest release)
-        uses: Bl00mingR0se/Inquisition-language@v1.0.2
-        with:
-          manifest: build.manifest
-          version: v1.0.2
+      - name: Get inq v1.3.5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.3.5 -R Bl00mingR0se/Inquisition-language -p 'inq-arm64-*' -p SHA256SUMS.txt
+          grep inq-arm64- SHA256SUMS.txt|sha256sum -c
+          for k in checker lex parse driver;do mv inq-arm64-$k inq_$k;done
+          mv inq-arm64-emit inq_arm64;chmod +x inq_*
 
       - name: Emit all 52 P-Roar ARM64 ELF64 binaries
         shell: bash
         run: |
           set -euo pipefail
-          INQ="${RUNNER_TEMP}/inquisition"
+          INQ="$PWD/inq_driver"
           chmod +x "$INQ"
           mkdir -p out
           for tool in inq_imgbuild proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_gen_cpucaps proar_gen_sysreg proar_graph proar_hidl proar_iso proar_java proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack; do
