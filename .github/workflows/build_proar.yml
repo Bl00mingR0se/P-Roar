@@ -17,11 +17,11 @@ jobs:
       - name: Checkout P-Roar
         uses: actions/checkout@v4
 
-      - name: Get inq v1.3.6
+      - name: Get inq v1.3.7
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download v1.3.6 -R Bl00mingR0se/Inquisition-language -p 'inq-arm64-*' -p SHA256SUMS.txt
+          gh release download v1.3.7 -R Bl00mingR0se/Inquisition-language -p 'inq-arm64-*' -p SHA256SUMS.txt
           grep inq-arm64- SHA256SUMS.txt|sha256sum -c
           for k in checker lex parse driver;do mv inq-arm64-$k inq_$k;done
           mv inq-arm64-emit inq_arm64;chmod +x inq_*
