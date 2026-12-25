@@ -23,14 +23,14 @@ jobs:
           manifest: build.manifest
           version: v1.0.2
 
-      - name: Emit all 50 P-Roar ARM64 ELF64 binaries
+      - name: Emit all 52 P-Roar ARM64 ELF64 binaries
         shell: bash
         run: |
           set -euo pipefail
           INQ="${RUNNER_TEMP}/inquisition"
           chmod +x "$INQ"
           mkdir -p out
-          for tool in inq_imgbuild proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_graph proar_hidl proar_iso proar_java proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack; do
+          for tool in inq_imgbuild proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_gen_cpucaps proar_gen_sysreg proar_graph proar_hidl proar_iso proar_java proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack; do
             echo "=== Emitting out/${tool}-arm64 ==="
             "$INQ" --emit-arm64 "tools/${tool}.inq" "out/${tool}-arm64"
             test -s "out/${tool}-arm64"
