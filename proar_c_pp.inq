@@ -1,0 +1,1224 @@
+# Apache License 2.0 - ARM64 port of Inquisition-language/bootstrap/p_roar_c_part_a_pp.inq
+# P-Roar C-Bridge Part A: Streaming Preprocessor (x86_64 Linux)
+# Flat 128 KiB mmap arena | Zero Rust | Zero LLVM | Zero libc
+# Reads 'in.c' -> atomic 'stage_a.i.part' -> 'stage_a.i'
+# Supports: // and /* */ strip, #define NAME VAL (128 macros),
+#           #undef, #ifdef / #ifndef / #else / #endif (depth 16), #pragma skip
+#
+# Arena layout (262144 bytes):
+#        0 ..  98304 : input source buffer (96 KiB)
+#    98304 .. 196608 : output preprocessed buffer (96 KiB)
+#   196608 .. 212992 : macro table (128 * 128B: name[32], val[96])
+#   212992 .. 213504 : conditional stack (64 * 8B)
+#   213504 .. 213760 : state struct st
+
+fun is_alpha(c):
+   return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+
+fun is_alnum(c):
+   return is_alpha(c) or (c >= 48 and c <= 57)
+
+fun out_flush(st):
+   olen = load64(st + 24)
+   if olen <= 0:
+      return 0
+   fd = load64(st + 120)
+   if fd < 0:
+      store64(st + 64, 1)
+      return 1
+   nw = syscall(64, fd, load64(st + 16), olen)
+   if nw != olen:
+      store64(st + 64, 1)
+      return 1
+   store64(st + 24, 0)
+   return 0
+
+fun out_b(st, b):
+   olen = load64(st + 24)
+   if olen >= 98000:
+      if out_flush(st) != 0:
+         return 0
+      olen = 0
+   store8(load64(st + 16) + olen, b & 255)
+   store64(st + 24, olen + 1)
+   return 0
+
+fun copy_z(dst, src, n):
+   i = 0
+   cyc i < n:
+      store8(dst + i, load8(src + i))
+      i = i + 1
+   store8(dst + n, 0)
+   return 0
+
+fun eq_z(zptr, sptr, slen):
+   i = 0
+   cyc i < slen:
+      if load8(zptr + i) != load8(sptr + i):
+         return 0
+      i = i + 1
+   return load8(zptr + i) == 0
+
+fun match_kw(sptr, slen, kw):
+   i = 0
+   cyc i < slen:
+      b = load8(kw + i)
+      if b == 0 or b != load8(sptr + i):
+         return 0
+      i = i + 1
+   return load8(kw + i) == 0
+
+fun is_digit(c):
+   return c >= 48 and c <= 57
+
+fun is_hex_ch(c):
+   return is_digit(c) or (c >= 65 and c <= 70) or (c >= 97 and c <= 102) or c == 88 or c == 120
+
+fun skip_paren_group(st):
+   skip_hws(st)
+   ap = load64(st + 8)
+   nr = load64(st + 72)
+   s = load64(st + 112)
+   if ap < nr and load8(s + ap) == 40:
+      ap = ap + 1
+      d = 1
+      cyc ap < nr and d > 0:
+         ch = load8(s + ap)
+         if ch == 34 or ch == 39:
+            q = ch
+            ap = ap + 1
+            cyc ap < nr and load8(s + ap) != q:
+               if load8(s + ap) == 92 and ap + 1 < nr:
+                  ap = ap + 2
+               else:
+                  ap = ap + 1
+            if ap < nr:
+               ap = ap + 1
+         else:
+            if ch == 40:
+               d = d + 1
+            else:
+               if ch == 41:
+                  d = d - 1
+            ap = ap + 1
+      store64(st + 8, ap)
+   return 0
+
+fun emit_obj_macro(st, mptr, depth):
+   if depth > 4:
+      k0 = 0
+      cyc load8(mptr + 128 + k0) != 0:
+         out_b(st, load8(mptr + 128 + k0))
+         k0 = k0 + 1
+      return 0
+   k = 0
+   cyc load8(mptr + 128 + k) != 0:
+      bc = load8(mptr + 128 + k)
+      if bc == 34 or bc == 39:
+         q = bc
+         out_b(st, bc)
+         k = k + 1
+         sd = 0
+         cyc load8(mptr + 128 + k) != 0 and sd == 0:
+            sc = load8(mptr + 128 + k)
+            out_b(st, sc)
+            if sc == 92 and load8(mptr + 128 + k + 1) != 0:
+               k = k + 1
+               out_b(st, load8(mptr + 128 + k))
+               k = k + 1
+            else:
+               k = k + 1
+               if sc == q:
+                  sd = 1
+      else:
+         if is_alpha(bc):
+            ts = k
+            cyc is_alnum(load8(mptr + 128 + k)):
+               k = k + 1
+            tlen = k - ts
+            if match_kw(mptr + 128 + ts, tlen, "asm") or match_kw(mptr + 128 + ts, tlen, "__asm__") or match_kw(mptr + 128 + ts, tlen, "__asm") or match_kw(mptr + 128 + ts, tlen, "__COUNTER__"):
+               if load64(st + 168) == 0:
+                  store64(st + 168, 1)
+            sub = mac_find_all(st, mptr + 128 + ts, tlen)
+            if sub != 0 and sub != mptr and load64(sub + 1024) == 0:
+               emit_obj_macro(st, sub, depth + 1)
+            else:
+               qi = 0
+               cyc qi < tlen:
+                  out_b(st, load8(mptr + 128 + ts + qi))
+                  qi = qi + 1
+         else:
+            out_b(st, bc)
+            k = k + 1
+   return 0
+
+fun emit_builtin_expect(st):
+   skip_hws(st)
+   ap = load64(st + 8)
+   nr = load64(st + 72)
+   if ap < nr and load8(load64(st + 112) + ap) == 40:
+      out_b(st, 40)
+      ap = ap + 1
+      d = 1
+      in_first = 1
+      cyc ap < nr and d > 0:
+         ch = load8(load64(st + 112) + ap)
+         if ch == 40:
+            d = d + 1
+         else:
+            if ch == 41:
+               d = d - 1
+         if d > 0:
+            if ch == 44 and d == 1:
+               in_first = 0
+            else:
+               if in_first == 1:
+                  out_b(st, ch)
+         ap = ap + 1
+      out_b(st, 41)
+      store64(st + 8, ap)
+   return 0
+
+fun is_asm_qual(p, n):
+   if match_kw(p, n, "volatile") or match_kw(p, n, "__volatile") or match_kw(p, n, "__volatile__"):
+      return 1
+   if match_kw(p, n, "inline") or match_kw(p, n, "__inline") or match_kw(p, n, "__inline__"):
+      return 1
+   if match_kw(p, n, "goto") or match_kw(p, n, "__goto__"):
+      return 1
+   return 0
+
+fun skip_asm_ws(st):
+   p = load64(st + 8)
+   n = load64(st + 72)
+   s = load64(st + 112)
+   cyc p < n and (load8(s + p) == 32 or load8(s + p) == 9 or load8(s + p) == 10 or load8(s + p) == 13):
+      p = p + 1
+   store64(st + 8, p)
+   return 0
+
+fun out_u64(st, v):
+   if v == 0:
+      out_b(st, 48)
+      return 0
+   dbuf = load64(st + 0) + 299100
+   dl = 0
+   x = v
+   cyc x > 0 and dl < 24:
+      q = x / 10
+      rem = x - q * 10
+      store8(dbuf + dl, 48 + rem)
+      dl = dl + 1
+      x = q
+   i = dl - 1
+   cyc i >= 0:
+      out_b(st, load8(dbuf + i))
+      i = i - 1
+   return 0
+
+fun is_gnuc_skip_kw(p, n):
+   if match_kw(p, n, "__extension__") or match_kw(p, n, "__restrict") or match_kw(p, n, "__restrict__"):
+      return 1
+   if match_kw(p, n, "restrict") or match_kw(p, n, "__inline") or match_kw(p, n, "__inline__"):
+      return 1
+   if match_kw(p, n, "inline") or match_kw(p, n, "register") or match_kw(p, n, "__const"):
+      return 1
+   if match_kw(p, n, "__volatile__") or match_kw(p, n, "__signed__") or match_kw(p, n, "__signed"):
+      return 1
+   return 0
+
+fun mac_hash(nptr, nlen):
+   h = 2166136261
+   i = 0
+   cyc i < nlen:
+      h = ((h ^ load8(nptr + i)) * 16777619) & 32767
+      i = i + 1
+   return h & 32767
+
+fun mac_find(st, nptr, nlen):
+   mp = load64(st + 32)
+   ht = load64(st + 136)
+   h = mac_hash(nptr, nlen)
+   probes = 0
+   cyc probes < 32768:
+      idx = load64(ht + ((h + probes) & 32767) * 8)
+      if idx == 0:
+         return 0
+      base = mp + (idx - 1) * 1024
+      if load8(base) != 0 and eq_z(base, nptr, nlen):
+         return base
+      probes = probes + 1
+   return 0
+
+
+# Read-only mmapped ACID v1 binary index lookup (O(log N) c0_tab + bsearch, zero-copy)
+fun ac_rd_u32(p):
+   return load8(p) + (load8(p + 1) << 8) + (load8(p + 2) << 16) + (load8(p + 3) << 24)
+
+fun ac_cmp_name(ep, elen, nptr, nlen):
+   ml = elen
+   if nlen < ml:
+      ml = nlen
+   i = 0
+   cyc i < ml:
+      a = load8(ep + i)
+      b = load8(nptr + i)
+      if a != b:
+         if a < b:
+            return 0 - 1
+         return 1
+      i = i + 1
+   if elen < nlen:
+      return 0 - 1
+   if elen > nlen:
+      return 1
+   return 0
+
+fun ac_find(st, nptr, nlen):
+   ap = load64(st + 96)
+   asz = load64(st + 104)
+   if ap == 0 or asz < 2068 or nlen <= 0 or nlen > 127:
+      return 0
+   c0 = load8(nptr)
+   if (c0 < 65 or c0 > 90) and c0 != 95:
+      return 0
+   ndefs = ac_rd_u32(ap + 8)
+   str_off = ac_rd_u32(ap + 12)
+   bp = ap + 20 + c0 * 8
+   bstart = ac_rd_u32(bp)
+   bcnt = ac_rd_u32(bp + 4)
+   if bcnt == 0:
+      return 0
+   lo = 0
+   hi = bcnt - 1
+   cyc lo <= hi:
+      mid = (lo + hi) >> 1
+      idx = bstart + mid
+      if idx >= ndefs:
+         return 0
+      ep = ap + 2068 + idx * 16
+      noff = ac_rd_u32(ep)
+      elen = ac_rd_u32(ep + 4)
+      if str_off + noff + elen > asz:
+         return 0
+      cv = ac_cmp_name(ap + str_off + noff, elen, nptr, nlen)
+      if cv == 0:
+         voff = ac_rd_u32(ep + 8)
+         vlen = ac_rd_u32(ep + 12)
+         if str_off + voff + vlen > asz:
+            return 0
+         if vlen > 895:
+            vlen = 895
+         slot = load64(st + 0) + 298000
+         k = 0
+         cyc k < nlen and k < 127:
+            store8(slot + k, load8(nptr + k))
+            k = k + 1
+         store8(slot + k, 0)
+         k = 0
+         cyc k < vlen:
+            store8(slot + 128 + k, load8(ap + str_off + voff + k))
+            k = k + 1
+         store8(slot + 128 + k, 0)
+         return slot
+      if cv < 0:
+         lo = mid + 1
+      else:
+         if mid == 0:
+            return 0
+         hi = mid - 1
+   return 0
+
+fun mac_find_all(st, nptr, nlen):
+   r = mac_find(st, nptr, nlen)
+   if r > 0:
+      return r
+   return ac_find(st, nptr, nlen)
+
+fun mac_set(st, nptr, nlen, vptr, vlen):
+   if nlen > 127 or vlen > 895:
+      say("PP_OVF:mac_len")
+      return 0
+   ex = mac_find(st, nptr, nlen)
+   if ex > 0:
+      copy_z(ex + 128, vptr, vlen)
+      return 0
+   mc = load64(st + 40)
+   if mc >= 16384:
+      say("PP_OVF:mac_tab")
+      return 0
+   base = load64(st + 32) + mc * 1024
+   copy_z(base, nptr, nlen)
+   copy_z(base + 128, vptr, vlen)
+   ht = load64(st + 136)
+   h = mac_hash(nptr, nlen)
+   probes = 0
+   cyc probes < 32768:
+      slot_i = (h + probes) & 32767
+      if load64(ht + slot_i * 8) == 0:
+         store64(ht + slot_i * 8, mc + 1)
+         probes = 32768
+      else:
+         probes = probes + 1
+   store64(st + 40, mc + 1)
+   return 0
+
+fun mac_del(st, nptr, nlen):
+   ex = mac_find(st, nptr, nlen)
+   if ex > 0:
+      store8(ex, 0)
+   return 0
+
+fun is_active(st):
+   sp = load64(st + 48)
+   sd = load64(st + 56)
+   if sd == 0:
+      return 1
+   return load64(sp + (sd - 1) * 8)
+
+fun push_cond(st, act):
+   sd = load64(st + 56)
+   if sd >= 64:
+      say("PP_OVF:cond_depth")
+      return 0
+   store64(load64(st + 48) + sd * 8, act)
+   store64(st + 56, sd + 1)
+   return 0
+
+fun flip_cond(st):
+   sd = load64(st + 56)
+   if sd == 0:
+      return 0
+   cur = load64(load64(st + 48) + (sd - 1) * 8)
+   parent = 1
+   if sd > 1:
+      parent = load64(load64(st + 48) + (sd - 2) * 8)
+   if parent == 1:
+      store64(load64(st + 48) + (sd - 1) * 8, 1 - cur)
+   return 0
+
+fun pop_cond(st):
+   sd = load64(st + 56)
+   if sd > 0:
+      store64(st + 56, sd - 1)
+   return 0
+
+fun skip_hws(st):
+   p = load64(st + 8)
+   n = load64(st + 72)
+   src = load64(st + 112)
+   cyc p < n and (load8(src + p) == 32 or load8(src + p) == 9):
+      p = p + 1
+   store64(st + 8, p)
+   return 0
+
+fun read_ident(st):
+   src = load64(st + 112)
+   p = load64(st + 8)
+   n = load64(st + 72)
+   s = p
+   cyc p < n and is_alnum(load8(src + p)):
+      p = p + 1
+   store64(st + 8, p)
+   store64(st + 80, s)
+   return p - s
+
+fun skip_eol(st):
+   src = load64(st + 112)
+   p = load64(st + 8)
+   n = load64(st + 72)
+   cyc p < n and load8(src + p) != 10:
+      p = p + 1
+   if p < n and load8(src + p) == 10:
+      p = p + 1
+   store64(st + 8, p)
+   return 0
+
+fun try_open_prefix(fbuf, pfx, plen, nptr, nlen):
+   if plen + nlen >= 240:
+      return 0 - 1
+   i = 0
+   cyc i < plen:
+      store8(fbuf + i, load8(pfx + i))
+      i = i + 1
+   copy_z(fbuf + plen, nptr, nlen)
+   return syscall(56, 0 - 100, fbuf, 0, 0)
+
+fun path_hash64(p, n):
+   h = 2166136261
+   i = 0
+   cyc i < n:
+      h = ((h ^ load8(p + i)) * 16777619) & 2147483647
+      i = i + 1
+   return h
+
+fun miopt_skip(st, nptr, nlen):
+   mt = load64(st + 144)
+   mc = load64(st + 152)
+   if mt == 0 or mc == 0:
+      return 0
+   ph = path_hash64(nptr, nlen)
+   i = 0
+   cyc i < mc:
+      slot = mt + i * 256
+      if load64(slot + 128) == ph and load64(slot + 144) == nlen:
+         gl = load64(slot + 136)
+         if mac_find_all(st, slot, gl) > 0:
+            return 1
+         return 0
+      i = i + 1
+   return 0
+
+fun miopt_record(st, nptr, nlen, gptr, glen):
+   mt = load64(st + 144)
+   mc = load64(st + 152)
+   if mt == 0 or mc >= 1024 or glen <= 0 or glen > 127:
+      return 0
+   ph = path_hash64(nptr, nlen)
+   slot = mt + mc * 256
+   copy_z(slot, gptr, glen)
+   store64(slot + 128, ph)
+   store64(slot + 136, glen)
+   store64(slot + 144, nlen)
+   store64(st + 152, mc + 1)
+   return 1
+
+fun skip_ws_cmts(p, sz, pos):
+   cyc pos < sz:
+      ch = load8(p + pos)
+      if ch == 32 or ch == 9 or ch == 10 or ch == 13:
+         pos = pos + 1
+      else:
+         if ch == 47 and pos + 1 < sz and load8(p + pos + 1) == 47:
+            pos = pos + 2
+            cyc pos < sz and load8(p + pos) != 10:
+               pos = pos + 1
+         else:
+            if ch == 47 and pos + 1 < sz and load8(p + pos + 1) == 42:
+               pos = pos + 2
+               cyc pos + 1 < sz and not (load8(p + pos) == 42 and load8(p + pos + 1) == 47):
+                  pos = pos + 1
+               if pos + 1 < sz:
+                  pos = pos + 2
+            else:
+               return pos
+   return pos
+
+fun detect_inc_guard(hdr_ptr, hsz, gbuf):
+   pos = skip_ws_cmts(hdr_ptr, hsz, 0)
+   if pos >= hsz or load8(hdr_ptr + pos) != 35:
+      return 0
+   pos = pos + 1
+   cyc pos < hsz and (load8(hdr_ptr + pos) == 32 or load8(hdr_ptr + pos) == 9):
+      pos = pos + 1
+   ds = pos
+   cyc pos < hsz and is_alnum(load8(hdr_ptr + pos)):
+      pos = pos + 1
+   if match_kw(hdr_ptr + ds, pos - ds, "ifndef") == 0:
+      return 0
+   cyc pos < hsz and (load8(hdr_ptr + pos) == 32 or load8(hdr_ptr + pos) == 9):
+      pos = pos + 1
+   gs = pos
+   cyc pos < hsz and is_alnum(load8(hdr_ptr + pos)):
+      pos = pos + 1
+   gl = pos - gs
+   if gl <= 0 or gl > 127 or is_alpha(load8(hdr_ptr + gs)) == 0:
+      return 0
+   copy_z(gbuf, hdr_ptr + gs, gl)
+   cyc pos < hsz and load8(hdr_ptr + pos) != 10:
+      pos = pos + 1
+   pos = skip_ws_cmts(hdr_ptr, hsz, pos)
+   if pos >= hsz or load8(hdr_ptr + pos) != 35:
+      return 0
+   pos = pos + 1
+   cyc pos < hsz and (load8(hdr_ptr + pos) == 32 or load8(hdr_ptr + pos) == 9):
+      pos = pos + 1
+   ds2 = pos
+   cyc pos < hsz and is_alnum(load8(hdr_ptr + pos)):
+      pos = pos + 1
+   if match_kw(hdr_ptr + ds2, pos - ds2, "define") == 0:
+      return 0
+   cyc pos < hsz and (load8(hdr_ptr + pos) == 32 or load8(hdr_ptr + pos) == 9):
+      pos = pos + 1
+   gs2 = pos
+   cyc pos < hsz and is_alnum(load8(hdr_ptr + pos)):
+      pos = pos + 1
+   if pos - gs2 != gl:
+      return 0
+   if eq_z(gbuf, hdr_ptr + gs2, gl) == 0:
+      return 0
+   if pos < hsz and load8(hdr_ptr + pos) == 40:
+      return 0
+   return gl
+
+fun include_file(st, fd_inc, depth, nptr, nlen):
+   inc_cnt = load64(st + 88)
+   if inc_cnt >= 512:
+      say("PP_OVF:inc_depth")
+      syscall(57, fd_inc)
+      return 0
+   if depth >= 32:
+      say("PP_OVF:inc_nest")
+      syscall(57, fd_inc)
+      return 0
+   hsz = syscall(62, fd_inc, 0, 2)
+   if hsz <= 0:
+      syscall(57, fd_inc)
+      return 0
+   hdr_ptr = syscall(222, 0, hsz, 1, 2, fd_inc, 0)
+   syscall(57, fd_inc)
+   if hdr_ptr <= 0:
+      return 0
+   gbuf = load64(st + 0) + 297728
+   gl = detect_inc_guard(hdr_ptr, hsz, gbuf)
+   if gl > 0:
+      miopt_record(st, nptr, nlen, gbuf, gl)
+   save_p = load64(st + 8)
+   save_n = load64(st + 72)
+   save_ptr = load64(st + 112)
+   store64(st + 8, 0)
+   store64(st + 72, hsz)
+   store64(st + 112, hdr_ptr)
+   store64(st + 88, inc_cnt + 1)
+   process_buf(st, depth + 1)
+   out_b(st, 10)
+   store64(st + 8, save_p)
+   store64(st + 72, save_n)
+   store64(st + 112, save_ptr)
+   syscall(215, hdr_ptr, hsz)
+   return 1
+
+fun handle_dir(st, depth):
+   src = load64(st + 112)
+   n = load64(st + 72)
+   store64(st + 8, load64(st + 8) + 1)
+   skip_hws(st)
+   dlen = read_ident(st)
+   dptr = src + load64(st + 80)
+   skip_hws(st)
+   if match_kw(dptr, dlen, "ifdef"):
+      nlen = read_ident(st)
+      nptr = src + load64(st + 80)
+      act = 0
+      if is_active(st) == 1 and mac_find_all(st, nptr, nlen) > 0:
+         act = 1
+      push_cond(st, act)
+      skip_eol(st)
+      return 0
+   if match_kw(dptr, dlen, "if"):
+      act = 0
+      ch0 = load8(src + load64(st + 8))
+      if is_active(st) == 1 and ch0 >= 49 and ch0 <= 57:
+         act = 1
+      push_cond(st, act)
+      skip_eol(st)
+      return 0
+   if match_kw(dptr, dlen, "elif"):
+      sd = load64(st + 56)
+      if sd > 0:
+         parent = 1
+         if sd > 1:
+            parent = load64(load64(st + 48) + (sd - 2) * 8)
+         cur = load64(load64(st + 48) + (sd - 1) * 8)
+         if parent == 1 and cur == 0:
+            ch0 = load8(src + load64(st + 8))
+            if ch0 >= 49 and ch0 <= 57:
+               store64(load64(st + 48) + (sd - 1) * 8, 1)
+      skip_eol(st)
+      return 0
+   if match_kw(dptr, dlen, "ifndef"):
+      nlen = read_ident(st)
+      nptr = src + load64(st + 80)
+      act = 0
+      if is_active(st) == 1 and mac_find_all(st, nptr, nlen) == 0:
+         act = 1
+      push_cond(st, act)
+      skip_eol(st)
+      return 0
+   if match_kw(dptr, dlen, "else"):
+      flip_cond(st)
+      skip_eol(st)
+      return 0
+   if match_kw(dptr, dlen, "endif"):
+      pop_cond(st)
+      skip_eol(st)
+      return 0
+   if is_active(st) == 1:
+      if match_kw(dptr, dlen, "define"):
+         nlen = read_ident(st)
+         nptr = src + load64(st + 80)
+         if load64(st + 8) < n and load8(src + load64(st + 8)) == 40:
+            store64(st + 8, load64(st + 8) + 1)
+            pbuf = load64(st + 0) + 295424
+            pl = 0
+            store8(pbuf + pl, 1)
+            pl = pl + 1
+            cyc load64(st + 8) < n and load8(src + load64(st + 8)) != 41 and load8(src + load64(st + 8)) != 10:
+               pch = load8(src + load64(st + 8))
+               if pch != 32 and pch != 9 and pl < 127:
+                  store8(pbuf + pl, pch)
+                  pl = pl + 1
+               store64(st + 8, load64(st + 8) + 1)
+            if load64(st + 8) < n and load8(src + load64(st + 8)) == 41:
+               store64(st + 8, load64(st + 8) + 1)
+            skip_hws(st)
+            store8(pbuf + pl, 2)
+            pl = pl + 1
+            bs = load64(st + 8)
+            bp = bs
+            v_over = 0
+            cyc bp < n and load8(src + bp) != 10 and load8(src + bp) != 13:
+               if load8(src + bp) == 92 and bp + 1 < n and (load8(src + bp + 1) == 10 or load8(src + bp + 1) == 13):
+                  bp = bp + 2
+                  if bp < n and load8(src + bp) == 10 and load8(src + bp - 1) == 13:
+                     bp = bp + 1
+                  if pl < 894:
+                     store8(pbuf + pl, 32)
+                     pl = pl + 1
+                  else:
+                     v_over = 1
+               else:
+                  if load8(src + bp) == 47 and bp + 1 < n and load8(src + bp + 1) == 42:
+                     bp = bp + 2
+                     cyc bp < n and not (load8(src + bp) == 42 and bp + 1 < n and load8(src + bp + 1) == 47):
+                        bp = bp + 1
+                     if bp < n:
+                        bp = bp + 2
+                     if pl < 894:
+                        store8(pbuf + pl, 32)
+                        pl = pl + 1
+                     else:
+                        v_over = 1
+                  else:
+                     if load8(src + bp) == 47 and bp + 1 < n and load8(src + bp + 1) == 47:
+                        cyc bp < n and load8(src + bp) != 10 and load8(src + bp) != 13:
+                           bp = bp + 1
+                     else:
+                        if pl < 894:
+                           store8(pbuf + pl, load8(src + bp))
+                           pl = pl + 1
+                        else:
+                           v_over = 1
+                        bp = bp + 1
+            cyc pl > 1 and (load8(pbuf + pl - 1) == 32 or load8(pbuf + pl - 1) == 9):
+               pl = pl - 1
+            if v_over == 0:
+               mac_set(st, nptr, nlen, pbuf, pl)
+            store64(st + 8, bp)
+            skip_eol(st)
+            return 0
+         skip_hws(st)
+         vs = load64(st + 8)
+         p = vs
+         pbuf = load64(st + 0) + 295424
+         pl = 0
+         v_over = 0
+         cyc p < n and load8(src + p) != 10 and load8(src + p) != 13:
+            if load8(src + p) == 92 and p + 1 < n and (load8(src + p + 1) == 10 or load8(src + p + 1) == 13):
+               p = p + 2
+               if p < n and load8(src + p) == 10 and load8(src + p - 1) == 13:
+                  p = p + 1
+               if pl < 894:
+                  store8(pbuf + pl, 32)
+                  pl = pl + 1
+               else:
+                  v_over = 1
+            else:
+               if load8(src + p) == 47 and p + 1 < n and load8(src + p + 1) == 42:
+                  p = p + 2
+                  cyc p < n and not (load8(src + p) == 42 and p + 1 < n and load8(src + p + 1) == 47):
+                     p = p + 1
+                  if p < n:
+                     p = p + 2
+                  if pl < 894:
+                     store8(pbuf + pl, 32)
+                     pl = pl + 1
+                  else:
+                     v_over = 1
+               else:
+                  if load8(src + p) == 47 and p + 1 < n and load8(src + p + 1) == 47:
+                     cyc p < n and load8(src + p) != 10 and load8(src + p) != 13:
+                        p = p + 1
+                  else:
+                     if pl < 894:
+                        store8(pbuf + pl, load8(src + p))
+                        pl = pl + 1
+                     else:
+                        v_over = 1
+                     p = p + 1
+         cyc pl > 0 and (load8(pbuf + pl - 1) == 32 or load8(pbuf + pl - 1) == 9):
+            pl = pl - 1
+         if v_over == 0:
+            mac_set(st, nptr, nlen, pbuf, pl)
+         store64(st + 8, p)
+         skip_eol(st)
+         return 0
+      if match_kw(dptr, dlen, "undef"):
+         nlen = read_ident(st)
+         nptr = src + load64(st + 80)
+         mac_del(st, nptr, nlen)
+         skip_eol(st)
+         return 0
+      if match_kw(dptr, dlen, "include"):
+         fbuf = load64(st + 0) + 297472
+         if load8(src + load64(st + 8)) == 34:
+            store64(st + 8, load64(st + 8) + 1)
+            fs = load64(st + 8)
+            fp = fs
+            cyc fp < n and load8(src + fp) != 34 and load8(src + fp) != 10:
+               fp = fp + 1
+            flen = fp - fs
+            if flen > 0 and flen < 200:
+               if miopt_skip(st, src + fs, flen) == 1:
+                  skip_eol(st)
+                  return 0
+               fd_inc = try_open_prefix(fbuf, "", 0, src + fs, flen)
+               if fd_inc < 0:
+                  fd_inc = try_open_prefix(fbuf, "include/", 8, src + fs, flen)
+               if fd_inc >= 0:
+                  skip_eol(st)
+                  include_file(st, fd_inc, depth, src + fs, flen)
+                  return 0
+         else:
+            if load8(src + load64(st + 8)) == 60:
+               store64(st + 8, load64(st + 8) + 1)
+               fs = load64(st + 8)
+               fp = fs
+               cyc fp < n and load8(src + fp) != 62 and load8(src + fp) != 10:
+                  fp = fp + 1
+               flen = fp - fs
+               if flen > 0 and flen < 200:
+                  if miopt_skip(st, src + fs, flen) == 1:
+                     skip_eol(st)
+                     return 0
+                  fd_inc = try_open_prefix(fbuf, "sysinc/", 7, src + fs, flen)
+                  if fd_inc < 0:
+                     fd_inc = try_open_prefix(fbuf, "arch/arm64/include/generated/", 29, src + fs, flen)
+                  if fd_inc < 0:
+                     fd_inc = try_open_prefix(fbuf, "include/generated/", 18, src + fs, flen)
+                  if fd_inc < 0:
+                     fd_inc = try_open_prefix(fbuf, "include/", 8, src + fs, flen)
+                  if fd_inc < 0:
+                     fd_inc = try_open_prefix(fbuf, "arch/arm64/include/", 19, src + fs, flen)
+                  if fd_inc < 0:
+                     fd_inc = try_open_prefix(fbuf, "include/uapi/", 13, src + fs, flen)
+                  if fd_inc < 0:
+                     fd_inc = try_open_prefix(fbuf, "arch/arm64/include/uapi/", 24, src + fs, flen)
+                  if fd_inc < 0:
+                     fd_inc = try_open_prefix(fbuf, "", 0, src + fs, flen)
+                  if fd_inc >= 0:
+                     skip_eol(st)
+                     include_file(st, fd_inc, depth, src + fs, flen)
+                     return 0
+         skip_eol(st)
+         return 0
+   skip_eol(st)
+   return 0
+
+fun process_buf(st, depth):
+   in_ptr = load64(st + 112)
+   cyc load64(st + 8) < load64(st + 72) and load64(st + 64) == 0:
+      nread = load64(st + 72)
+      p = load64(st + 8)
+      c = load8(in_ptr + p)
+      c1 = 0
+      if p + 1 < nread:
+         c1 = load8(in_ptr + p + 1)
+      if c == 35:
+         handle_dir(st, depth)
+      else:
+         if c == 47 and c1 == 47:
+            skip_eol(st)
+            if is_active(st) == 1:
+               out_b(st, 10)
+         else:
+            if c == 47 and c1 == 42:
+               p = p + 2
+               cyc p < nread and not (load8(in_ptr + p) == 42 and load8(in_ptr + p + 1) == 47):
+                  p = p + 1
+               if p < nread:
+                  p = p + 2
+               store64(st + 8, p)
+            else:
+               if is_active(st) == 0:
+                  store64(st + 8, p + 1)
+               else:
+                  if is_alpha(c):
+                     ilen = read_ident(st)
+                     iptr = in_ptr + load64(st + 80)
+                     mptr = 0
+                     if load64(st + 168) != 2:
+                        mptr = mac_find_all(st, iptr, ilen)
+                     if mptr > 0:
+                        if load8(mptr + 128) == 1:
+                           skip_hws(st)
+                           if load64(st + 8) < nread and load8(in_ptr + load64(st + 8)) == 40:
+                              store64(st + 8, load64(st + 8) + 1)
+                              abuf = load64(st + 0) + 296448
+                              an = 0
+                              ac = 0
+                              pdepth = 1
+                              ap = load64(st + 8)
+                              cyc ap < nread and pdepth > 0:
+                                 ach = load8(in_ptr + ap)
+                                 if ach == 40:
+                                    pdepth = pdepth + 1
+                                 else:
+                                    if ach == 41:
+                                       pdepth = pdepth - 1
+                                 if pdepth > 0:
+                                    if ach == 44 and pdepth == 1:
+                                       if ac < 16:
+                                          if an > 0 and load8(abuf + ac * 64 + an - 1) == 32:
+                                             an = an - 1
+                                          store8(abuf + ac * 64 + an, 0)
+                                       ac = ac + 1
+                                       an = 0
+                                    else:
+                                       if ach == 32 or ach == 9 or ach == 10 or ach == 13:
+                                          if an > 0 and an < 63 and ac < 16 and load8(abuf + ac * 64 + an - 1) != 32:
+                                             store8(abuf + ac * 64 + an, 32)
+                                             an = an + 1
+                                       else:
+                                          if an < 63 and ac < 16:
+                                             store8(abuf + ac * 64 + an, ach)
+                                             an = an + 1
+                                 ap = ap + 1
+                              if ac < 16:
+                                 if an > 0 and load8(abuf + ac * 64 + an - 1) == 32:
+                                    an = an - 1
+                                 store8(abuf + ac * 64 + an, 0)
+                              store64(st + 8, ap)
+                              bi = 1
+                              cyc load8(mptr + 128 + bi) != 2 and load8(mptr + 128 + bi) != 0:
+                                 bi = bi + 1
+                              if load8(mptr + 128 + bi) == 2:
+                                 bi = bi + 1
+                              cyc load8(mptr + 128 + bi) != 0:
+                                 bc = load8(mptr + 128 + bi)
+                                 if bc == 35 and load8(mptr + 128 + bi + 1) == 35:
+                                    olen_p = load64(st + 24)
+                                    ob_p = load64(st + 16)
+                                    cyc olen_p > 0 and (load8(ob_p + olen_p - 1) == 32 or load8(ob_p + olen_p - 1) == 9):
+                                       olen_p = olen_p - 1
+                                    store64(st + 24, olen_p)
+                                    bi = bi + 2
+                                    cyc load8(mptr + 128 + bi) == 32 or load8(mptr + 128 + bi) == 9:
+                                       bi = bi + 1
+                                 else:
+                                    if is_alpha(bc):
+                                       ts = bi
+                                       cyc is_alnum(load8(mptr + 128 + bi)):
+                                          bi = bi + 1
+                                       tlen = bi - ts
+                                       pi = 1
+                                       pidx = 0
+                                       matched = 0
+                                       cyc load8(mptr + 128 + pi) != 2 and load8(mptr + 128 + pi) != 0 and matched == 0:
+                                          ps = pi
+                                          cyc load8(mptr + 128 + pi) != 44 and load8(mptr + 128 + pi) != 2 and load8(mptr + 128 + pi) != 0:
+                                             pi = pi + 1
+                                          plen = pi - ps
+                                          if plen == tlen:
+                                             eqp = 1
+                                             qi = 0
+                                             cyc qi < plen and eqp == 1:
+                                                if load8(mptr + 128 + ps + qi) != load8(mptr + 128 + ts + qi):
+                                                   eqp = 0
+                                                qi = qi + 1
+                                             if eqp == 1:
+                                                if pidx <= ac and pidx < 16:
+                                                   ai = 0
+                                                   cyc load8(abuf + pidx * 64 + ai) != 0:
+                                                      out_b(st, load8(abuf + pidx * 64 + ai))
+                                                      ai = ai + 1
+                                                matched = 1
+                                          if load8(mptr + 128 + pi) == 44:
+                                             pi = pi + 1
+                                             pidx = pidx + 1
+                                       if matched == 0 and match_kw(mptr + 128 + ts, tlen, "__VA_ARGS__"):
+                                          vi = 1
+                                          vidx = 0
+                                          vfound = 0
+                                          cyc load8(mptr + 128 + vi) != 2 and load8(mptr + 128 + vi) != 0 and vfound == 0:
+                                             vps = vi
+                                             cyc load8(mptr + 128 + vi) != 44 and load8(mptr + 128 + vi) != 2 and load8(mptr + 128 + vi) != 0:
+                                                vi = vi + 1
+                                             if vi - vps == 3 and load8(mptr + 128 + vps) == 46 and load8(mptr + 128 + vps + 1) == 46 and load8(mptr + 128 + vps + 2) == 46:
+                                                vfound = 1
+                                             else:
+                                                if load8(mptr + 128 + vi) == 44:
+                                                   vi = vi + 1
+                                                   vidx = vidx + 1
+                                          if vfound == 1:
+                                             vj = vidx
+                                             cyc vj <= ac and vj < 16:
+                                                if vj > vidx:
+                                                   out_b(st, 44)
+                                                ai = 0
+                                                cyc load8(abuf + vj * 64 + ai) != 0:
+                                                   out_b(st, load8(abuf + vj * 64 + ai))
+                                                   ai = ai + 1
+                                                vj = vj + 1
+                                             matched = 1
+                                       if matched == 0:
+                                          if match_kw(mptr + 128 + ts, tlen, "asm") or match_kw(mptr + 128 + ts, tlen, "__asm__") or match_kw(mptr + 128 + ts, tlen, "__asm") or match_kw(mptr + 128 + ts, tlen, "__COUNTER__"):
+                                             if load64(st + 168) == 0:
+                                                store64(st + 168, 1)
+                                          qi = 0
+                                          cyc qi < tlen:
+                                             out_b(st, load8(mptr + 128 + ts + qi))
+                                             qi = qi + 1
+                                    else:
+                                       out_b(st, bc)
+                                       bi = bi + 1
+                        else:
+                           emit_obj_macro(st, mptr, 0)
+                     else:
+                        if match_kw(iptr, ilen, "__attribute__") or match_kw(iptr, ilen, "__attribute"):
+                           skip_paren_group(st)
+                        else:
+                           if match_kw(iptr, ilen, "__builtin_expect"):
+                              emit_builtin_expect(st)
+                           else:
+                              if is_gnuc_skip_kw(iptr, ilen) == 1:
+                                 out_b(st, 32)
+                              else:
+                                 if match_kw(iptr, ilen, "__COUNTER__"):
+                                    cv = load64(st + 160)
+                                    out_u64(st, cv)
+                                    store64(st + 160, cv + 1)
+                                 else:
+                                    if match_kw(iptr, ilen, "__asm__") or match_kw(iptr, ilen, "__asm") or match_kw(iptr, ilen, "asm"):
+                                       aq_done = 0
+                                       cyc aq_done == 0:
+                                          skip_asm_ws(st)
+                                          ap2 = load64(st + 8)
+                                          if ap2 < nread and is_alpha(load8(in_ptr + ap2)):
+                                             qs = ap2
+                                             wl = read_ident(st)
+                                             if is_asm_qual(in_ptr + qs, wl) == 0:
+                                                store64(st + 8, qs)
+                                                aq_done = 1
+                                          else:
+                                             aq_done = 1
+                                       skip_asm_ws(st)
+                                       skip_paren_group(st)
+                                    else:
+                                       k = 0
+                                       cyc k < ilen:
+                                          out_b(st, load8(iptr + k))
+                                          k = k + 1
+                  else:
+                     if is_digit(c):
+                        np = p
+                        cyc np < nread and is_hex_ch(load8(in_ptr + np)):
+                           out_b(st, load8(in_ptr + np))
+                           np = np + 1
+                        cyc np < nread and (load8(in_ptr + np) == 85 or load8(in_ptr + np) == 117 or load8(in_ptr + np) == 76 or load8(in_ptr + np) == 108):
+                           np = np + 1
+                        store64(st + 8, np)
+                     else:
+                        if c == 34 or c == 39:
+                           q = c
+                           out_b(st, c)
+                           sp = p + 1
+                           sdone = 0
+                           cyc sp < nread and sdone == 0:
+                              sc = load8(in_ptr + sp)
+                              if sc == 92 and sp + 1 < nread:
+                                 nc = load8(in_ptr + sp + 1)
+                                 if nc == 10 or nc == 13:
+                                    sp = sp + 2
+                                    if nc == 13 and sp < nread and load8(in_ptr + sp) == 10:
+                                       sp = sp + 1
+                                 else:
+                                    out_b(st, sc)
+                                    out_b(st, nc)
+                                    sp = sp + 2
+                              else:
+                                 out_b(st, sc)
+                                 sp = sp + 1
+                                 if sc == q:
+                                    sdone = 1
+                           store64(st + 8, sp)
+                        else:
+                           if c == 92 and (c1 == 10 or c1 == 13):
+                              np2 = p + 2
+                              if np2 < nread and load8(in_ptr + np2) == 10 and c1 == 13:
+                                 np2 = np2 + 1
+                              store64(st + 8, np2)
+                           else:
+                              out_b(st, c)
+                              store64(st + 8, p + 1)
+   return 0
+
+arena = syscall(222, 0, 327680, 3, 34, 0 - 1, 0)
+if arena <= 0:
+   return 1
+st = arena + 213504
+store64(st + 0, arena)
+store64(st + 8, 0)
+store64(st + 16, arena + 98304)
+store64(st + 24, 0)
+mac_ptr = syscall(222, 0, 16781312, 3, 34, 0 - 1, 0)
+if mac_ptr <= 0:
+   syscall(215, arena, 327680)
+   return 1
+ht_ptr = syscall(222, 0, 262144, 3, 34, 0 - 1, 0)
+if ht_ptr <= 0:
+   syscall(215, mac_ptr, 16781312)
+   syscall(215, arena, 327680)
+   return 1
+mi_ptr = syscall(222, 0, 262144, 3, 34, 0 - 1, 0)
+if mi_ptr <= 0:
+   syscall(215, ht_ptr, 262144)
+   syscall(215, mac_ptr, 16781312)
+   syscall(215, arena, 327680)
+   return 1
+store64(st + 32, mac_ptr)
+store64(st + 136, ht_ptr)
+store64(st + 144, mi_ptr)
+store64(st + 152, 0)
+store64(st + 160, 0)
+store64(st + 168, 0)
+store64(st + 40, 0)
+store64(st + 48, arena + 212992)
+store64(st + 56, 0)
+store64(st + 64, 0)
+store64(st + 72, 0)
+store64(st + 80, 0)
+store64(st + 88, 0)
+store64(st + 96, 0)
+store64(st + 104, 0)
+store64(st + 112, arena)
+store64(st + 120, 0 - 1)
+store64(st + 128, 0)
+
+fd_ac = syscall(56, 0 - 100, "autoconf_idx.bin", 0, 0)
+if fd_ac >= 0:
+   ac_sz = syscall(62, fd_ac, 0, 2)
+   if ac_sz >= 2068:
+      ac_ptr = syscall(222, 0, ac_sz, 1, 2, fd_ac, 0)
+      if ac_ptr > 0 and ac_rd_u32(ac_ptr) == 1145652033 and ac_rd_u32(ac_ptr + 4) == 1:
+         ac_n = ac_rd_u32(ac_ptr + 8)
+         ac_so = ac_rd_u32(ac_ptr + 12)
+         if 2068 + ac_n * 16 <= ac_so and ac_so <= ac_sz:
+            store64(st + 96, ac_ptr)
+            store64(st + 104, ac_sz)
+         else:
+            syscall(215, ac_ptr, ac_sz)
+      else:
+         if ac_ptr > 0:
+            syscall(215, ac_ptr, ac_sz)
+   syscall(57, fd_ac)
+
+fd_in = syscall(56, 0 - 100, "in.c", 0, 0)
+if fd_in < 0:
+   return 2
+in_sz = syscall(62, fd_in, 0, 2)
+if in_sz < 0:
+   syscall(57, fd_in)
+   return 3
+in_ptr = arena
+in_mmap_sz = 0
+if in_sz == 0:
+   store8(arena, 0)
+   nread = 0
+else:
+   if in_sz <= 81920:
+      syscall(62, fd_in, 0, 0)
+      nread = syscall(63, fd_in, arena, in_sz)
+      if nread < 0:
+         syscall(57, fd_in)
+         return 3
+      store8(arena + nread, 0)
+      in_ptr = arena
+   else:
+      in_ptr = syscall(222, 0, in_sz, 1, 2, fd_in, 0)
+      if in_ptr <= 0:
+         syscall(57, fd_in)
+         return 3
+      nread = in_sz
+      in_mmap_sz = in_sz
+syscall(57, fd_in)
+store64(st + 112, in_ptr)
+store64(st + 72, nread)
+
+fd_out = syscall(56, 0 - 100, "stage_a.i.part", 577, 420)
+if fd_out < 0:
+   if in_mmap_sz > 0:
+      syscall(215, in_ptr, in_mmap_sz)
+   return 5
+store64(st + 120, fd_out)
+mac_set(st, "NULL", 4, "0", 1)
+mac_set(st, "true", 4, "1", 1)
+mac_set(st, "false", 5, "0", 1)
+mac_set(st, "EINVAL", 6, "22", 2)
+mac_set(st, "ENOMEM", 6, "12", 2)
+mac_set(st, "ENOENT", 6, "2", 1)
+mac_set(st, "EAGAIN", 6, "11", 2)
+mac_set(st, "EFAULT", 6, "14", 2)
+mac_set(st, "ERANGE", 6, "34", 2)
+mac_set(st, "EIO", 3, "5", 1)
+mac_set(st, "EPERM", 5, "1", 1)
+mac_set(st, "EACCES", 6, "13", 2)
+mac_set(st, "EBUSY", 5, "16", 2)
+mac_set(st, "__aarch64__", 11, "1", 1)
+mac_set(st, "__arm64__", 9, "1", 1)
+mac_set(st, "__LP64__", 8, "1", 1)
+mac_set(st, "__SIZEOF_POINTER__", 18, "8", 1)
+mac_set(st, "CONFIG_ARM64", 12, "1", 1)
+mac_set(st, "CONFIG_64BIT", 12, "1", 1)
+
+process_buf(st, 0)
+out_flush(st)
+fd_out = load64(st + 120)
+if fd_out >= 0:
+   syscall(57, fd_out)
+if load64(st + 64) != 0:
+   if in_mmap_sz > 0:
+      syscall(215, in_ptr, in_mmap_sz)
+   return 4
+if load64(st + 168) == 1:
+   fd_r = syscall(56, 0 - 100, "stage_a.i.part", 0, 0)
+   if fd_r >= 0:
+      r_sz = syscall(62, fd_r, 0, 2)
+      if r_sz > 0:
+         r_ptr = syscall(222, 0, r_sz, 1, 2, fd_r, 0)
+         syscall(57, fd_r)
+         if r_ptr > 0:
+            fd_o2 = syscall(56, 0 - 100, "stage_a.i.part2", 577, 420)
+            if fd_o2 >= 0:
+               store64(st + 8, 0)
+               store64(st + 24, 0)
+               store64(st + 56, 0)
+               store64(st + 72, r_sz)
+               store64(st + 112, r_ptr)
+               store64(st + 120, fd_o2)
+               store64(st + 168, 2)
+               process_buf(st, 0)
+               out_flush(st)
+               syscall(57, fd_o2)
+               syscall(215, r_ptr, r_sz)
+               syscall(38, 0 - 100, "stage_a.i.part2", 0 - 100, "stage_a.i.part")
+            else:
+               syscall(215, r_ptr, r_sz)
+      else:
+         syscall(57, fd_r)
+rc = syscall(38, 0 - 100, "stage_a.i.part", 0 - 100, "stage_a.i")
+if rc < 0:
+   if in_mmap_sz > 0:
+      syscall(215, in_ptr, in_mmap_sz)
+   return 7
+
+if in_mmap_sz > 0:
+   syscall(215, in_ptr, in_mmap_sz)
+if load64(st + 96) != 0:
+   syscall(215, load64(st + 96), load64(st + 104))
+syscall(215, load64(st + 144), 262144)
+syscall(215, load64(st + 136), 262144)
+syscall(215, load64(st + 32), 16781312)
+syscall(215, arena, 327680)
+say("P-Roar Part A V80.1 ARM64+rescan+asm+ctr OK")
+return 0
