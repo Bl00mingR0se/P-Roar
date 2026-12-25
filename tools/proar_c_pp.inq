@@ -392,7 +392,114 @@ fun try_open_prefix(fbuf, pfx, plen, nptr, nlen):
    copy_z(fbuf + plen, nptr, nlen)
    return syscall(56, 0 - 100, fbuf, 0, 0)
 
-fun include_file(st, fd_inc, depth):
+fun path_hash64(p, n):
+   h = 2166136261
+   i = 0
+   cyc i < n:
+      h = ((h ^ load8(p + i)) * 16777619) & 2147483647
+      i = i + 1
+   return h
+
+fun miopt_skip(st, nptr, nlen):
+   mt = load64(st + 144)
+   mc = load64(st + 152)
+   if mt == 0 or mc == 0:
+      return 0
+   ph = path_hash64(nptr, nlen)
+   i = 0
+   cyc i < mc:
+      slot = mt + i * 256
+      if load64(slot + 128) == ph and load64(slot + 144) == nlen:
+         gl = load64(slot + 136)
+         if mac_find_all(st, slot, gl) > 0:
+            return 1
+         return 0
+      i = i + 1
+   return 0
+
+fun miopt_record(st, nptr, nlen, gptr, glen):
+   mt = load64(st + 144)
+   mc = load64(st + 152)
+   if mt == 0 or mc >= 1024 or glen <= 0 or glen > 127:
+      return 0
+   ph = path_hash64(nptr, nlen)
+   slot = mt + mc * 256
+   copy_z(slot, gptr, glen)
+   store64(slot + 128, ph)
+   store64(slot + 136, glen)
+   store64(slot + 144, nlen)
+   store64(st + 152, mc + 1)
+   return 1
+
+fun skip_ws_cmts(p, sz, pos):
+   cyc pos < sz:
+      ch = load8(p + pos)
+      if ch == 32 or ch == 9 or ch == 10 or ch == 13:
+         pos = pos + 1
+      else:
+         if ch == 47 and pos + 1 < sz and load8(p + pos + 1) == 47:
+            pos = pos + 2
+            cyc pos < sz and load8(p + pos) != 10:
+               pos = pos + 1
+         else:
+            if ch == 47 and pos + 1 < sz and load8(p + pos + 1) == 42:
+               pos = pos + 2
+               cyc pos + 1 < sz and not (load8(p + pos) == 42 and load8(p + pos + 1) == 47):
+                  pos = pos + 1
+               if pos + 1 < sz:
+                  pos = pos + 2
+            else:
+               return pos
+   return pos
+
+fun detect_inc_guard(hdr_ptr, hsz, gbuf):
+   pos = skip_ws_cmts(hdr_ptr, hsz, 0)
+   if pos >= hsz or load8(hdr_ptr + pos) != 35:
+      return 0
+   pos = pos + 1
+   cyc pos < hsz and (load8(hdr_ptr + pos) == 32 or load8(hdr_ptr + pos) == 9):
+      pos = pos + 1
+   ds = pos
+   cyc pos < hsz and is_alnum(load8(hdr_ptr + pos)):
+      pos = pos + 1
+   if match_kw(hdr_ptr + ds, pos - ds, "ifndef") == 0:
+      return 0
+   cyc pos < hsz and (load8(hdr_ptr + pos) == 32 or load8(hdr_ptr + pos) == 9):
+      pos = pos + 1
+   gs = pos
+   cyc pos < hsz and is_alnum(load8(hdr_ptr + pos)):
+      pos = pos + 1
+   gl = pos - gs
+   if gl <= 0 or gl > 127 or is_alpha(load8(hdr_ptr + gs)) == 0:
+      return 0
+   copy_z(gbuf, hdr_ptr + gs, gl)
+   cyc pos < hsz and load8(hdr_ptr + pos) != 10:
+      pos = pos + 1
+   pos = skip_ws_cmts(hdr_ptr, hsz, pos)
+   if pos >= hsz or load8(hdr_ptr + pos) != 35:
+      return 0
+   pos = pos + 1
+   cyc pos < hsz and (load8(hdr_ptr + pos) == 32 or load8(hdr_ptr + pos) == 9):
+      pos = pos + 1
+   ds2 = pos
+   cyc pos < hsz and is_alnum(load8(hdr_ptr + pos)):
+      pos = pos + 1
+   if match_kw(hdr_ptr + ds2, pos - ds2, "define") == 0:
+      return 0
+   cyc pos < hsz and (load8(hdr_ptr + pos) == 32 or load8(hdr_ptr + pos) == 9):
+      pos = pos + 1
+   gs2 = pos
+   cyc pos < hsz and is_alnum(load8(hdr_ptr + pos)):
+      pos = pos + 1
+   if pos - gs2 != gl:
+      return 0
+   if eq_z(gbuf, hdr_ptr + gs2, gl) == 0:
+      return 0
+   if pos < hsz and load8(hdr_ptr + pos) == 40:
+      return 0
+   return gl
+
+fun include_file(st, fd_inc, depth, nptr, nlen):
    inc_cnt = load64(st + 88)
    if inc_cnt >= 512:
       say("PP_OVF:inc_depth")
@@ -410,6 +517,10 @@ fun include_file(st, fd_inc, depth):
    syscall(57, fd_inc)
    if hdr_ptr <= 0:
       return 0
+   gbuf = load64(st + 0) + 297728
+   gl = detect_inc_guard(hdr_ptr, hsz, gbuf)
+   if gl > 0:
+      miopt_record(st, nptr, nlen, gbuf, gl)
    save_p = load64(st + 8)
    save_n = load64(st + 72)
    save_ptr = load64(st + 112)
@@ -606,12 +717,15 @@ fun handle_dir(st, depth):
                fp = fp + 1
             flen = fp - fs
             if flen > 0 and flen < 200:
+               if miopt_skip(st, src + fs, flen) == 1:
+                  skip_eol(st)
+                  return 0
                fd_inc = try_open_prefix(fbuf, "", 0, src + fs, flen)
                if fd_inc < 0:
                   fd_inc = try_open_prefix(fbuf, "include/", 8, src + fs, flen)
                if fd_inc >= 0:
                   skip_eol(st)
-                  include_file(st, fd_inc, depth)
+                  include_file(st, fd_inc, depth, src + fs, flen)
                   return 0
          else:
             if load8(src + load64(st + 8)) == 60:
@@ -622,6 +736,9 @@ fun handle_dir(st, depth):
                   fp = fp + 1
                flen = fp - fs
                if flen > 0 and flen < 200:
+                  if miopt_skip(st, src + fs, flen) == 1:
+                     skip_eol(st)
+                     return 0
                   fd_inc = try_open_prefix(fbuf, "sysinc/", 7, src + fs, flen)
                   if fd_inc < 0:
                      fd_inc = try_open_prefix(fbuf, "include/", 8, src + fs, flen)
@@ -635,7 +752,7 @@ fun handle_dir(st, depth):
                      fd_inc = try_open_prefix(fbuf, "", 0, src + fs, flen)
                   if fd_inc >= 0:
                      skip_eol(st)
-                     include_file(st, fd_inc, depth)
+                     include_file(st, fd_inc, depth, src + fs, flen)
                      return 0
          skip_eol(st)
          return 0
@@ -879,8 +996,16 @@ if ht_ptr <= 0:
    syscall(215, mac_ptr, 16781312)
    syscall(215, arena, 327680)
    return 1
+mi_ptr = syscall(222, 0, 262144, 3, 34, 0 - 1, 0)
+if mi_ptr <= 0:
+   syscall(215, ht_ptr, 262144)
+   syscall(215, mac_ptr, 16781312)
+   syscall(215, arena, 327680)
+   return 1
 store64(st + 32, mac_ptr)
 store64(st + 136, ht_ptr)
+store64(st + 144, mi_ptr)
+store64(st + 152, 0)
 store64(st + 40, 0)
 store64(st + 48, arena + 212992)
 store64(st + 56, 0)
@@ -989,8 +1114,9 @@ if in_mmap_sz > 0:
    syscall(215, in_ptr, in_mmap_sz)
 if load64(st + 96) != 0:
    syscall(215, load64(st + 96), load64(st + 104))
+syscall(215, load64(st + 144), 262144)
 syscall(215, load64(st + 136), 262144)
 syscall(215, load64(st + 32), 16781312)
 syscall(215, arena, 327680)
-say("P-Roar Part A V78 ARM64+mmap16k+hash OK")
+say("P-Roar Part A V79.1 ARM64+mmap16k+hash+miopt OK")
 return 0
