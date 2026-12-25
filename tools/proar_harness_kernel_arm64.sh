@@ -395,6 +395,72 @@ MAX_CC_MS=0
 PEAK_PP_RSS=0
 PEAK_CC_RSS=0
 
+# === P-Roar Order of Operations: Route A (symlink+verify) || Route B (config) -> AND barrier -> Lane C warm-up ===
+RA_OK="$RUN/.route_a.ok"
+RB_OK="$RUN/.route_b.ok"
+rm -f "$RA_OK" "$RB_OK"
+
+(
+  # Route A: link kernel trees into $RUN and verify every symlink resolves (non-dangling)
+  mkdir -p "$SRC/include/generated" "$SRC/arch/arm64/include/generated/asm"
+  LINK_FAIL=0
+  for d in include arch init lib kernel mm fs drivers ipc scripts crypto security net block sound; do
+    if [ -d "$SRC/$d" ]; then
+      ln -sfn "$SRC/$d" "$RUN/$d"
+      if [ ! -L "$RUN/$d" ] || [ ! -d "$RUN/$d" ]; then
+        echo "[ROUTE A] FAIL: broken symlink $RUN/$d -> $SRC/$d"
+        LINK_FAIL=1
+      fi
+    fi
+  done
+  if [ "$LINK_FAIL" -eq 0 ] && [ -d "$RUN/include" ] && [ -d "$RUN/arch/arm64/include" ]; then
+    echo "OK" > "$RA_OK"
+    echo "[ROUTE A] READY: symlinks verified in $RUN"
+  else
+    echo "[ROUTE A] FAIL"
+  fi
+) &
+PID_A=$!
+
+(
+  # Route B: confirm 64-bit target + std prefix ready
+  if [ -s "$ARM64_PREFIX" ] && grep -q 'CONFIG_ARM64 1' "$ARM64_PREFIX" && grep -q 'CONFIG_64BIT 1' "$ARM64_PREFIX"; then
+    echo "OK" > "$RB_OK"
+    echo "[ROUTE B] READY: config prefix ready ($(wc -c < "$ARM64_PREFIX")B)"
+  else
+    echo "[ROUTE B] FAIL: missing/invalid $ARM64_PREFIX"
+  fi
+) &
+PID_B=$!
+
+wait "$PID_A" "$PID_B"
+if [ ! -f "$RA_OK" ] || [ ! -f "$RB_OK" ]; then
+  echo "[BARRIER] ABORT: Route A and Route B must both signal READY"
+  exit 2
+fi
+echo "[BARRIER] AND-gate PASS -> Ninja warm-up"
+
+# Lane C warm-up: verify or generate cpucap-defs.h and sysreg-defs.h
+for pair in "proar_gen_cpucaps-arm64:arch/arm64/include/generated/asm/cpucap-defs.h" "proar_gen_sysreg-arm64:arch/arm64/include/generated/asm/sysreg-defs.h"; do
+  GEN_EXE="${pair%%:*}"
+  OUT_HDR="${pair#*:}"
+  if [ ! -s "$SRC/$OUT_HDR" ] && [ -x "$BIN_DIR/$GEN_EXE" ]; then
+    echo "[WARMUP] Generating $OUT_HDR via $GEN_EXE..."
+    (cd "$SRC" && "$BIN_DIR/$GEN_EXE") || echo "[WARMUP] WARN: $GEN_EXE failed"
+  fi
+  if [ -s "$SRC/$OUT_HDR" ]; then
+    echo "[WARMUP] $OUT_HDR OK ($(grep -c '^#define ' "$SRC/$OUT_HDR") #defines)"
+  else
+    echo "[WARMUP] WARN: $OUT_HDR missing"
+  fi
+done
+
+if [ -d "$SRC/firmware" ]; then
+  echo "[FIRMWARE] present ($(find "$SRC/firmware" -type f | wc -l) files)"
+else
+  echo "[FIRMWARE] none in $SRC/firmware"
+fi
+
 if [ "$HCACHE" = "1" ] && command -v python3 >/dev/null 2>&1; then
   HCACHE_PY="$(dirname "$0")/proar_hcache.py"
   if [ -f "$TOOLS_DIR/update_kernel_def.py" ]; then
@@ -434,7 +500,9 @@ HC_EOF
     chmod +x "$HC_WRAP"
     NINJA_BIN="${NINJA_BIN:-}"
     if [ -z "$NINJA_BIN" ]; then
-      if [ -n "${CC_BIN:-}" ] && [ -x "$(dirname "$CC_BIN")/proar_ninja-arm64" ]; then
+      if [ -x "$BIN_DIR/proar_ninja-arm64" ]; then
+        NINJA_BIN="$BIN_DIR/proar_ninja-arm64"
+      elif [ -n "${CC_BIN:-}" ] && [ -x "$(dirname "$CC_BIN")/proar_ninja-arm64" ]; then
         NINJA_BIN="$(dirname "$CC_BIN")/proar_ninja-arm64"
       elif [ -x "$HOME/proar_kern_full/proar_ninja-arm64" ]; then
         NINJA_BIN="$HOME/proar_kern_full/proar_ninja-arm64"
