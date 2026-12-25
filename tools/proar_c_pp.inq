@@ -367,6 +367,49 @@ fun emit_slice_prescan(st, ptr, n, depth):
             i = i + 1
    return 0
 
+fun prescan_arg_fixed(st, aptr, alen):
+   if alen <= 0 or alen > 4096:
+      emit_slice_prescan(st, aptr, alen, 0)
+      return 0
+   orig_buf = load64(st + 16)
+   orig_len = load64(st + 24)
+   pbuf0 = load64(st + 0) + 33882112 + 8192
+   pbuf1 = load64(st + 0) + 33882112 + 106496
+   cur_ptr = aptr
+   cur_len = alen
+   pass = 0
+   done = 0
+   cyc pass < 5 and done == 0:
+      store64(st + 16, pbuf1)
+      store64(st + 24, 0)
+      emit_slice_prescan(st, cur_ptr, cur_len, 0)
+      nlen = load64(st + 24)
+      same = 0
+      if nlen == cur_len:
+         same = 1
+         si = 0
+         cyc si < nlen and same == 1:
+            if load8(pbuf1 + si) != load8(cur_ptr + si):
+               same = 0
+            si = si + 1
+      if same == 1 or nlen >= 90000:
+         done = 1
+      else:
+         ci = 0
+         cyc ci < nlen:
+            store8(pbuf0 + ci, load8(pbuf1 + ci))
+            ci = ci + 1
+         cur_ptr = pbuf0
+         cur_len = nlen
+         pass = pass + 1
+   store64(st + 16, orig_buf)
+   store64(st + 24, orig_len)
+   ei = 0
+   cyc ei < cur_len:
+      out_b(st, load8(cur_ptr + ei))
+      ei = ei + 1
+   return 0
+
 fun emit_builtin_expect(st):
    skip_hws(st)
    ap = load64(st + 8)
@@ -1626,7 +1669,7 @@ fun process_buf(st, depth):
                                                                   has_par = 1
                                                                hp = hp + 1
                                                          if has_par == 1:
-                                                            emit_slice_prescan(st, aptr_arg, alen_arg, 0)
+                                                            prescan_arg_fixed(st, aptr_arg, alen_arg)
                                                          else:
                                                             ai = 0
                                                             cyc ai < alen_arg:
@@ -1981,5 +2024,5 @@ if load64(st + 200) != 0:
 if load64(st + 184) != 0:
    syscall(215, load64(st + 184), load64(st + 192))
 syscall(215, arena, 34603008)
-say("P-Roar Part A V80.2 ARM64+rescan+argfn+ctr OK")
+say("P-Roar Part A V80.3 ARM64+rescan+argfix+ctr OK")
 return 0
