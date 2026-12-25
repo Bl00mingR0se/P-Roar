@@ -95,24 +95,24 @@ fun skip_paren_group(st):
 fun emit_obj_macro(st, mptr, depth):
    if depth > 4:
       k0 = 0
-      cyc load8(mptr + 32 + k0) != 0:
-         out_b(st, load8(mptr + 32 + k0))
+      cyc load8(mptr + 128 + k0) != 0:
+         out_b(st, load8(mptr + 128 + k0))
          k0 = k0 + 1
       return 0
    k = 0
-   cyc load8(mptr + 32 + k) != 0:
-      bc = load8(mptr + 32 + k)
+   cyc load8(mptr + 128 + k) != 0:
+      bc = load8(mptr + 128 + k)
       if bc == 34 or bc == 39:
          q = bc
          out_b(st, bc)
          k = k + 1
          sd = 0
-         cyc load8(mptr + 32 + k) != 0 and sd == 0:
-            sc = load8(mptr + 32 + k)
+         cyc load8(mptr + 128 + k) != 0 and sd == 0:
+            sc = load8(mptr + 128 + k)
             out_b(st, sc)
-            if sc == 92 and load8(mptr + 32 + k + 1) != 0:
+            if sc == 92 and load8(mptr + 128 + k + 1) != 0:
                k = k + 1
-               out_b(st, load8(mptr + 32 + k))
+               out_b(st, load8(mptr + 128 + k))
                k = k + 1
             else:
                k = k + 1
@@ -121,16 +121,16 @@ fun emit_obj_macro(st, mptr, depth):
       else:
          if is_alpha(bc):
             ts = k
-            cyc is_alnum(load8(mptr + 32 + k)):
+            cyc is_alnum(load8(mptr + 128 + k)):
                k = k + 1
             tlen = k - ts
-            sub = mac_find_all(st, mptr + 32 + ts, tlen)
-            if sub != 0 and sub != mptr and load64(sub + 512) == 0:
+            sub = mac_find_all(st, mptr + 128 + ts, tlen)
+            if sub != 0 and sub != mptr and load64(sub + 1024) == 0:
                emit_obj_macro(st, sub, depth + 1)
             else:
                qi = 0
                cyc qi < tlen:
-                  out_b(st, load8(mptr + 32 + ts + qi))
+                  out_b(st, load8(mptr + 128 + ts + qi))
                   qi = qi + 1
          else:
             out_b(st, bc)
@@ -175,15 +175,27 @@ fun is_gnuc_skip_kw(p, n):
       return 1
    return 0
 
+fun mac_hash(nptr, nlen):
+   h = 2166136261
+   i = 0
+   cyc i < nlen:
+      h = ((h ^ load8(nptr + i)) * 16777619) & 32767
+      i = i + 1
+   return h & 32767
+
 fun mac_find(st, nptr, nlen):
    mp = load64(st + 32)
-   mc = load64(st + 40)
-   i = 0
-   cyc i < mc:
-      base = mp + i * 512
+   ht = load64(st + 136)
+   h = mac_hash(nptr, nlen)
+   probes = 0
+   cyc probes < 32768:
+      idx = load64(ht + ((h + probes) & 32767) * 8)
+      if idx == 0:
+         return 0
+      base = mp + (idx - 1) * 1024
       if load8(base) != 0 and eq_z(base, nptr, nlen):
          return base
-      i = i + 1
+      probes = probes + 1
    return 0
 
 
@@ -213,7 +225,7 @@ fun ac_cmp_name(ep, elen, nptr, nlen):
 fun ac_find(st, nptr, nlen):
    ap = load64(st + 96)
    asz = load64(st + 104)
-   if ap == 0 or asz < 2068 or nlen <= 0 or nlen > 63:
+   if ap == 0 or asz < 2068 or nlen <= 0 or nlen > 127:
       return 0
    c0 = load8(nptr)
    if (c0 < 65 or c0 > 90) and c0 != 95:
@@ -243,19 +255,19 @@ fun ac_find(st, nptr, nlen):
          vlen = ac_rd_u32(ep + 12)
          if str_off + voff + vlen > asz:
             return 0
-         if vlen > 479:
-            vlen = 479
-         slot = st + 128
+         if vlen > 895:
+            vlen = 895
+         slot = load64(st + 0) + 298000
          k = 0
-         cyc k < nlen and k < 31:
+         cyc k < nlen and k < 127:
             store8(slot + k, load8(nptr + k))
             k = k + 1
          store8(slot + k, 0)
          k = 0
          cyc k < vlen:
-            store8(slot + 32 + k, load8(ap + str_off + voff + k))
+            store8(slot + 128 + k, load8(ap + str_off + voff + k))
             k = k + 1
-         store8(slot + 32 + k, 0)
+         store8(slot + 128 + k, 0)
          return slot
       if cv < 0:
          lo = mid + 1
@@ -272,20 +284,30 @@ fun mac_find_all(st, nptr, nlen):
    return ac_find(st, nptr, nlen)
 
 fun mac_set(st, nptr, nlen, vptr, vlen):
-   if nlen > 31 or vlen > 479:
+   if nlen > 127 or vlen > 895:
       say("PP_OVF:mac_len")
       return 0
    ex = mac_find(st, nptr, nlen)
    if ex > 0:
-      copy_z(ex + 32, vptr, vlen)
+      copy_z(ex + 128, vptr, vlen)
       return 0
    mc = load64(st + 40)
-   if mc >= 4096:
+   if mc >= 16384:
       say("PP_OVF:mac_tab")
       return 0
-   base = load64(st + 32) + mc * 512
+   base = load64(st + 32) + mc * 1024
    copy_z(base, nptr, nlen)
-   copy_z(base + 32, vptr, vlen)
+   copy_z(base + 128, vptr, vlen)
+   ht = load64(st + 136)
+   h = mac_hash(nptr, nlen)
+   probes = 0
+   cyc probes < 32768:
+      slot_i = (h + probes) & 32767
+      if load64(ht + slot_i * 8) == 0:
+         store64(ht + slot_i * 8, mc + 1)
+         probes = 32768
+      else:
+         probes = probes + 1
    store64(st + 40, mc + 1)
    return 0
 
@@ -470,7 +492,7 @@ fun handle_dir(st, depth):
             pl = pl + 1
             cyc load64(st + 8) < n and load8(src + load64(st + 8)) != 41 and load8(src + load64(st + 8)) != 10:
                pch = load8(src + load64(st + 8))
-               if pch != 32 and pch != 9 and pl < 63:
+               if pch != 32 and pch != 9 and pl < 127:
                   store8(pbuf + pl, pch)
                   pl = pl + 1
                store64(st + 8, load64(st + 8) + 1)
@@ -487,7 +509,7 @@ fun handle_dir(st, depth):
                   bp = bp + 2
                   if bp < n and load8(src + bp) == 10 and load8(src + bp - 1) == 13:
                      bp = bp + 1
-                  if pl < 478:
+                  if pl < 894:
                      store8(pbuf + pl, 32)
                      pl = pl + 1
                   else:
@@ -499,7 +521,7 @@ fun handle_dir(st, depth):
                         bp = bp + 1
                      if bp < n:
                         bp = bp + 2
-                     if pl < 478:
+                     if pl < 894:
                         store8(pbuf + pl, 32)
                         pl = pl + 1
                      else:
@@ -509,7 +531,7 @@ fun handle_dir(st, depth):
                         cyc bp < n and load8(src + bp) != 10 and load8(src + bp) != 13:
                            bp = bp + 1
                      else:
-                        if pl < 478:
+                        if pl < 894:
                            store8(pbuf + pl, load8(src + bp))
                            pl = pl + 1
                         else:
@@ -533,7 +555,7 @@ fun handle_dir(st, depth):
                p = p + 2
                if p < n and load8(src + p) == 10 and load8(src + p - 1) == 13:
                   p = p + 1
-               if pl < 478:
+               if pl < 894:
                   store8(pbuf + pl, 32)
                   pl = pl + 1
                else:
@@ -545,7 +567,7 @@ fun handle_dir(st, depth):
                      p = p + 1
                   if p < n:
                      p = p + 2
-                  if pl < 478:
+                  if pl < 894:
                      store8(pbuf + pl, 32)
                      pl = pl + 1
                   else:
@@ -555,7 +577,7 @@ fun handle_dir(st, depth):
                      cyc p < n and load8(src + p) != 10 and load8(src + p) != 13:
                         p = p + 1
                   else:
-                     if pl < 478:
+                     if pl < 894:
                         store8(pbuf + pl, load8(src + p))
                         pl = pl + 1
                      else:
@@ -653,7 +675,7 @@ fun process_buf(st, depth):
                      iptr = in_ptr + load64(st + 80)
                      mptr = mac_find_all(st, iptr, ilen)
                      if mptr > 0:
-                        if load8(mptr + 32) == 1:
+                        if load8(mptr + 128) == 1:
                            skip_hws(st)
                            if load64(st + 8) < nread and load8(in_ptr + load64(st + 8)) == 40:
                               store64(st + 8, load64(st + 8) + 1)
@@ -693,40 +715,40 @@ fun process_buf(st, depth):
                                  store8(abuf + ac * 64 + an, 0)
                               store64(st + 8, ap)
                               bi = 1
-                              cyc load8(mptr + 32 + bi) != 2 and load8(mptr + 32 + bi) != 0:
+                              cyc load8(mptr + 128 + bi) != 2 and load8(mptr + 128 + bi) != 0:
                                  bi = bi + 1
-                              if load8(mptr + 32 + bi) == 2:
+                              if load8(mptr + 128 + bi) == 2:
                                  bi = bi + 1
-                              cyc load8(mptr + 32 + bi) != 0:
-                                 bc = load8(mptr + 32 + bi)
-                                 if bc == 35 and load8(mptr + 32 + bi + 1) == 35:
+                              cyc load8(mptr + 128 + bi) != 0:
+                                 bc = load8(mptr + 128 + bi)
+                                 if bc == 35 and load8(mptr + 128 + bi + 1) == 35:
                                     olen_p = load64(st + 24)
                                     ob_p = load64(st + 16)
                                     cyc olen_p > 0 and (load8(ob_p + olen_p - 1) == 32 or load8(ob_p + olen_p - 1) == 9):
                                        olen_p = olen_p - 1
                                     store64(st + 24, olen_p)
                                     bi = bi + 2
-                                    cyc load8(mptr + 32 + bi) == 32 or load8(mptr + 32 + bi) == 9:
+                                    cyc load8(mptr + 128 + bi) == 32 or load8(mptr + 128 + bi) == 9:
                                        bi = bi + 1
                                  else:
                                     if is_alpha(bc):
                                        ts = bi
-                                       cyc is_alnum(load8(mptr + 32 + bi)):
+                                       cyc is_alnum(load8(mptr + 128 + bi)):
                                           bi = bi + 1
                                        tlen = bi - ts
                                        pi = 1
                                        pidx = 0
                                        matched = 0
-                                       cyc load8(mptr + 32 + pi) != 2 and load8(mptr + 32 + pi) != 0 and matched == 0:
+                                       cyc load8(mptr + 128 + pi) != 2 and load8(mptr + 128 + pi) != 0 and matched == 0:
                                           ps = pi
-                                          cyc load8(mptr + 32 + pi) != 44 and load8(mptr + 32 + pi) != 2 and load8(mptr + 32 + pi) != 0:
+                                          cyc load8(mptr + 128 + pi) != 44 and load8(mptr + 128 + pi) != 2 and load8(mptr + 128 + pi) != 0:
                                              pi = pi + 1
                                           plen = pi - ps
                                           if plen == tlen:
                                              eqp = 1
                                              qi = 0
                                              cyc qi < plen and eqp == 1:
-                                                if load8(mptr + 32 + ps + qi) != load8(mptr + 32 + ts + qi):
+                                                if load8(mptr + 128 + ps + qi) != load8(mptr + 128 + ts + qi):
                                                    eqp = 0
                                                 qi = qi + 1
                                              if eqp == 1:
@@ -736,21 +758,21 @@ fun process_buf(st, depth):
                                                       out_b(st, load8(abuf + pidx * 64 + ai))
                                                       ai = ai + 1
                                                 matched = 1
-                                          if load8(mptr + 32 + pi) == 44:
+                                          if load8(mptr + 128 + pi) == 44:
                                              pi = pi + 1
                                              pidx = pidx + 1
-                                       if matched == 0 and match_kw(mptr + 32 + ts, tlen, "__VA_ARGS__"):
+                                       if matched == 0 and match_kw(mptr + 128 + ts, tlen, "__VA_ARGS__"):
                                           vi = 1
                                           vidx = 0
                                           vfound = 0
-                                          cyc load8(mptr + 32 + vi) != 2 and load8(mptr + 32 + vi) != 0 and vfound == 0:
+                                          cyc load8(mptr + 128 + vi) != 2 and load8(mptr + 128 + vi) != 0 and vfound == 0:
                                              vps = vi
-                                             cyc load8(mptr + 32 + vi) != 44 and load8(mptr + 32 + vi) != 2 and load8(mptr + 32 + vi) != 0:
+                                             cyc load8(mptr + 128 + vi) != 44 and load8(mptr + 128 + vi) != 2 and load8(mptr + 128 + vi) != 0:
                                                 vi = vi + 1
-                                             if vi - vps == 3 and load8(mptr + 32 + vps) == 46 and load8(mptr + 32 + vps + 1) == 46 and load8(mptr + 32 + vps + 2) == 46:
+                                             if vi - vps == 3 and load8(mptr + 128 + vps) == 46 and load8(mptr + 128 + vps + 1) == 46 and load8(mptr + 128 + vps + 2) == 46:
                                                 vfound = 1
                                              else:
-                                                if load8(mptr + 32 + vi) == 44:
+                                                if load8(mptr + 128 + vi) == 44:
                                                    vi = vi + 1
                                                    vidx = vidx + 1
                                           if vfound == 1:
@@ -767,7 +789,7 @@ fun process_buf(st, depth):
                                        if matched == 0:
                                           qi = 0
                                           cyc qi < tlen:
-                                             out_b(st, load8(mptr + 32 + ts + qi))
+                                             out_b(st, load8(mptr + 128 + ts + qi))
                                              qi = qi + 1
                                     else:
                                        out_b(st, bc)
@@ -848,11 +870,17 @@ store64(st + 0, arena)
 store64(st + 8, 0)
 store64(st + 16, arena + 98304)
 store64(st + 24, 0)
-mac_ptr = syscall(222, 0, 2101248, 3, 34, 0 - 1, 0)
+mac_ptr = syscall(222, 0, 16781312, 3, 34, 0 - 1, 0)
 if mac_ptr <= 0:
    syscall(215, arena, 327680)
    return 1
+ht_ptr = syscall(222, 0, 262144, 3, 34, 0 - 1, 0)
+if ht_ptr <= 0:
+   syscall(215, mac_ptr, 16781312)
+   syscall(215, arena, 327680)
+   return 1
 store64(st + 32, mac_ptr)
+store64(st + 136, ht_ptr)
 store64(st + 40, 0)
 store64(st + 48, arena + 212992)
 store64(st + 56, 0)
@@ -961,7 +989,8 @@ if in_mmap_sz > 0:
    syscall(215, in_ptr, in_mmap_sz)
 if load64(st + 96) != 0:
    syscall(215, load64(st + 96), load64(st + 104))
-syscall(215, load64(st + 32), 2101248)
+syscall(215, load64(st + 136), 262144)
+syscall(215, load64(st + 32), 16781312)
 syscall(215, arena, 327680)
-say("P-Roar Part A V77 ARM64+mmap-include OK")
+say("P-Roar Part A V78 ARM64+mmap16k+hash OK")
 return 0
