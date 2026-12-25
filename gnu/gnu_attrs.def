@@ -1,0 +1,82 @@
+# P-Roar clean-room GNU C attribute & qualifier routing table
+# Two halves: INTERNAL (compiler-owned, locked) | USER (CLI-extensible)
+# Format: SECTION | NAME | CATEGORY | ACTION | NOTES
+# Grounded in GCC Common Attributes & Linux compiler_attributes.h (no GPL C source copied)
+
+[INTERNAL]
+# ABI / struct & variable layout (MUST be preserved for real kernel builds)
+packed                    | abi_layout | PACKED    | remove struct/field padding
+aligned                   | abi_layout | ALIGNED   | minimum byte alignment (power of 2)
+__aligned__               | abi_layout | ALIGNED   | underscore form of aligned
+__aligned_largest         | abi_layout | ALIGNED   | default max target alignment
+may_alias                 | abi_layout | MAY_ALIAS | aliasing permission on type
+transparent_union         | abi_layout | TRANSPARENT_UNION | pass union as first member
+
+# ELF section & symbol linkage (MUST be preserved for linking)
+section                   | elf_meta   | SECTION   | emit into named ELF section
+__section__               | elf_meta   | SECTION   | underscore form of section
+weak                      | linkage    | WEAK      | STB_WEAK symbol binding
+__weak__                  | linkage    | WEAK      | underscore form of weak
+alias                     | linkage    | ALIAS     | emit symbol alias to target
+__alias__                 | linkage    | ALIAS     | underscore form of alias
+visibility                | linkage    | VISIBILITY| default/hidden/protected/internal
+ifunc                     | linkage    | IFUNC     | STT_GNU_IFUNC resolver symbol
+common                    | elf_meta   | COMMON    | place variable in common storage
+nocommon                  | elf_meta   | NOCOMMON  | allocate variable storage directly
+
+# Control flow & ABI call semantics
+noreturn                  | cfg        | NORETURN  | function does not return
+__noreturn__              | cfg        | NORETURN  | underscore form of noreturn
+noplt                     | call_abi   | NOPLT     | avoid PLT on external calls
+
+# Safe-to-ignore codegen hints (no ABI/layout change on AArch64 freestanding)
+gnu_inline                | hint       | HINT_NOOP | gnu89 inline linkage rule
+__gnu_inline__            | hint       | HINT_NOOP | underscore form of gnu_inline
+always_inline             | hint       | HINT_NOOP | inline hint
+__always_inline__         | hint       | HINT_NOOP | underscore form of always_inline
+noinline                  | hint       | HINT_NOOP | prevent inlining hint
+__noinline__              | hint       | HINT_NOOP | underscore form of noinline
+flatten                   | hint       | HINT_NOOP | inline callees hint
+no_instrument_function    | hint       | HINT_NOOP | skip mcount profiling hook
+__no_instrument_function__| hint       | HINT_NOOP | underscore form of no_instrument_function
+unused                    | hint       | HINT_NOOP | suppress unused warning
+__unused__                | hint       | HINT_NOOP | underscore form of unused
+used                      | hint       | HINT_NOOP | retain symbol hint
+__used__                  | hint       | HINT_NOOP | underscore form of used
+cold                      | hint       | HINT_NOOP | branch likelihood hint
+__cold__                  | hint       | HINT_NOOP | underscore form of cold
+hot                       | hint       | HINT_NOOP | branch likelihood hint
+__hot__                   | hint       | HINT_NOOP | underscore form of hot
+format                    | hint       | HINT_NOOP | printf/scanf format check
+__format__                | hint       | HINT_NOOP | underscore form of format
+malloc                    | hint       | HINT_NOOP | non-aliasing return hint
+pure                      | hint       | HINT_NOOP | read-only globals hint
+const                     | hint       | HINT_NOOP | no side-effects hint
+nonnull                   | hint       | HINT_NOOP | non-null arg check hint
+sentinel                  | hint       | HINT_NOOP | NULL-terminated variadic check
+no_sanitize               | hint       | HINT_NOOP | sanitizer opt-out hint
+deprecated                | hint       | HINT_NOOP | diagnostic warning hint
+
+# Bare Linux kernel qualifier keywords (accepted by is_c_qual / tu_is_decl_kw)
+__gnu_inline              | qual       | QUAL_SKIP | bare kernel macro token
+__inline_maybe_unused     | qual       | QUAL_SKIP | bare kernel macro token
+notrace                   | qual       | QUAL_SKIP | disable ftrace hook
+__maybe_unused            | qual       | QUAL_SKIP | unused warning suppression
+__always_unused           | qual       | QUAL_SKIP | unused warning suppression
+__used                    | qual       | QUAL_SKIP | retain symbol
+__visible                 | qual       | QUAL_SKIP | global visibility macro
+asmlinkage                | qual       | QUAL_SKIP | ABI entry macro
+__noinline                | qual       | QUAL_SKIP | prevent inlining
+__init                    | qual       | QUAL_SKIP | init section macro (TODO: ELF section)
+__exit                    | qual       | QUAL_SKIP | exit section macro (TODO: ELF section)
+__flatten                 | qual       | QUAL_SKIP | inline callees macro
+__must_check              | qual       | QUAL_SKIP | warn unused return
+__ref                     | qual       | QUAL_SKIP | section mismatch suppression
+__no_sanitize_address     | qual       | QUAL_SKIP | KASAN opt-out
+__no_kstack_erase         | qual       | QUAL_SKIP | stack erase opt-out
+
+[USER]
+# CLI-configurable policy (never overrides [INTERNAL] ABI/ELF entries)
+allow_unknown = false
+strict_abi    = true
+extra_hints   =
