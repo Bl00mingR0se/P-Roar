@@ -4008,58 +4008,58 @@ fun is_c_type(p, n):
    return 0
 
 fun td_add(st, nptr, nlen):
-   if nlen <= 0 or nlen > 31:
+   if nlen <= 0 or nlen > 63:
       return 0
    ar = load64(st + 128)
    cnt = load64(ar + 124672)
-   if cnt >= 64:
+   if cnt >= 4096:
       say("OVF:td_tab:RC20")
       store64(st + 136, 20)
       return 0
-   base = ar + 124680
-   copy_z(base + cnt * 32, nptr, nlen)
+   base = load64(ar + 124680)
+   copy_z(base + cnt * 64, nptr, nlen)
    store64(ar + 124672, cnt + 1)
    return 1
 
 fun td_find(st, nptr, nlen):
-   if nlen <= 0 or nlen > 31:
+   if nlen <= 0 or nlen > 63:
       return 0
    ar = load64(st + 128)
-   base = ar + 124680
+   base = load64(ar + 124680)
    cnt = load64(ar + 124672)
    i = 0
    cyc i < cnt:
-      if eq_z(base + i * 32, nptr, nlen):
+      if eq_z(base + i * 64, nptr, nlen):
          return 1
       i = i + 1
    return 0
 
 
 fun glob_add(st, nptr, nlen):
-   if nlen <= 0 or nlen > 31:
+   if nlen <= 0 or nlen > 63:
       return 0
    if glob_find(st, nptr, nlen) != 0:
       return 0
    ar = load64(st + 128)
    cnt = load64(ar + 335968)
-   if cnt >= 512:
+   if cnt >= 8192:
       say("OVF:glob_tab:RC21")
       store64(st + 136, 21)
       return 0
-   base = ar + 335976
-   copy_z(base + cnt * 32, nptr, nlen)
+   base = load64(ar + 335976)
+   copy_z(base + cnt * 64, nptr, nlen)
    store64(ar + 335968, cnt + 1)
    return cnt + 1
 
 fun glob_find(st, nptr, nlen):
-   if nlen <= 0 or nlen > 31:
+   if nlen <= 0 or nlen > 63:
       return 0
    ar = load64(st + 128)
-   base = ar + 335976
+   base = load64(ar + 335976)
    cnt = load64(ar + 335968)
    i = 0
    cyc i < cnt:
-      if eq_z(base + i * 32, nptr, nlen):
+      if eq_z(base + i * 64, nptr, nlen):
          return i + 1
       i = i + 1
    return 0
@@ -5869,8 +5869,23 @@ store64(st + 224, 0)
 store64(st + 232, arena + 119552)
 store64(st + 240, 0)
 store64(st + 248, 0 - 1)
+tdbuf = syscall(222, 0, 262144, 3, 34, 0 - 1, 0)
+if tdbuf <= 0:
+   syscall(215, load64(st + 168), 32768)
+   syscall(215, load64(st + 24), 2097152)
+   syscall(215, arena, 360568)
+   return 1
+globbuf = syscall(222, 0, 524288, 3, 34, 0 - 1, 0)
+if globbuf <= 0:
+   syscall(215, tdbuf, 262144)
+   syscall(215, load64(st + 168), 32768)
+   syscall(215, load64(st + 24), 2097152)
+   syscall(215, arena, 360568)
+   return 1
 store64(arena + 124672, 0)
+store64(arena + 124680, tdbuf)
 store64(arena + 335968, 0)
+store64(arena + 335976, globbuf)
 store64(arena + 352368, 0)
 store64(arena + 327680, 0)
 store64(arena + 335848, 0)
@@ -6065,6 +6080,10 @@ if load64(arena + 335904) != 0:
    syscall(215, load64(arena + 335904), load64(arena + 335920))
 if load64(arena + 335936) != 0:
    syscall(215, load64(arena + 335936), load64(arena + 335952))
+if load64(arena + 335976) != 0:
+   syscall(215, load64(arena + 335976), 524288)
+if load64(arena + 124680) != 0:
+   syscall(215, load64(arena + 124680), 262144)
 if load64(st + 168) != 0:
    syscall(215, load64(st + 168), 32768)
 if load64(st + 24) != 0:
