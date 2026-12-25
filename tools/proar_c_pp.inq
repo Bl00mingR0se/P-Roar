@@ -961,7 +961,11 @@ fun process_buf(st, depth):
                p = p + 2
                in_cm2 = 1
                cyc p + 1 < nread and in_cm2 == 1:
-                  if load8(in_ptr + p) == 42 and load8(in_ptr + p + 1) == 47:
+                  cm_hit = 0
+                  if load8(in_ptr + p) == 42:
+                     if load8(in_ptr + p + 1) == 47:
+                        cm_hit = 1
+                  if cm_hit == 1:
                      in_cm2 = 0
                   else:
                      p = p + 1
@@ -999,9 +1003,12 @@ fun process_buf(st, depth):
                                  if pdepth > 0:
                                     if ach == 44 and pdepth == 1:
                                        if ac < 16:
-                                          if an > 0 and load8(abuf + ac * 256 + an - 1) == 32:
-                                             an = an - 1
+                                          if an > 0:
+                                             if load8(abuf + ac * 256 + an - 1) == 32:
+                                                an = an - 1
                                           store8(abuf + ac * 256 + an, 0)
+                                       else:
+                                          say("PP_OVF:mac_arg_16")
                                        ac = ac + 1
                                        an = 0
                                     else:
@@ -1396,6 +1403,9 @@ if load64(st + 168) == 1:
          else:
             syscall(57, fd_r)
       rpass = rpass + 1
+   if rpass >= 16:
+      if load64(st + 176) == 1:
+         say("PP_OVF:rpass_16")
 rc = syscall(38, 0 - 100, "stage_a.i.part", 0 - 100, "stage_a.i")
 if rc < 0:
    if in_mmap_sz > 0:
