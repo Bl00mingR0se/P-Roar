@@ -4209,6 +4209,16 @@ fun tu_is_decl_kw(p, n):
       return 1
    if match_kw(p, n, "__no_kstack_erase"):
       return 1
+   if match_kw(p, n, "__gnu_inline") or match_kw(p, n, "__inline_maybe_unused") or match_kw(p, n, "notrace"):
+      return 1
+   if match_kw(p, n, "__no_instrument_function__") or match_kw(p, n, "__unused__") or match_kw(p, n, "__used"):
+      return 1
+   if match_kw(p, n, "__visible") or match_kw(p, n, "asmlinkage") or match_kw(p, n, "noinline") or match_kw(p, n, "__noinline"):
+      return 1
+   if match_kw(p, n, "__init") or match_kw(p, n, "__exit") or match_kw(p, n, "__flatten") or match_kw(p, n, "__must_check"):
+      return 1
+   if match_kw(p, n, "__ref") or match_kw(p, n, "__no_sanitize_address"):
+      return 1
    return 0
 
 fun tu_is_percpu_mac(p, n):
@@ -4394,6 +4404,108 @@ fun tu_prescan(st):
    store64(st + 16, save_pos)
    return 0
 
+fun gnu_attr_bit(p, n):
+   if match_kw(p, n, "packed") or match_kw(p, n, "__packed__"):
+      return 1
+   if match_kw(p, n, "aligned") or match_kw(p, n, "__aligned__") or match_kw(p, n, "__aligned_largest"):
+      return 2
+   if match_kw(p, n, "section") or match_kw(p, n, "__section__"):
+      return 4
+   if match_kw(p, n, "weak") or match_kw(p, n, "__weak__"):
+      return 8
+   if match_kw(p, n, "alias") or match_kw(p, n, "__alias__"):
+      return 16
+   if match_kw(p, n, "noreturn") or match_kw(p, n, "__noreturn__"):
+      return 32
+   if match_kw(p, n, "visibility") or match_kw(p, n, "__visibility__"):
+      return 64
+   if match_kw(p, n, "ifunc") or match_kw(p, n, "__ifunc__"):
+      return 128
+   if match_kw(p, n, "noplt") or match_kw(p, n, "__noplt__"):
+      return 256
+   if match_kw(p, n, "common") or match_kw(p, n, "__common__"):
+      return 512
+   if match_kw(p, n, "nocommon") or match_kw(p, n, "__nocommon__"):
+      return 1024
+   if match_kw(p, n, "may_alias") or match_kw(p, n, "transparent_union"):
+      return 2048
+   return 0
+
+fun gnu_attr_is_hint(p, n):
+   if match_kw(p, n, "gnu_inline") or match_kw(p, n, "__gnu_inline__"):
+      return 1
+   if match_kw(p, n, "always_inline") or match_kw(p, n, "__always_inline__"):
+      return 1
+   if match_kw(p, n, "noinline") or match_kw(p, n, "__noinline__") or match_kw(p, n, "flatten"):
+      return 1
+   if match_kw(p, n, "no_instrument_function") or match_kw(p, n, "__no_instrument_function__"):
+      return 1
+   if match_kw(p, n, "unused") or match_kw(p, n, "__unused__"):
+      return 1
+   if match_kw(p, n, "used") or match_kw(p, n, "__used__"):
+      return 1
+   if match_kw(p, n, "cold") or match_kw(p, n, "__cold__") or match_kw(p, n, "hot") or match_kw(p, n, "__hot__"):
+      return 1
+   if match_kw(p, n, "format") or match_kw(p, n, "__format__"):
+      return 1
+   if match_kw(p, n, "malloc") or match_kw(p, n, "pure") or match_kw(p, n, "const"):
+      return 1
+   if match_kw(p, n, "nonnull") or match_kw(p, n, "sentinel") or match_kw(p, n, "no_sanitize") or match_kw(p, n, "deprecated"):
+      return 1
+   return 0
+
+fun parse_gnu_attrs(st):
+   flags = 0
+   skip_ws(st)
+   if peek(st) != 40:
+      return 0
+   adv(st)
+   outer_d = 1
+   skip_ws(st)
+   if peek(st) == 40:
+      adv(st)
+      outer_d = 2
+   cyc outer_d > 0 and peek(st) != 0:
+      skip_ws(st)
+      ch = peek(st)
+      if ch == 41:
+         adv(st)
+         outer_d = outer_d - 1
+      else:
+         if ch == 44:
+            adv(st)
+         else:
+            if is_alpha(ch):
+               as_p = load64(st + 16)
+               cyc is_alnum(peek(st)):
+                  adv(st)
+               al_n = load64(st + 16) - as_p
+               ap_ptr = load64(st + 0) + as_p
+               bit = gnu_attr_bit(ap_ptr, al_n)
+               if bit != 0:
+                  flags = flags | bit
+               else:
+                  if gnu_attr_is_hint(ap_ptr, al_n) == 0:
+                     flags = flags | 0
+               skip_ws(st)
+               if peek(st) == 40:
+                  adv(st)
+                  ad = 1
+                  cyc ad > 0 and peek(st) != 0:
+                     if peek(st) == 40:
+                        ad = ad + 1
+                     else:
+                        if peek(st) == 41:
+                           ad = ad - 1
+                     adv(st)
+            else:
+               if ch == 40:
+                  adv(st)
+                  outer_d = outer_d + 1
+               else:
+                  adv(st)
+   return flags
+
 fun is_c_qual(p, n):
    if match_kw(p, n, "const") or match_kw(p, n, "volatile") or match_kw(p, n, "restrict"):
       return 1
@@ -4414,6 +4526,16 @@ fun is_c_qual(p, n):
    if match_kw(p, n, "__cacheline_aligned") or match_kw(p, n, "__cacheline_aligned_in_smp"):
       return 1
    if match_kw(p, n, "__no_kstack_erase"):
+      return 1
+   if match_kw(p, n, "__gnu_inline") or match_kw(p, n, "__inline_maybe_unused") or match_kw(p, n, "notrace"):
+      return 1
+   if match_kw(p, n, "__no_instrument_function__") or match_kw(p, n, "__unused__") or match_kw(p, n, "__used"):
+      return 1
+   if match_kw(p, n, "__visible") or match_kw(p, n, "asmlinkage") or match_kw(p, n, "noinline") or match_kw(p, n, "__noinline"):
+      return 1
+   if match_kw(p, n, "__init") or match_kw(p, n, "__exit") or match_kw(p, n, "__flatten") or match_kw(p, n, "__must_check"):
+      return 1
+   if match_kw(p, n, "__ref") or match_kw(p, n, "__no_sanitize_address"):
       return 1
    return 0
 
@@ -5684,7 +5806,7 @@ fun c_func(st):
       if peek(st) == 59:
          adv(st)
       return 0
-   if not is_c_type_td(st, tptr, tlen):
+   if not is_c_type_td(st, tptr, tlen) and not is_c_qual(tptr, tlen):
       if match_kw(tptr, tlen, "DEFINE_SPINLOCK") or match_kw(tptr, tlen, "DEFINE_RAW_SPINLOCK") or match_kw(tptr, tlen, "DEFINE_MUTEX") or match_kw(tptr, tlen, "DEFINE_RWLOCK") or match_kw(tptr, tlen, "DEFINE_SEMAPHORE") or match_kw(tptr, tlen, "DEFINE_SRCU") or match_kw(tptr, tlen, "DEFINE_STATIC_SRCU") or match_kw(tptr, tlen, "DECLARE_WAIT_QUEUE_HEAD") or match_kw(tptr, tlen, "DECLARE_RWSEM") or match_kw(tptr, tlen, "DECLARE_BITMAP") or match_kw(tptr, tlen, "LIST_HEAD") or match_kw(tptr, tlen, "HLIST_HEAD") or match_kw(tptr, tlen, "DEFINE_HASHTABLE") or match_kw(tptr, tlen, "DEFINE_STATIC_KEY_FALSE") or match_kw(tptr, tlen, "DEFINE_STATIC_KEY_TRUE"):
          skip_ws(st)
          if peek(st) == 40:
@@ -5730,6 +5852,7 @@ fun c_func(st):
       return 0
    nptr = 0
    nlen = 0
+   fn_attr = 0
    tdone = 0
    cyc tdone == 0:
       skip_ws(st)
@@ -5761,10 +5884,16 @@ fun c_func(st):
                         sbd = sbd - 1
                   adv(st)
          else:
-            nptr = np
-            nlen = nl
-            if not is_c_type_td(st, np, nl):
-               tdone = 1
+            if match_kw(np, nl, "__attribute__") or match_kw(np, nl, "__attribute"):
+               fn_attr = fn_attr | parse_gnu_attrs(st)
+            else:
+               if is_c_qual(np, nl):
+                  nlen = nlen
+               else:
+                  nptr = np
+                  nlen = nl
+                  if not is_c_type_td(st, np, nl):
+                     tdone = 1
    skip_ws(st)
    if peek(st) != 40:
       if nlen > 0:
@@ -5873,18 +6002,27 @@ fun c_func(st):
          adv(st)
       return 0
    cyc peek(st) != 123 and peek(st) != 59 and peek(st) != 0:
-      if peek(st) == 40:
-         adv(st)
-         tdone = 1
-         cyc tdone > 0 and peek(st) != 0:
-            if peek(st) == 40:
-               tdone = tdone + 1
-            else:
-               if peek(st) == 41:
-                  tdone = tdone - 1
+      if is_alpha(peek(st)):
+         ts2 = load64(st + 16)
+         cyc is_alnum(peek(st)):
             adv(st)
+         tl2 = load64(st + 16) - ts2
+         tp2 = load64(st + 0) + ts2
+         if match_kw(tp2, tl2, "__attribute__") or match_kw(tp2, tl2, "__attribute"):
+            fn_attr = fn_attr | parse_gnu_attrs(st)
       else:
-         adv(st)
+         if peek(st) == 40:
+            adv(st)
+            tdone = 1
+            cyc tdone > 0 and peek(st) != 0:
+               if peek(st) == 40:
+                  tdone = tdone + 1
+               else:
+                  if peek(st) == 41:
+                     tdone = tdone - 1
+               adv(st)
+         else:
+            adv(st)
    if peek(st) == 59:
       adv(st)
       return 0
