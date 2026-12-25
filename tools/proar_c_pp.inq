@@ -273,6 +273,7 @@ fun mac_find_all(st, nptr, nlen):
 
 fun mac_set(st, nptr, nlen, vptr, vlen):
    if nlen > 31 or vlen > 479:
+      say("PP_OVF:mac_len")
       return 0
    ex = mac_find(st, nptr, nlen)
    if ex > 0:
@@ -280,6 +281,7 @@ fun mac_set(st, nptr, nlen, vptr, vlen):
       return 0
    mc = load64(st + 40)
    if mc >= 128:
+      say("PP_OVF:mac_tab")
       return 0
    base = load64(st + 32) + mc * 512
    copy_z(base, nptr, nlen)
@@ -360,6 +362,7 @@ fun skip_eol(st):
 fun splice_include(st, hbuf, hn):
    inc_cnt = load64(st + 88)
    if inc_cnt >= 32:
+      say("PP_OVF:inc_depth")
       return 0
    if hn <= 0:
       return 0
