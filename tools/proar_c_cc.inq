@@ -5683,6 +5683,10 @@ fun c_stmt(st):
                emit_pop(st, 1)
             else:
                emit_pop(st, 0)
+               if lc0 == 60 or lc0 == 62 or lc0 == 33 or lc0 == 61 or lc0 == 38 or lc0 == 124 or lc0 == 94 or lc0 == 43 or lc0 == 45 or lc0 == 42 or lc0 == 47 or lc0 == 37 or lc0 == 63:
+                  store64(st + 16, s)
+                  c_cmp(st)
+                  emit_pop(st, 0)
          skip_ws(st)
          if peek(st) == 44:
             adv(st)
@@ -6372,5 +6376,5 @@ if load64(st + 24) != 0:
 if load64(st + 112) > 0:
    syscall(215, load64(st + 0), load64(st + 112))
 syscall(215, arena, 360568)
-say("P-Roar Pillar 5C v19.7 AArch64+4map+fnhash OK")
+say("P-Roar Pillar 5C v19.8 AArch64+4map+fnhash+cmp OK")
 return 0
