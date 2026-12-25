@@ -4596,7 +4596,27 @@ fun c_stmt(st):
             emit_pop(st, 0)
             emit_pop(st, 1)
          else:
-            emit_pop(st, 0)
+            if p0 == 63:
+               adv(st)
+               emit_pop(st, 0)
+               t_je = emit_insn(st, 3019898880)
+               c_cmp(st)
+               skip_ws(st)
+               cyc peek(st) == 44 and load64(st + 136) == 0:
+                  adv(st)
+                  emit_pop(st, 0)
+                  c_cmp(st)
+                  skip_ws(st)
+               t_jb = emit_insn(st, 335544320)
+               skip_ws(st)
+               if peek(st) == 58:
+                  adv(st)
+               patch_rel32(st, t_je, load64(st + 32))
+               c_cmp(st)
+               patch_rel32(st, t_jb, load64(st + 32))
+               emit_pop(st, 0)
+            else:
+               emit_pop(st, 0)
       skip_ws(st)
       if peek(st) == 44:
          adv(st)
