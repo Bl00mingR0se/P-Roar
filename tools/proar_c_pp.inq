@@ -779,6 +779,110 @@ fun neg_inc_add(st, nptr, nlen, kind):
          return 0
       p = p + 1
    return 0
+fun prescan_u64_to_buf(dst, pos, val):
+   if val == 0:
+      store8(dst + pos, 48)
+      return pos + 1
+   s = pos
+   t = val
+   cyc t > 0:
+      store8(dst + pos, 48 + (t % 10))
+      pos = pos + 1
+      t = t / 10
+   i = s
+   j = pos - 1
+   cyc i < j:
+      ch = load8(dst + i)
+      store8(dst + i, load8(dst + j))
+      store8(dst + j, ch)
+      i = i + 1
+      j = j - 1
+   return pos
+
+fun prescan_uid_arg(st, aptr):
+   has = 0
+   k = 0
+   cyc load8(aptr + k) != 0 and has == 0:
+      bc = load8(aptr + k)
+      if bc == 95:
+         if load8(aptr + k + 1) == 95:
+            if match_kw(aptr + k, 11, "__COUNTER__"):
+               has = 1
+            if match_kw(aptr + k, 11, "__UNIQUE_ID"):
+               has = 1
+      k = k + 1
+   if has == 0:
+      return 0
+   tmp = load64(st + 0) + 253952
+   ri = 0
+   wi = 0
+   cyc load8(aptr + ri) != 0 and wi < 43000:
+      c = load8(aptr + ri)
+      if is_alpha(c):
+         ts = ri
+         cyc is_alnum(load8(aptr + ri)):
+            ri = ri + 1
+         tlen = ri - ts
+         if tlen == 11 and match_kw(aptr + ts, 11, "__COUNTER__"):
+            cv = load64(st + 160)
+            wi = prescan_u64_to_buf(tmp, wi, cv)
+            store64(st + 160, cv + 1)
+            store64(st + 168, 1)
+         else:
+            done_u = 0
+            if tlen == 11 and match_kw(aptr + ts, 11, "__UNIQUE_ID"):
+               si = ri
+               cyc load8(aptr + si) == 32 or load8(aptr + si) == 9:
+                  si = si + 1
+               if load8(aptr + si) == 40:
+                  si = si + 1
+                  cyc load8(aptr + si) == 32 or load8(aptr + si) == 9:
+                     si = si + 1
+                  id_s = si
+                  cyc is_alnum(load8(aptr + si)):
+                     si = si + 1
+                  id_len = si - id_s
+                  cyc load8(aptr + si) == 32 or load8(aptr + si) == 9:
+                     si = si + 1
+                  if id_len > 0 and load8(aptr + si) == 41:
+                     px = "__UNIQUE_ID_"
+                     pi = 0
+                     cyc pi < 12:
+                        store8(tmp + wi, load8(px + pi))
+                        wi = wi + 1
+                        pi = pi + 1
+                     pi = 0
+                     cyc pi < id_len and wi < 43000:
+                        store8(tmp + wi, load8(aptr + id_s + pi))
+                        wi = wi + 1
+                        pi = pi + 1
+                     store8(tmp + wi, 95)
+                     wi = wi + 1
+                     cv = load64(st + 160)
+                     wi = prescan_u64_to_buf(tmp, wi, cv)
+                     store64(st + 160, cv + 1)
+                     store64(st + 168, 1)
+                     ri = si + 1
+                     done_u = 1
+            if done_u == 0:
+               pi = 0
+               cyc pi < tlen and wi < 43000:
+                  store8(tmp + wi, load8(aptr + ts + pi))
+                  wi = wi + 1
+                  pi = pi + 1
+      else:
+         store8(tmp + wi, c)
+         wi = wi + 1
+         ri = ri + 1
+   if load8(aptr + ri) != 0:
+      return 0
+   store8(tmp + wi, 0)
+   ci = 0
+   cyc ci <= wi:
+      store8(aptr + ci, load8(tmp + ci))
+      ci = ci + 1
+   return 0
+
 
 fun handle_dir(st, depth):
    src = load64(st + 112)
@@ -1212,6 +1316,10 @@ fun process_buf(st, depth):
                                        an = an - 1
                                  store8(abuf + ac * 524288 + an, 0)
                               store64(st + 8, ap)
+                              pai = 0
+                              cyc pai <= ac and pai < 64:
+                                 prescan_uid_arg(st, abuf + pai * 524288)
+                                 pai = pai + 1
                               bi = 1
                               cyc load8(mptr + 128 + bi) != 2 and load8(mptr + 128 + bi) != 0:
                                  bi = bi + 1
