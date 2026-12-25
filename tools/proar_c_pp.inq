@@ -148,7 +148,7 @@ fun emit_obj_macro(st, mptr, depth):
             sub = mac_find_all(st, mptr + 128 + ts, tlen)
             did_sub = 0
             if sub != 0 and sub != mptr:
-               if load64(sub + 1024) == 0:
+               if load8(sub + 128) != 1:
                   emit_obj_macro(st, sub, depth + 1)
                   did_sub = 1
             if did_sub == 0:
