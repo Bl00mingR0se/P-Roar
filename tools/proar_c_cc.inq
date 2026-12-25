@@ -2844,7 +2844,7 @@ fun c_atom(st):
          if match_kw(nptr, nlen, "struct"):
             emit_push_imm(st, 0)
             return 0
-         if match_kw(nptr, nlen, "unsigned") or match_kw(nptr, nlen, "signed"):
+         if match_kw(nptr, nlen, "unsigned") or match_kw(nptr, nlen, "signed") or match_kw(nptr, nlen, "char") or match_kw(nptr, nlen, "short") or match_kw(nptr, nlen, "int") or match_kw(nptr, nlen, "long") or match_kw(nptr, nlen, "void") or match_kw(nptr, nlen, "bool") or match_kw(nptr, nlen, "volatile") or match_kw(nptr, nlen, "enum") or match_kw(nptr, nlen, "union"):
             emit_push_imm(st, 0)
             return 0
          if match_kw(nptr, nlen, "const"):
@@ -4153,9 +4153,16 @@ fun miss_add(st, nptr, nlen):
       say("MISS_OVF:tab>256")
    off = load64(st + 16)
    tot = load64(st + 8)
+   pre = off
+   if pre > 120:
+      pre = 120
+   if pre > 0:
+      say("MISS_PREV:")
+      syscall(64, 1, load64(st + 0) + off - pre, pre)
+      say("")
    rem = tot - off
-   if rem > 48:
-      rem = 48
+   if rem > 96:
+      rem = 96
    if rem > 0:
       say("MISS_CTX:")
       syscall(64, 1, load64(st + 0) + off, rem)
