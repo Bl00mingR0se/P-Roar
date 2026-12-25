@@ -857,9 +857,7 @@ fun process_buf(st, depth):
                   if is_alpha(c):
                      ilen = read_ident(st)
                      iptr = in_ptr + load64(st + 80)
-                     mptr = 0
-                     if load64(st + 168) != 2 or match_kw(iptr, ilen, "_compiletime_assert") or match_kw(iptr, ilen, "__compiletime_assert"):
-                        mptr = mac_find_all(st, iptr, ilen)
+                     mptr = mac_find_all(st, iptr, ilen)
                      if mptr > 0:
                         if load8(mptr + 128) == 1:
                            skip_hws(st)
