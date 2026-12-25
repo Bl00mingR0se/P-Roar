@@ -858,7 +858,7 @@ fun process_buf(st, depth):
                      ilen = read_ident(st)
                      iptr = in_ptr + load64(st + 80)
                      mptr = 0
-                     if load64(st + 168) != 2:
+                     if load64(st + 168) != 2 or match_kw(iptr, ilen, "_compiletime_assert") or match_kw(iptr, ilen, "__compiletime_assert"):
                         mptr = mac_find_all(st, iptr, ilen)
                      if mptr > 0:
                         if load8(mptr + 128) == 1:
@@ -1192,31 +1192,34 @@ if load64(st + 64) != 0:
       syscall(215, in_ptr, in_mmap_sz)
    return 4
 if load64(st + 168) == 1:
-   fd_r = syscall(56, 0 - 100, "stage_a.i.part", 0, 0)
-   if fd_r >= 0:
-      r_sz = syscall(62, fd_r, 0, 2)
-      if r_sz > 0:
-         r_ptr = syscall(222, 0, r_sz, 1, 2, fd_r, 0)
-         syscall(57, fd_r)
-         if r_ptr > 0:
-            fd_o2 = syscall(56, 0 - 100, "stage_a.i.part2", 577, 420)
-            if fd_o2 >= 0:
-               store64(st + 8, 0)
-               store64(st + 24, 0)
-               store64(st + 56, 0)
-               store64(st + 72, r_sz)
-               store64(st + 112, r_ptr)
-               store64(st + 120, fd_o2)
-               store64(st + 168, 2)
-               process_buf(st, 0)
-               out_flush(st)
-               syscall(57, fd_o2)
-               syscall(215, r_ptr, r_sz)
-               syscall(38, 0 - 100, "stage_a.i.part2", 0 - 100, "stage_a.i.part")
-            else:
-               syscall(215, r_ptr, r_sz)
-      else:
-         syscall(57, fd_r)
+   rpass = 0
+   cyc rpass < 2:
+      fd_r = syscall(56, 0 - 100, "stage_a.i.part", 0, 0)
+      if fd_r >= 0:
+         r_sz = syscall(62, fd_r, 0, 2)
+         if r_sz > 0:
+            r_ptr = syscall(222, 0, r_sz, 1, 2, fd_r, 0)
+            syscall(57, fd_r)
+            if r_ptr > 0:
+               fd_o2 = syscall(56, 0 - 100, "stage_a.i.part2", 577, 420)
+               if fd_o2 >= 0:
+                  store64(st + 8, 0)
+                  store64(st + 24, 0)
+                  store64(st + 56, 0)
+                  store64(st + 72, r_sz)
+                  store64(st + 112, r_ptr)
+                  store64(st + 120, fd_o2)
+                  store64(st + 168, 2)
+                  process_buf(st, 0)
+                  out_flush(st)
+                  syscall(57, fd_o2)
+                  syscall(215, r_ptr, r_sz)
+                  syscall(38, 0 - 100, "stage_a.i.part2", 0 - 100, "stage_a.i.part")
+               else:
+                  syscall(215, r_ptr, r_sz)
+         else:
+            syscall(57, fd_r)
+      rpass = rpass + 1
 rc = syscall(38, 0 - 100, "stage_a.i.part", 0 - 100, "stage_a.i")
 if rc < 0:
    if in_mmap_sz > 0:
