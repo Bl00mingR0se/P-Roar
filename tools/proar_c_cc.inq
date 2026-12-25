@@ -3980,6 +3980,14 @@ fun c_rel(st):
 fun c_cmp(st):
    tr_push(st, 69)
    c_rel(st)
+   skip_ws(st)
+   if peek(st) == 61 and peek_at(st, 1) != 61:
+      adv(st)
+      c_cmp(st)
+      emit_pop(st, 0)
+      emit_pop(st, 1)
+      emit_push(st, 0)
+      return 0
    done = 0
    cyc done == 0 and load64(st + 136) == 0:
       skip_ws(st)
