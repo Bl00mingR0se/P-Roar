@@ -280,7 +280,7 @@ fun mac_set(st, nptr, nlen, vptr, vlen):
       copy_z(ex + 32, vptr, vlen)
       return 0
    mc = load64(st + 40)
-   if mc >= 128:
+   if mc >= 4096:
       say("PP_OVF:mac_tab")
       return 0
    base = load64(st + 32) + mc * 512
@@ -361,7 +361,7 @@ fun skip_eol(st):
 
 fun splice_include(st, hbuf, hn):
    inc_cnt = load64(st + 88)
-   if inc_cnt >= 32:
+   if inc_cnt >= 512:
       say("PP_OVF:inc_depth")
       return 0
    if hn <= 0:
@@ -620,7 +620,11 @@ store64(st + 0, arena)
 store64(st + 8, 0)
 store64(st + 16, arena + 98304)
 store64(st + 24, 0)
-store64(st + 32, arena + 229376)
+mac_ptr = syscall(222, 0, 2101248, 3, 34, 0 - 1, 0)
+if mac_ptr <= 0:
+   syscall(215, arena, 327680)
+   return 1
+store64(st + 32, mac_ptr)
 store64(st + 40, 0)
 store64(st + 48, arena + 212992)
 store64(st + 56, 0)
@@ -944,6 +948,7 @@ if load64(st + 128) > 0:
    syscall(215, load64(st + 112), load64(st + 128))
 if load64(st + 96) != 0:
    syscall(215, load64(st + 96), load64(st + 104))
+syscall(215, load64(st + 32), 2101248)
 syscall(215, arena, 327680)
 say("P-Roar Part A V10 ARM64+mmap-stream OK")
 return 0
