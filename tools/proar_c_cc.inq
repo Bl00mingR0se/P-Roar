@@ -4203,6 +4203,8 @@ fun tu_is_decl_kw(p, n):
       return 1
    if match_kw(p, n, "__cacheline_aligned") or match_kw(p, n, "__cacheline_aligned_in_smp"):
       return 1
+   if match_kw(p, n, "__no_kstack_erase"):
+      return 1
    return 0
 
 fun tu_is_percpu_mac(p, n):
@@ -4406,6 +4408,8 @@ fun is_c_qual(p, n):
    if match_kw(p, n, "__maybe_unused") or match_kw(p, n, "__always_unused") or match_kw(p, n, "__cold") or match_kw(p, n, "__hot"):
       return 1
    if match_kw(p, n, "__cacheline_aligned") or match_kw(p, n, "__cacheline_aligned_in_smp"):
+      return 1
+   if match_kw(p, n, "__no_kstack_erase"):
       return 1
    return 0
 
@@ -4866,7 +4870,13 @@ fun c_stmt(st):
       np1 = peek_at(st, 1)
       store64(st + 16, sv_nd)
       is_not_decl = 0
-      if (np0 == 45 and np1 == 62) or np0 == 46 or np0 == 91 or np0 == 58:
+      if (np0 == 45 and np1 == 62) or np0 == 46 or np0 == 91 or np0 == 58 or np0 == 61:
+         is_not_decl = 1
+      if (np0 == 43 and np1 == 43) or (np0 == 45 and np1 == 45):
+         is_not_decl = 1
+      if (np0 == 43 or np0 == 45 or np0 == 42 or np0 == 47 or np0 == 37 or np0 == 38 or np0 == 124 or np0 == 94) and np1 == 61:
+         is_not_decl = 1
+      if (np0 == 60 and np1 == 60) or (np0 == 62 and np1 == 62):
          is_not_decl = 1
       if is_not_decl == 0 and (ddone == 1 or is_c_type_td(st, nptr, nlen) or is_c_qual(nptr, nlen) or match_kw(nptr, nlen, "struct") or match_kw(nptr, nlen, "union") or match_kw(nptr, nlen, "enum")):
          if match_kw(nptr, nlen, "struct") or match_kw(nptr, nlen, "union") or match_kw(nptr, nlen, "enum"):
@@ -5514,6 +5524,13 @@ fun c_stmt(st):
          return 0
       if c0 == 123 or c0 == 125:
          return 0
+   if is_digit(c):
+      c_cmp(st)
+      emit_pop(st, 0)
+      skip_ws(st)
+      if peek(st) == 59:
+         adv(st)
+      return 0
    if c == 0 or c == 125:
       return 0
    say("SITE:c_stmt:L1599:RC31:v41i")
