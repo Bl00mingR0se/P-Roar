@@ -86,6 +86,7 @@ fun emit_lea_disp(st, rt, disp):
 fun patch_rel32(st, ppos, target):
    delta = target - ppos
    if (delta & 3) != 0:
+      say("PATCH_FAIL:align:RC18")
       store64(st + 136, 18)
       return 0
    cp = load64(st + 24)
@@ -94,11 +95,13 @@ fun patch_rel32(st, ppos, target):
    top = b3 & 252
    if top == 20 or top == 148:
       if off < (0 - 33554432) or off > 33554431:
+         say("PATCH_FAIL:b_range:RC18")
          store64(st + 136, 18)
          return 0
       w = (top << 24) | (off & 67108863)
    else:
       if off < (0 - 262144) or off > 262143:
+         say("PATCH_FAIL:cbz_range:RC19")
          store64(st + 136, 19)
          return 0
       w = (b3 << 24) | ((off & 524287) << 5)
