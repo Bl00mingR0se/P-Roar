@@ -1,4 +1,16 @@
-# Apache License 2.0 - P-Roar C-bridge V10 (native AArch64 EM_AARCH64=183 freestanding C subset)
+# Apache License 2.0 - P-Roar C-bridge V10.1 (native AArch64 EM_AARCH64=183 freestanding C subset)
+# 4-Map Memory Layout (zero GC, zero daemon, zero libc):
+#   1. src_map     (PROT_READ mmap)    -> st+0 (ptr), st+8 (len), st+112 (mmap_sz)
+#   2. code_map    (RW anon 2 MiB)     -> st+24 (ptr), st+32 (len)
+#   3. fn_map      (RW anon 32 KiB)    -> st+168 (ptr, 1024 x 32B), st+176 (count)
+#   4. arena_map   (RW anon 360568 B)  -> st+128 (ptr); verified by tools/check_mem_layout.py
+#   + sidecar_maps (0444 PROT_READ)    -> hc(st+72), kc(ar+335872), lc(ar+335904), pp(ar+335936)
+fun src_ptr(st, off):
+   return load64(st + 0) + off
+
+fun arena_base(st):
+   return load64(st + 128)
+
 fun adv(st):
    store64(st + 16, load64(st + 16) + 1)
    return 0
@@ -20,7 +32,7 @@ fun dump_at(st, code):
 
 fun emit_u8(st, v):
    cl = load64(st + 32)
-   if cl >= 49146:
+   if cl >= 2097140:
       store64(st + 136, 10)
       return 0
    store8(load64(st + 24) + cl, v & 255)
@@ -229,7 +241,7 @@ fun macro_add(st, nptr, nlen, val):
       store64(base + 24, val)
       store64(st + 160, mc + 1)
       return 0
-   ar = load64(st + 0)
+   ar = load64(st + 128)
    lc = load64(ar + 131072)
    if lc >= 512:
       return 0
@@ -251,7 +263,7 @@ fun macro_find(st, nptr, nlen):
          if eq_z(base, nptr, nlen):
             return base + 24
          i = i + 1
-   ar = load64(st + 0)
+   ar = load64(st + 128)
    lc = load64(ar + 131072)
    i = 0
    cyc i < lc:
@@ -431,7 +443,7 @@ fun fn_add(st, nptr, nlen, off):
    if nlen > 23:
       nlen = 23
    fc = load64(st + 176)
-   if fc >= 128:
+   if fc >= 1024:
       store64(st + 136, 15)
       return 0
    base = load64(st + 168) + fc * 32
@@ -756,6 +768,248 @@ fun emit_hcache_bool(st, nptr, nlen):
    else:
       emit_push_imm(st, 0)
    return 0
+
+fun find_lcache_sym(st, nptr, nlen):
+   if nlen <= 0:
+      return 0
+   ar = load64(st + 128)
+   lp = load64(ar + 335904)
+   if lp == 0:
+      return 0
+   c0 = load8(nptr)
+   bp = lp + 24 + c0 * 8
+   bstart = hc_rd_u32(bp)
+   bcnt = hc_rd_u32(bp + 4)
+   if bcnt == 0:
+      return 0
+   nsyms = load64(ar + 335912)
+   lsz = load64(ar + 335920)
+   str_off = hc_rd_u32(lp + 16)
+   lo = 0
+   hi = bcnt - 1
+   cyc lo <= hi:
+      mid = (lo + hi) >> 1
+      idx = bstart + mid
+      if idx >= nsyms:
+         return 0
+      ep = lp + 2072 + idx * 16
+      eoff = hc_rd_u32(ep)
+      elen = hc_rd_u32(ep + 4)
+      if str_off + eoff + elen > lsz:
+         return 0
+      cv = cmp_n(lp + str_off + eoff, elen, nptr, nlen)
+      if cv == 0:
+         return hc_rd_u32(ep + 8)
+      if cv < 0:
+         lo = mid + 1
+      else:
+         if mid == 0:
+            return 0
+         hi = mid - 1
+   return 0
+
+fun emit_lcache_sym(st, nptr, nlen):
+   kind = find_lcache_sym(st, nptr, nlen)
+   if kind == 0:
+      return 0
+   emit_push_imm(st, 0)
+   return 1
+
+fun find_ppid_sym(st, nptr, nlen):
+   if nlen <= 0:
+      return 0
+   ar = load64(st + 128)
+   pp = load64(ar + 335936)
+   if pp == 0:
+      return 0
+   c0 = load8(nptr)
+   bp = pp + 24 + c0 * 8
+   bstart = hc_rd_u32(bp)
+   bcnt = hc_rd_u32(bp + 4)
+   if bcnt == 0:
+      return 0
+   nsyms = load64(ar + 335944)
+   psz = load64(ar + 335952)
+   str_off = hc_rd_u32(pp + 16)
+   lo = 0
+   hi = bcnt - 1
+   cyc lo <= hi:
+      mid = (lo + hi) >> 1
+      idx = bstart + mid
+      if idx >= nsyms:
+         return 0
+      ep = pp + 2072 + idx * 16
+      eoff = hc_rd_u32(ep)
+      elen = hc_rd_u32(ep + 4)
+      if str_off + eoff + elen > psz:
+         return 0
+      cv = cmp_n(pp + str_off + eoff, elen, nptr, nlen)
+      if cv == 0:
+         return hc_rd_u32(ep + 8)
+      if cv < 0:
+         lo = mid + 1
+      else:
+         if mid == 0:
+            return 0
+         hi = mid - 1
+   return 0
+
+fun emit_ppid_sym(st, nptr, nlen):
+   kind = find_ppid_sym(st, nptr, nlen)
+   if kind == 0:
+      return 0
+   emit_push_imm(st, 0)
+   return 1
+
+fun find_kcache_type(st, nptr, nlen):
+   if nlen <= 0:
+      return 0
+   ar = load64(st + 128)
+   kp = load64(ar + 335872)
+   if kp == 0:
+      return 0
+   c0 = load8(nptr)
+   bp = kp + 24 + c0 * 8
+   bstart = hc_rd_u32(bp)
+   bcnt = hc_rd_u32(bp + 4)
+   if bcnt == 0:
+      return 0
+   ntypes = load64(ar + 335880)
+   ksz = load64(ar + 335888)
+   str_off = hc_rd_u32(kp + 16)
+   lo = 0
+   hi = bcnt - 1
+   cyc lo <= hi:
+      mid = (lo + hi) >> 1
+      idx = bstart + mid
+      if idx >= ntypes:
+         return 0
+      tp = kp + 2072 + idx * 32
+      toff = hc_rd_u32(tp)
+      tlen = hc_rd_u32(tp + 4)
+      if str_off + toff + tlen > ksz:
+         return 0
+      cv = cmp_n(kp + str_off + toff, tlen, nptr, nlen)
+      if cv == 0:
+         return tp
+      if cv < 0:
+         lo = mid + 1
+      else:
+         if mid == 0:
+            return 0
+         hi = mid - 1
+   return 0
+
+fun find_kcache_field(st, tp, fnptr, fnlen):
+   if tp == 0 or fnlen <= 0:
+      return 0 - 1
+   ar = load64(st + 128)
+   kp = load64(ar + 335872)
+   if kp == 0:
+      return 0 - 1
+   ntypes = load64(ar + 335880)
+   nfields = hc_rd_u32(kp + 12)
+   ksz = load64(ar + 335888)
+   str_off = hc_rd_u32(kp + 16)
+   fstart = hc_rd_u32(tp + 20)
+   fcnt = hc_rd_u32(tp + 24)
+   fbase = kp + 2072 + ntypes * 32
+   i = 0
+   cyc i < fcnt:
+      fidx = fstart + i
+      if fidx >= nfields:
+         return 0 - 1
+      fp = fbase + fidx * 20
+      fno = hc_rd_u32(fp)
+      fnl = hc_rd_u32(fp + 4)
+      if str_off + fno + fnl > ksz:
+         return 0 - 1
+      if cmp_n(kp + str_off + fno, fnl, fnptr, fnlen) == 0:
+         return hc_rd_u32(fp + 8)
+      i = i + 1
+   return 0 - 1
+
+fun kc_skip_quals(p, endp):
+   changed = 1
+   cyc changed == 1 and p < endp:
+      changed = 0
+      cyc p < endp and (load8(p) == 32 or load8(p) == 9 or load8(p) == 10 or load8(p) == 13):
+         p = p + 1
+      rem = endp - p
+      if rem >= 7 and cmp_n(p, 7, "struct ", 7) == 0:
+         p = p + 7
+         changed = 1
+      else:
+         if rem >= 6 and cmp_n(p, 6, "union ", 6) == 0:
+            p = p + 6
+            changed = 1
+         else:
+            if rem >= 5 and cmp_n(p, 5, "enum ", 5) == 0:
+               p = p + 5
+               changed = 1
+            else:
+               if rem >= 6 and cmp_n(p, 6, "const ", 6) == 0:
+                  p = p + 6
+                  changed = 1
+               else:
+                  if rem >= 9 and cmp_n(p, 9, "volatile ", 9) == 0:
+                     p = p + 9
+                     changed = 1
+   return p
+
+fun kcache_eval_builtin(st, nptr, nlen, argp, arglen):
+   is_sz = match_kw(nptr, nlen, "sizeof")
+   is_al = match_kw(nptr, nlen, "alignof") or match_kw(nptr, nlen, "_Alignof") or match_kw(nptr, nlen, "__alignof__") or match_kw(nptr, nlen, "__alignof")
+   is_of = match_kw(nptr, nlen, "offsetof")
+   if is_sz == 0 and is_al == 0 and is_of == 0:
+      return 0 - 1
+   if load64(load64(st + 128) + 335872) == 0 or arglen <= 0:
+      return 0 - 1
+   p = kc_skip_quals(argp, argp + arglen)
+   endp = argp + arglen
+   tname = p
+   tlen = 0
+   cyc p < endp and is_alnum(load8(p)):
+      p = p + 1
+      tlen = tlen + 1
+   if tlen <= 0:
+      return 0 - 1
+   if is_of == 1:
+      cyc p < endp and (load8(p) == 32 or load8(p) == 9):
+         p = p + 1
+      if p >= endp or load8(p) != 44:
+         return 0 - 1
+      p = p + 1
+      cyc p < endp and (load8(p) == 32 or load8(p) == 9):
+         p = p + 1
+      fname = p
+      flen = 0
+      cyc p < endp and is_alnum(load8(p)):
+         p = p + 1
+         flen = flen + 1
+      if flen <= 0:
+         return 0 - 1
+      tp = find_kcache_type(st, tname, tlen)
+      if tp == 0:
+         return 0 - 1
+      return find_kcache_field(st, tp, fname, flen)
+   # Check trailing pointer star (sizeof(struct foo *) == 8 on 64-bit)
+   q = p
+   cyc q < endp and (load8(q) == 32 or load8(q) == 9):
+      q = q + 1
+   if q < endp and load8(q) == 42:
+      return 8
+   if q != endp:
+      cyc q < endp and (load8(q) == 32 or load8(q) == 9):
+         q = q + 1
+      if q != endp:
+         return 0 - 1
+   tp = find_kcache_type(st, tname, tlen)
+   if tp == 0:
+      return 0 - 1
+   if is_sz == 1:
+      return hc_rd_u32(tp + 12)
+   return hc_rd_u32(tp + 16)
 
 fun emit_kernel_def(st, nptr, nlen):
    if nlen == 0:
@@ -1666,6 +1920,19 @@ fun c_atom(st):
             adv(st)
       if peek(st) == 34:
          adv(st)
+      skip_ws(st)
+      cyc peek(st) == 34:
+         adv(st)
+         cyc peek(st) != 34 and peek(st) != 0:
+            if peek(st) == 92:
+               adv(st)
+               if peek(st) != 0:
+                  adv(st)
+            else:
+               adv(st)
+         if peek(st) == 34:
+            adv(st)
+         skip_ws(st)
       emit_push_imm(st, 0)
       return 0
    if c == 39:
@@ -1704,7 +1971,7 @@ fun c_atom(st):
       cyc is_alnum(peek(st)):
          adv(st)
       nlen = load64(st + 16) - s
-      nptr = load64(st + 0) + s
+      nptr = src_ptr(st, s)
       slot = sym_find(st, nptr, nlen)
       if slot == 0:
          gidx = glob_find(st, nptr, nlen)
@@ -1867,7 +2134,7 @@ fun c_atom(st):
       cyc is_alnum(peek(st)):
          adv(st)
       nlen = load64(st + 16) - s
-      nptr = load64(st + 0) + s
+      nptr = src_ptr(st, s)
       slot = sym_find(st, nptr, nlen)
       if slot == 0:
          skip_ws(st)
@@ -1900,12 +2167,15 @@ fun c_atom(st):
       cyc is_alnum(peek(st)):
          adv(st)
       nlen = load64(st + 16) - s
-      nptr = load64(st + 0) + s
+      nptr = src_ptr(st, s)
       skip_ws(st)
       if match_kw(nptr, nlen, "sizeof") or match_kw(nptr, nlen, "offsetof") or match_kw(nptr, nlen, "container_of") or match_kw(nptr, nlen, "alignof") or match_kw(nptr, nlen, "_Alignof") or match_kw(nptr, nlen, "__alignof__") or match_kw(nptr, nlen, "__alignof"):
          skip_ws(st)
+         arg_pos = load64(st + 16)
+         arg_len = 0
          if peek(st) == 40:
             adv(st)
+            arg_pos = load64(st + 16)
             cd = 1
             cyc cd > 0 and peek(st) != 0:
                if peek(st) == 40:
@@ -1914,13 +2184,21 @@ fun c_atom(st):
                   if peek(st) == 41:
                      cd = cd - 1
                adv(st)
+            if load64(st + 16) > arg_pos:
+               arg_len = load64(st + 16) - arg_pos - 1
          else:
+            arg_pos = load64(st + 16)
             cyc is_alnum(peek(st)):
                adv(st)
-         emit_push_imm(st, 8)
+            arg_len = load64(st + 16) - arg_pos
+         kval = kcache_eval_builtin(st, nptr, nlen, load64(st + 0) + arg_pos, arg_len)
+         if kval >= 0:
+            emit_push_imm(st, kval)
+         else:
+            emit_push_imm(st, 8)
          c_postfix_val(st)
          return 0
-      if match_kw(nptr, nlen, "list_entry") or match_kw(nptr, nlen, "hlist_entry") or match_kw(nptr, nlen, "rb_entry"):
+      if match_kw(nptr, nlen, "list_entry") or match_kw(nptr, nlen, "hlist_entry") or match_kw(nptr, nlen, "rb_entry") or match_kw(nptr, nlen, "list_entry_rcu") or match_kw(nptr, nlen, "list_first_entry") or match_kw(nptr, nlen, "list_last_entry") or match_kw(nptr, nlen, "list_first_entry_or_null") or match_kw(nptr, nlen, "list_next_entry") or match_kw(nptr, nlen, "list_prev_entry") or match_kw(nptr, nlen, "list_entry_is_head") or match_kw(nptr, nlen, "hlist_entry_safe") or match_kw(nptr, nlen, "hlist_entry_rcu") or match_kw(nptr, nlen, "hlist_first_entry") or match_kw(nptr, nlen, "rb_entry_safe") or match_kw(nptr, nlen, "llist_entry") or match_kw(nptr, nlen, "container_of_const") or match_kw(nptr, nlen, "kfree_rcu") or match_kw(nptr, nlen, "kvfree_rcu") or match_kw(nptr, nlen, "kfree_rcu_mightsleep") or match_kw(nptr, nlen, "kvfree_rcu_mightsleep"):
          skip_ws(st)
          if peek(st) == 40:
             adv(st)
@@ -2762,6 +3040,9 @@ fun c_atom(st):
          if match_kw(nptr, nlen, "_RET_IP_"):
             emit_push_imm(st, 0)
             return 0
+         if match_kw(nptr, nlen, "_THIS_IP_"):
+            emit_push_imm(st, 0)
+            return 0
          if match_kw(nptr, nlen, "cpu_possible_mask"):
             emit_push_imm(st, 0)
             c_postfix_val(st)
@@ -2786,7 +3067,7 @@ fun c_atom(st):
          if match_kw(nptr, nlen, "u128"):
             emit_push_imm(st, 0)
             return 0
-         if match_kw(nptr, nlen, "U32") or match_kw(nptr, nlen, "u32") or match_kw(nptr, nlen, "s64") or match_kw(nptr, nlen, "long") or match_kw(nptr, nlen, "union"):
+         if match_kw(nptr, nlen, "U32") or match_kw(nptr, nlen, "u32") or match_kw(nptr, nlen, "u16") or match_kw(nptr, nlen, "u8") or match_kw(nptr, nlen, "s32") or match_kw(nptr, nlen, "s16") or match_kw(nptr, nlen, "s8") or match_kw(nptr, nlen, "s64") or match_kw(nptr, nlen, "time64_t") or match_kw(nptr, nlen, "long") or match_kw(nptr, nlen, "union") or match_kw(nptr, nlen, "mpi_limb_signed_t") or match_kw(nptr, nlen, "vli_type") or match_kw(nptr, nlen, "arch_spinlock_t") or match_kw(nptr, nlen, "arch_rwlock_t") or match_kw(nptr, nlen, "call_single_data_t") or match_kw(nptr, nlen, "compat_ulong_t") or match_kw(nptr, nlen, "pgtable_t") or match_kw(nptr, nlen, "off_t") or match_kw(nptr, nlen, "umode_t") or match_kw(nptr, nlen, "__u64") or match_kw(nptr, nlen, "uintptr_t") or match_kw(nptr, nlen, "ssize_t") or match_kw(nptr, nlen, "loff_t") or match_kw(nptr, nlen, "atomic_long_t") or match_kw(nptr, nlen, "rcu_callback_t") or match_kw(nptr, nlen, "siginfo_t") or match_kw(nptr, nlen, "uprobe_opcode_t") or match_kw(nptr, nlen, "perf_trace_t") or match_kw(nptr, nlen, "huf_compress_f") or match_kw(nptr, nlen, "HUF_DTable") or match_kw(nptr, nlen, "ush") or match_kw(nptr, nlen, "ulg") or match_kw(nptr, nlen, "Byte"):
             emit_push_imm(st, 0)
             return 0
          if match_kw(nptr, nlen, "list"):
@@ -2830,11 +3111,15 @@ fun c_atom(st):
          if emit_hcache_def(st, nptr, nlen) == 1:
             c_postfix_val(st)
             return 0
-         say("MISS:")
-         syscall(64, 1, nptr, nlen)
-         say("")
-         say("SITE:c_atom:L718:RC13:v41i")
-         dump_at(st, 13)
+         if emit_lcache_sym(st, nptr, nlen) == 1:
+            c_postfix_val(st)
+            return 0
+         if emit_ppid_sym(st, nptr, nlen) == 1:
+            c_postfix_val(st)
+            return 0
+         miss_add(st, nptr, nlen)
+         emit_push_imm(st, 0)
+         c_postfix_val(st)
          return 0
       if c_postfix_queue(st, slot, 0) == 1:
          return 0
@@ -2927,7 +3212,7 @@ fun c_atom(st):
 
 fun c_postfix_val(st):
    tr_push(st, 86)
-   ar = load64(st + 0)
+   ar = load64(st + 128)
    qbase = load64(ar + 327680)
    qend = qbase
    gd = 0
@@ -2941,7 +3226,7 @@ fun c_postfix_val(st):
          fs = load64(st + 16)
          cyc is_alnum(peek(st)):
             adv(st)
-         fo = layout_find(st, ar + fs, load64(st + 16) - fs)
+         fo = layout_find(st, src_ptr(st, fs), load64(st + 16) - fs)
          if fo < 0:
             fo = 0
          qb = ar + 327688 + qend * 32
@@ -2957,7 +3242,7 @@ fun c_postfix_val(st):
             fs = load64(st + 16)
             cyc is_alnum(peek(st)):
                adv(st)
-            fo = layout_find(st, ar + fs, load64(st + 16) - fs)
+            fo = layout_find(st, src_ptr(st, fs), load64(st + 16) - fs)
             if fo < 0:
                fo = 0
             qb = ar + 327688 + qend * 32
@@ -3161,7 +3446,7 @@ fun c_postfix_val(st):
    return 1
 
 fun tr_push(st, ch):
-   ar = load64(st + 0)
+   ar = load64(st + 128)
    n = load64(ar + 335864)
    slot = n & 15
    store8(ar + 335848 + slot, ch)
@@ -3169,7 +3454,7 @@ fun tr_push(st, ch):
    return 0
 
 fun pfx_sniff(st):
-   ar = load64(st + 0)
+   ar = load64(st + 128)
    pos = load64(st + 16)
    c0 = peek(st)
    c1 = peek_at(st, 1)
@@ -3199,13 +3484,13 @@ fun pfx_sniff(st):
       ps = 0
    plen = pos - ps
    if plen > 0:
-      syscall(64, 1, ar + ps, plen)
+      syscall(64, 1, src_ptr(st, ps), plen)
    say("|at=")
    al = load64(st + 8) - pos
    if al > 24:
       al = 24
    if al > 0:
-      syscall(64, 1, ar + pos, al)
+      syscall(64, 1, src_ptr(st, pos), al)
    say("|path=")
    tn = load64(ar + 335864)
    tcnt = tn
@@ -3221,7 +3506,7 @@ fun pfx_sniff(st):
 
 fun c_postfix_queue(st, slot, is_stmt):
    tr_push(st, 81)
-   ar = load64(st + 0)
+   ar = load64(st + 128)
    qbase = load64(ar + 327680)
    qend = qbase
    gd = 0
@@ -3235,7 +3520,7 @@ fun c_postfix_queue(st, slot, is_stmt):
          fs = load64(st + 16)
          cyc is_alnum(peek(st)):
             adv(st)
-         fo = layout_find(st, ar + fs, load64(st + 16) - fs)
+         fo = layout_find(st, src_ptr(st, fs), load64(st + 16) - fs)
          if fo < 0:
             fo = 0
          qb = ar + 327688 + qend * 32
@@ -3251,7 +3536,7 @@ fun c_postfix_queue(st, slot, is_stmt):
             fs = load64(st + 16)
             cyc is_alnum(peek(st)):
                adv(st)
-            fo = layout_find(st, ar + fs, load64(st + 16) - fs)
+            fo = layout_find(st, src_ptr(st, fs), load64(st + 16) - fs)
             if fo < 0:
                fo = 0
             qb = ar + 327688 + qend * 32
@@ -3443,6 +3728,18 @@ fun c_postfix_queue(st, slot, is_stmt):
          adv(st)
          emit_push(st, 9)
          c_cmp(st)
+         emit_pop(st, 0)
+         emit_pop(st, 9)
+         emit_insn(st, 4177527072)
+         emit_push(st, 0)
+         return 1
+      if is_val == 0 and (a0 == 43 or a0 == 45 or a0 == 38 or a0 == 124 or a0 == 94) and a1 == 61:
+         store64(st + 16, load64(st + 16) + 2)
+         emit_push(st, 9)
+         emit_insn(st, 4181721376)
+         emit_push(st, 0)
+         c_cmp(st)
+         emit_bin_alu(st, a0)
          emit_pop(st, 0)
          emit_pop(st, 9)
          emit_insn(st, 4177527072)
@@ -3707,7 +4004,7 @@ fun is_c_type(p, n):
 fun td_add(st, nptr, nlen):
    if nlen <= 0 or nlen > 31:
       return 0
-   ar = load64(st + 0)
+   ar = load64(st + 128)
    cnt = load64(ar + 124672)
    if cnt >= 64:
       return 0
@@ -3719,7 +4016,7 @@ fun td_add(st, nptr, nlen):
 fun td_find(st, nptr, nlen):
    if nlen <= 0 or nlen > 31:
       return 0
-   ar = load64(st + 0)
+   ar = load64(st + 128)
    base = ar + 124680
    cnt = load64(ar + 124672)
    i = 0
@@ -3733,26 +4030,298 @@ fun td_find(st, nptr, nlen):
 fun glob_add(st, nptr, nlen):
    if nlen <= 0 or nlen > 31:
       return 0
-   ar = load64(st + 0)
-   cnt = load64(ar + 126728)
-   if cnt >= 128:
+   if glob_find(st, nptr, nlen) != 0:
       return 0
-   base = ar + 126736
+   ar = load64(st + 128)
+   cnt = load64(ar + 335968)
+   if cnt >= 512:
+      return 0
+   base = ar + 335976
    copy_z(base + cnt * 32, nptr, nlen)
-   store64(ar + 126728, cnt + 1)
+   store64(ar + 335968, cnt + 1)
    return cnt + 1
 
 fun glob_find(st, nptr, nlen):
    if nlen <= 0 or nlen > 31:
       return 0
-   ar = load64(st + 0)
-   base = ar + 126736
-   cnt = load64(ar + 126728)
+   ar = load64(st + 128)
+   base = ar + 335976
+   cnt = load64(ar + 335968)
    i = 0
    cyc i < cnt:
       if eq_z(base + i * 32, nptr, nlen):
          return i + 1
       i = i + 1
+   return 0
+
+fun miss_find(st, nptr, nlen):
+   if nlen <= 0:
+      return 0
+   klen = nlen
+   if klen > 31:
+      klen = 31
+   ar = load64(st + 128)
+   base = ar + 352376
+   cnt = load64(ar + 352368)
+   lim = cnt
+   if lim > 256:
+      lim = 256
+   i = 0
+   cyc i < lim:
+      if eq_z(base + i * 32, nptr, klen):
+         return i + 1
+      i = i + 1
+   return 0
+
+fun miss_add(st, nptr, nlen):
+   if nlen <= 0:
+      return 0
+   klen = nlen
+   if klen > 31:
+      klen = 31
+   ar = load64(st + 128)
+   cnt = load64(ar + 352368)
+   if cnt < 256 and miss_find(st, nptr, klen) != 0:
+      return 0
+   if cnt < 256:
+      base = ar + 352376
+      copy_z(base + cnt * 32, nptr, klen)
+   store64(ar + 352368, cnt + 1)
+   say("MISS:")
+   syscall(64, 1, nptr, nlen)
+   say("")
+   if nlen > 31:
+      say("MISS_OVF:len>31")
+   if cnt >= 256:
+      say("MISS_OVF:tab>256")
+   off = load64(st + 16)
+   tot = load64(st + 8)
+   rem = tot - off
+   if rem > 48:
+      rem = 48
+   if rem > 0:
+      say("MISS_CTX:")
+      syscall(64, 1, load64(st + 0) + off, rem)
+      say("")
+   say("SITE:c_atom:L3120:RC13:v75")
+   return 1
+
+fun tu_is_decl_kw(p, n):
+   if match_kw(p, n, "static") or match_kw(p, n, "extern") or match_kw(p, n, "const"):
+      return 1
+   if match_kw(p, n, "volatile") or match_kw(p, n, "struct") or match_kw(p, n, "union"):
+      return 1
+   if match_kw(p, n, "enum") or match_kw(p, n, "typedef") or match_kw(p, n, "inline"):
+      return 1
+   if match_kw(p, n, "register") or match_kw(p, n, "restrict") or match_kw(p, n, "signed"):
+      return 1
+   if match_kw(p, n, "unsigned") or match_kw(p, n, "long") or match_kw(p, n, "short"):
+      return 1
+   if match_kw(p, n, "int") or match_kw(p, n, "char") or match_kw(p, n, "void"):
+      return 1
+   if match_kw(p, n, "bool") or match_kw(p, n, "_Bool") or match_kw(p, n, "size_t"):
+      return 1
+   if match_kw(p, n, "ssize_t") or match_kw(p, n, "u8") or match_kw(p, n, "u16"):
+      return 1
+   if match_kw(p, n, "u32") or match_kw(p, n, "u64") or match_kw(p, n, "s8"):
+      return 1
+   if match_kw(p, n, "s16") or match_kw(p, n, "s32") or match_kw(p, n, "s64"):
+      return 1
+   if match_kw(p, n, "__initdata") or match_kw(p, n, "__read_mostly") or match_kw(p, n, "__ro_after_init"):
+      return 1
+   if match_kw(p, n, "__always_inline") or match_kw(p, n, "__init") or match_kw(p, n, "__exit"):
+      return 1
+   if match_kw(p, n, "__maybe_unused") or match_kw(p, n, "__unused") or match_kw(p, n, "__user"):
+      return 1
+   if match_kw(p, n, "__iomem") or match_kw(p, n, "__rcu") or match_kw(p, n, "__percpu"):
+      return 1
+   if match_kw(p, n, "__force") or match_kw(p, n, "__attribute__") or match_kw(p, n, "__aligned"):
+      return 1
+   if match_kw(p, n, "__cacheline_aligned") or match_kw(p, n, "__cacheline_aligned_in_smp"):
+      return 1
+   return 0
+
+fun tu_is_percpu_mac(p, n):
+   if match_kw(p, n, "DEFINE_PER_CPU") or match_kw(p, n, "DEFINE_PER_CPU_READ_MOSTLY"):
+      return 1
+   if match_kw(p, n, "DEFINE_PER_CPU_SHARED_ALIGNED") or match_kw(p, n, "DECLARE_PER_CPU"):
+      return 1
+   if match_kw(p, n, "DEFINE_PER_CPU_ALIGNED") or match_kw(p, n, "DEFINE_PER_CPU_FIRST"):
+      return 1
+   if match_kw(p, n, "DEFINE_HASHTABLE") or match_kw(p, n, "DECLARE_BITMAP"):
+      return 1
+   return 0
+
+fun tu_is_single_mac(p, n):
+   if match_kw(p, n, "LIST_HEAD") or match_kw(p, n, "HLIST_HEAD"):
+      return 1
+   if match_kw(p, n, "DEFINE_SPINLOCK") or match_kw(p, n, "DEFINE_RAW_SPINLOCK"):
+      return 1
+   if match_kw(p, n, "DEFINE_MUTEX") or match_kw(p, n, "DEFINE_RWLOCK"):
+      return 1
+   if match_kw(p, n, "DEFINE_SEMAPHORE") or match_kw(p, n, "DECLARE_WAIT_QUEUE_HEAD"):
+      return 1
+   if match_kw(p, n, "DECLARE_COMPLETION") or match_kw(p, n, "DECLARE_RWSEM"):
+      return 1
+   if match_kw(p, n, "DEFINE_STATIC_KEY_FALSE") or match_kw(p, n, "DEFINE_STATIC_KEY_TRUE") or match_kw(p, n, "DEFINE_WAKE_Q") or match_kw(p, n, "DEFINE_WAIT") or match_kw(p, n, "DECLARE_WAITQUEUE"):
+      return 1
+   if match_kw(p, n, "DEFINE_IDR") or match_kw(p, n, "DEFINE_IDA") or match_kw(p, n, "DEFINE_XARRAY"):
+      return 1
+   if match_kw(p, n, "DEFINE_XARRAY_ALLOC") or match_kw(p, n, "DEFINE_RADIX_TREE"):
+      return 1
+   if match_kw(p, n, "EXPORT_SYMBOL") or match_kw(p, n, "EXPORT_SYMBOL_GPL"):
+      return 1
+   return 0
+
+fun tu_prescan(st):
+   save_pos = load64(st + 16)
+   ar = load64(st + 128)
+   store64(st + 16, 0)
+   bd = 0
+   last_ptr = 0
+   last_len = 0
+   in_init = 0
+   cyc peek(st) != 0:
+      skip_ws(st)
+      ch = peek(st)
+      if ch != 0:
+         if ch == 123:
+            bd = bd + 1
+            last_len = 0
+            in_init = 0
+            adv(st)
+         else:
+            if ch == 125:
+               if bd > 0:
+                  bd = bd - 1
+               last_len = 0
+               in_init = 0
+               adv(st)
+            else:
+               if bd > 0:
+                  if is_alpha(ch):
+                     cyc is_alnum(peek(st)):
+                        adv(st)
+                  else:
+                     adv(st)
+               else:
+                  if ch == 59:
+                     if last_len > 0 and in_init == 0:
+                        glob_add(st, last_ptr, last_len)
+                     last_len = 0
+                     in_init = 0
+                     adv(st)
+                  else:
+                     if ch == 61:
+                        if last_len > 0 and in_init == 0:
+                           glob_add(st, last_ptr, last_len)
+                        in_init = 1
+                        adv(st)
+                     else:
+                        if ch == 91:
+                           if last_len > 0 and in_init == 0:
+                              glob_add(st, last_ptr, last_len)
+                           in_init = 1
+                           p_b = 1
+                           adv(st)
+                           cyc p_b > 0 and peek(st) != 0:
+                              c2 = peek(st)
+                              if c2 == 91:
+                                 p_b = p_b + 1
+                              else:
+                                 if c2 == 93:
+                                    p_b = p_b - 1
+                              adv(st)
+                        else:
+                           if ch == 40:
+                              done_p = 0
+                              if last_len > 0 and in_init == 0:
+                                 if tu_is_single_mac(last_ptr, last_len) == 1:
+                                    adv(st)
+                                    skip_ws(st)
+                                    if is_alpha(peek(st)):
+                                       ms = load64(st + 16)
+                                       cyc is_alnum(peek(st)):
+                                          adv(st)
+                                       ml = load64(st + 16) - ms
+                                       if ml > 0 and ml <= 31:
+                                          glob_add(st, src_ptr(st, ms), ml)
+                                    p_d = 1
+                                    cyc p_d > 0 and peek(st) != 0:
+                                       c2 = peek(st)
+                                       if c2 == 40:
+                                          p_d = p_d + 1
+                                       else:
+                                          if c2 == 41:
+                                             p_d = p_d - 1
+                                       adv(st)
+                                    last_len = 0
+                                    done_p = 1
+                                 else:
+                                    if tu_is_percpu_mac(last_ptr, last_len) == 1:
+                                       adv(st)
+                                       p_d = 1
+                                       seen_c = 0
+                                       cyc p_d > 0 and peek(st) != 0:
+                                          c2 = peek(st)
+                                          if c2 == 40:
+                                             p_d = p_d + 1
+                                             adv(st)
+                                          else:
+                                             if c2 == 41:
+                                                p_d = p_d - 1
+                                                adv(st)
+                                             else:
+                                                if c2 == 44 and p_d == 1 and seen_c == 0:
+                                                   seen_c = 1
+                                                   adv(st)
+                                                   skip_ws(st)
+                                                   if is_alpha(peek(st)):
+                                                      ms = load64(st + 16)
+                                                      cyc is_alnum(peek(st)):
+                                                         adv(st)
+                                                      ml = load64(st + 16) - ms
+                                                      if ml > 0 and ml <= 31:
+                                                         glob_add(st, src_ptr(st, ms), ml)
+                                                else:
+                                                   adv(st)
+                                       last_len = 0
+                                       done_p = 1
+                                    else:
+                                       glob_add(st, last_ptr, last_len)
+                                       last_len = 0
+                                       in_init = 1
+                              if done_p == 0:
+                                 p_d = 1
+                                 adv(st)
+                                 cyc p_d > 0 and peek(st) != 0:
+                                    c2 = peek(st)
+                                    if c2 == 40:
+                                       p_d = p_d + 1
+                                    else:
+                                       if c2 == 41:
+                                          p_d = p_d - 1
+                                    adv(st)
+                           else:
+                              if ch == 44:
+                                 if last_len > 0 and in_init == 0:
+                                    glob_add(st, last_ptr, last_len)
+                                 last_len = 0
+                                 in_init = 0
+                                 adv(st)
+                              else:
+                                 if is_alpha(ch):
+                                    s = load64(st + 16)
+                                    cyc is_alnum(peek(st)):
+                                       adv(st)
+                                    nlen = load64(st + 16) - s
+                                    nptr = src_ptr(st, s)
+                                    if in_init == 0 and nlen > 0 and nlen <= 31 and tu_is_decl_kw(nptr, nlen) == 0:
+                                       last_ptr = nptr
+                                       last_len = nlen
+                                 else:
+                                    adv(st)
+   store64(st + 16, save_pos)
    return 0
 
 fun is_c_qual(p, n):
@@ -3768,6 +4337,12 @@ fun is_c_qual(p, n):
       return 1
    if match_kw(p, n, "long") or match_kw(p, n, "__always_inline") or match_kw(p, n, "__initdata"):
       return 1
+   if match_kw(p, n, "__read_mostly") or match_kw(p, n, "__ro_after_init") or match_kw(p, n, "__initconst"):
+      return 1
+   if match_kw(p, n, "__maybe_unused") or match_kw(p, n, "__always_unused") or match_kw(p, n, "__cold") or match_kw(p, n, "__hot"):
+      return 1
+   if match_kw(p, n, "__cacheline_aligned") or match_kw(p, n, "__cacheline_aligned_in_smp"):
+      return 1
    return 0
 
 fun is_c_type_td(st, p, n):
@@ -3778,6 +4353,16 @@ fun is_c_type_td(st, p, n):
    if match_kw(p, n, "SOCKET") or match_kw(p, n, "BOOL"):
       return 1
    if match_kw(p, n, "intptr_t") or match_kw(p, n, "uintptr_t"):
+      return 1
+   if match_kw(p, n, "mpi_limb_signed_t") or match_kw(p, n, "vli_type") or match_kw(p, n, "arch_spinlock_t") or match_kw(p, n, "arch_rwlock_t"):
+      return 1
+   if match_kw(p, n, "call_single_data_t") or match_kw(p, n, "compat_ulong_t") or match_kw(p, n, "pgtable_t") or match_kw(p, n, "off_t") or match_kw(p, n, "umode_t"):
+      return 1
+   if match_kw(p, n, "__u64") or match_kw(p, n, "ssize_t") or match_kw(p, n, "loff_t") or match_kw(p, n, "atomic_long_t") or match_kw(p, n, "rcu_callback_t"):
+      return 1
+   if match_kw(p, n, "siginfo_t") or match_kw(p, n, "uprobe_opcode_t") or match_kw(p, n, "perf_trace_t") or match_kw(p, n, "huf_compress_f") or match_kw(p, n, "HUF_DTable"):
+      return 1
+   if match_kw(p, n, "ush") or match_kw(p, n, "ulg") or match_kw(p, n, "Byte") or match_kw(p, n, "pgoff_t"):
       return 1
    return td_find(st, p, n)
 
@@ -3861,22 +4446,51 @@ fun c_stmt(st):
             slot = sym_add(st, pptr, plen)
          emit_load_slot(st, slot)
          skip_ws(st)
-         if peek(st) == 45 and peek_at(st, 1) == 62:
-            store64(st + 16, load64(st + 16) + 2)
-            skip_ws(st)
-            fs = load64(st + 16)
-            cyc is_alnum(peek(st)):
-               adv(st)
-            foff = layout_find(st, load64(st + 0) + fs, load64(st + 16) - fs)
-            emit_pop(st, 9)
-            if foff > 0:
-               if foff <= 4095:
-                  emit_insn(st, 2432696617 | ((foff & 4095) << 10))
+         cyc ((peek(st) == 45 and peek_at(st, 1) == 62) or peek(st) == 46 or peek(st) == 91) and load64(st + 136) == 0:
+            if peek(st) == 45 and peek_at(st, 1) == 62:
+               store64(st + 16, load64(st + 16) + 2)
+               skip_ws(st)
+               fs = load64(st + 16)
+               cyc is_alnum(peek(st)):
+                  adv(st)
+               foff = layout_find(st, src_ptr(st, fs), load64(st + 16) - fs)
+               emit_pop(st, 9)
+               if foff > 0:
+                  if foff <= 4095:
+                     emit_insn(st, 2432696617 | ((foff & 4095) << 10))
+                  else:
+                     emit_mov_imm64(st, 0, foff)
+                     emit_insn(st, 2332033321)
+               emit_insn(st, 4181721376)
+               emit_push(st, 0)
+            else:
+               if peek(st) == 46:
+                  adv(st)
+                  skip_ws(st)
+                  fs = load64(st + 16)
+                  cyc is_alnum(peek(st)):
+                     adv(st)
+                  foff = layout_find(st, src_ptr(st, fs), load64(st + 16) - fs)
+                  emit_pop(st, 9)
+                  if foff > 0:
+                     if foff <= 4095:
+                        emit_insn(st, 2432696617 | ((foff & 4095) << 10))
+                     else:
+                        emit_mov_imm64(st, 0, foff)
+                        emit_insn(st, 2332033321)
+                  emit_insn(st, 4181721376)
+                  emit_push(st, 0)
                else:
-                  emit_mov_imm64(st, 0, foff)
-                  emit_insn(st, 2332033321)
-            emit_insn(st, 4181721376)
-            emit_push(st, 0)
+                  if peek(st) == 91:
+                     adv(st)
+                     c_cmp(st)
+                     skip_ws(st)
+                     if peek(st) == 93:
+                        adv(st)
+                     emit_pop(st, 1)
+                     emit_pop(st, 9)
+                     emit_insn(st, 2332033321)
+                     emit_push(st, 9)
             skip_ws(st)
          is_inc = 0
          if peek(st) == 43 and peek_at(st, 1) == 43:
@@ -3946,7 +4560,7 @@ fun c_stmt(st):
                fs = load64(st + 16)
                cyc is_alnum(peek(st)):
                   adv(st)
-               foff = layout_find(st, load64(st + 0) + fs, load64(st + 16) - fs)
+               foff = layout_find(st, src_ptr(st, fs), load64(st + 16) - fs)
                if foff > 0:
                   emit_pop(st, 9)
                   if foff <= 4095:
@@ -3962,7 +4576,7 @@ fun c_stmt(st):
                   fs = load64(st + 16)
                   cyc is_alnum(peek(st)):
                      adv(st)
-                  foff = layout_find(st, load64(st + 0) + fs, load64(st + 16) - fs)
+                  foff = layout_find(st, src_ptr(st, fs), load64(st + 16) - fs)
                   emit_pop(st, 9)
                   if foff > 0:
                      if foff <= 4095:
@@ -4020,7 +4634,100 @@ fun c_stmt(st):
       cyc is_alnum(peek(st)):
          adv(st)
       nlen = load64(st + 16) - s
-      nptr = load64(st + 0) + s
+      nptr = src_ptr(st, s)
+      is_ldm = 0
+      if match_kw(nptr, nlen, "LIST_HEAD") or match_kw(nptr, nlen, "HLIST_HEAD") or match_kw(nptr, nlen, "DEFINE_SPINLOCK") or match_kw(nptr, nlen, "DEFINE_RAW_SPINLOCK") or match_kw(nptr, nlen, "DEFINE_MUTEX") or match_kw(nptr, nlen, "DEFINE_RWLOCK") or match_kw(nptr, nlen, "DEFINE_SEMAPHORE") or match_kw(nptr, nlen, "DECLARE_WAIT_QUEUE_HEAD") or match_kw(nptr, nlen, "DECLARE_COMPLETION_ONSTACK") or match_kw(nptr, nlen, "DECLARE_RWSEM") or match_kw(nptr, nlen, "DECLARE_BITMAP") or match_kw(nptr, nlen, "DEFINE_HASHTABLE") or match_kw(nptr, nlen, "DEFINE_STATIC_KEY_FALSE") or match_kw(nptr, nlen, "DEFINE_STATIC_KEY_TRUE") or match_kw(nptr, nlen, "DEFINE_WAKE_Q") or match_kw(nptr, nlen, "DEFINE_WAIT") or match_kw(nptr, nlen, "DEFINE_WAIT_BIT") or match_kw(nptr, nlen, "DEFINE_WAIT_FUNC") or match_kw(nptr, nlen, "DECLARE_WAITQUEUE") or match_kw(nptr, nlen, "DEFINE_PAGE_VMA_WALK"):
+         is_ldm = 1
+      if is_ldm == 1:
+         sv_m = load64(st + 16)
+         skip_ws(st)
+         if peek(st) == 40:
+            adv(st)
+            skip_ws(st)
+            ms = load64(st + 16)
+            cyc is_alnum(peek(st)):
+               adv(st)
+            ml = load64(st + 16) - ms
+            if ml > 0:
+               sym_add(st, load64(st + 0) + ms, ml)
+            pd = 1
+            cyc pd > 0 and peek(st) != 0:
+               if peek(st) == 40:
+                  pd = pd + 1
+               else:
+                  if peek(st) == 41:
+                     pd = pd - 1
+               adv(st)
+            skip_ws(st)
+            cyc peek(st) == 44:
+               adv(st)
+               skip_ws(st)
+               cyc peek(st) == 42:
+                  adv(st)
+                  skip_ws(st)
+               ds_c = load64(st + 16)
+               cyc is_alnum(peek(st)):
+                  adv(st)
+               dl_c = load64(st + 16) - ds_c
+               if dl_c > 0:
+                  sym_add(st, load64(st + 0) + ds_c, dl_c)
+               skip_ws(st)
+               if peek(st) == 61:
+                  adv(st)
+                  dp_c = 0
+                  cyc peek(st) != 0 and (dp_c > 0 or (peek(st) != 44 and peek(st) != 59)):
+                     ch_c = peek(st)
+                     if ch_c == 40 or ch_c == 123 or ch_c == 91:
+                        dp_c = dp_c + 1
+                     else:
+                        if ch_c == 41 or ch_c == 125 or ch_c == 93:
+                           dp_c = dp_c - 1
+                     adv(st)
+               skip_ws(st)
+            if peek(st) == 59:
+               adv(st)
+            return 0
+         store64(st + 16, sv_m)
+      is_fe = 0
+      if match_kw(nptr, nlen, "list_for_each") or match_kw(nptr, nlen, "list_for_each_entry") or match_kw(nptr, nlen, "list_for_each_entry_reverse") or match_kw(nptr, nlen, "list_for_each_entry_continue") or match_kw(nptr, nlen, "list_for_each_entry_from") or match_kw(nptr, nlen, "list_for_each_entry_rcu") or match_kw(nptr, nlen, "hlist_for_each") or match_kw(nptr, nlen, "hlist_for_each_entry") or match_kw(nptr, nlen, "hlist_for_each_entry_rcu") or match_kw(nptr, nlen, "llist_for_each_entry") or match_kw(nptr, nlen, "llist_for_each_entry_rcu") or match_kw(nptr, nlen, "damon_for_each_region") or match_kw(nptr, nlen, "damon_for_each_region_from") or match_kw(nptr, nlen, "damon_for_each_target") or match_kw(nptr, nlen, "damon_for_each_scheme") or match_kw(nptr, nlen, "damon_for_each_filter") or match_kw(nptr, nlen, "damon_for_each_ops"):
+         is_fe = 1
+      if match_kw(nptr, nlen, "list_for_each_entry_safe") or match_kw(nptr, nlen, "list_for_each_entry_safe_continue") or match_kw(nptr, nlen, "list_for_each_entry_safe_from") or match_kw(nptr, nlen, "list_for_each_entry_safe_reverse") or match_kw(nptr, nlen, "hlist_for_each_entry_safe") or match_kw(nptr, nlen, "llist_for_each_entry_safe") or match_kw(nptr, nlen, "rbtree_postorder_for_each_entry_safe") or match_kw(nptr, nlen, "damon_for_each_region_safe") or match_kw(nptr, nlen, "damon_for_each_target_safe") or match_kw(nptr, nlen, "damon_for_each_scheme_safe") or match_kw(nptr, nlen, "damon_for_each_filter_safe"):
+         is_fe = 2
+      if is_fe > 0:
+         sv_fe = load64(st + 16)
+         skip_ws(st)
+         if peek(st) == 40:
+            adv(st)
+            skip_ws(st)
+            ms = load64(st + 16)
+            cyc is_alnum(peek(st)):
+               adv(st)
+            ml = load64(st + 16) - ms
+            if ml > 0:
+               sym_add(st, load64(st + 0) + ms, ml)
+            if is_fe == 2:
+               skip_ws(st)
+               if peek(st) == 44:
+                  adv(st)
+                  skip_ws(st)
+                  ms2 = load64(st + 16)
+                  cyc is_alnum(peek(st)):
+                     adv(st)
+                  ml2 = load64(st + 16) - ms2
+                  if ml2 > 0:
+                     sym_add(st, load64(st + 0) + ms2, ml2)
+            pd = 1
+            cyc pd > 0 and peek(st) != 0:
+               if peek(st) == 40:
+                  pd = pd + 1
+               else:
+                  if peek(st) == 41:
+                     pd = pd - 1
+               adv(st)
+            skip_ws(st)
+            c_stmt(st)
+            return 0
+         store64(st + 16, sv_fe)
       ddone = 0
       save = load64(st + 16)
       skip_ws(st)
@@ -4075,7 +4782,29 @@ fun c_stmt(st):
                   if is_c_qual(pp2, pl2) and (peek(st) == 42 or is_alpha(peek(st))):
                      ddone = 1
             store64(st + 16, ps)
-      if ddone == 1 or is_c_type_td(st, nptr, nlen) or is_c_qual(nptr, nlen) or match_kw(nptr, nlen, "struct") or match_kw(nptr, nlen, "union") or match_kw(nptr, nlen, "enum"):
+      if match_kw(nptr, nlen, "typeof") or match_kw(nptr, nlen, "__typeof__") or match_kw(nptr, nlen, "__typeof"):
+         skip_ws(st)
+         if peek(st) == 40:
+            adv(st)
+            tcd = 1
+            cyc tcd > 0 and peek(st) != 0:
+               if peek(st) == 40:
+                  tcd = tcd + 1
+               else:
+                  if peek(st) == 41:
+                     tcd = tcd - 1
+               adv(st)
+         skip_ws(st)
+         ddone = 1
+      sv_nd = load64(st + 16)
+      skip_ws(st)
+      np0 = peek(st)
+      np1 = peek_at(st, 1)
+      store64(st + 16, sv_nd)
+      is_not_decl = 0
+      if (np0 == 45 and np1 == 62) or np0 == 46 or np0 == 91 or np0 == 58:
+         is_not_decl = 1
+      if is_not_decl == 0 and (ddone == 1 or is_c_type_td(st, nptr, nlen) or is_c_qual(nptr, nlen) or match_kw(nptr, nlen, "struct") or match_kw(nptr, nlen, "union") or match_kw(nptr, nlen, "enum")):
          if match_kw(nptr, nlen, "struct") or match_kw(nptr, nlen, "union") or match_kw(nptr, nlen, "enum"):
             skip_ws(st)
             cyc is_alnum(peek(st)):
@@ -4116,22 +4845,23 @@ fun c_stmt(st):
             sym_add(st, vptr, vlen)
          skip_ws(st)
          if peek(st) == 91:
-            adv(st)
-            skip_ws(st)
-            acnt = 1
-            if is_digit(peek(st)):
-               acnt = parse_int_lit(st)
-            depth = 1
-            cyc depth > 0 and peek(st) != 0:
-               if peek(st) == 91:
-                  depth = depth + 1
-               else:
-                  if peek(st) == 93:
-                     depth = depth - 1
+            cyc peek(st) == 91:
                adv(st)
-            if acnt > 1 and load64(st + 64) + acnt - 1 < 120:
-               store64(st + 64, load64(st + 64) + acnt - 1)
-            skip_ws(st)
+               skip_ws(st)
+               acnt = 1
+               if is_digit(peek(st)):
+                  acnt = parse_int_lit(st)
+               depth = 1
+               cyc depth > 0 and peek(st) != 0:
+                  if peek(st) == 91:
+                     depth = depth + 1
+                  else:
+                     if peek(st) == 93:
+                        depth = depth - 1
+                  adv(st)
+               if acnt > 1 and load64(st + 64) + acnt - 1 < 120:
+                  store64(st + 64, load64(st + 64) + acnt - 1)
+               skip_ws(st)
             if peek(st) == 61:
                adv(st)
                skip_ws(st)
@@ -4187,7 +4917,7 @@ fun c_stmt(st):
             if vl2 > 0:
                sl2 = sym_add(st, load64(st + 0) + vs2, vl2)
                skip_ws(st)
-               if peek(st) == 91:
+               cyc peek(st) == 91:
                   adv(st)
                   skip_ws(st)
                   ac2 = 1
@@ -4872,7 +5602,7 @@ fun c_func(st):
                adv(st)
             ml = load64(st + 16) - ms
             if ml > 0:
-               glob_add(st, load64(st + 0) + ms, ml)
+               glob_add(st, src_ptr(st, ms), ml)
       if match_kw(tptr, tlen, "DEFINE_PER_CPU") or match_kw(tptr, tlen, "DECLARE_PER_CPU"):
          skip_ws(st)
          if peek(st) == 40:
@@ -4887,7 +5617,7 @@ fun c_func(st):
                   adv(st)
                ml = load64(st + 16) - ms
                if ml > 0:
-                  glob_add(st, load64(st + 0) + ms, ml)
+                  glob_add(st, src_ptr(st, ms), ml)
       cyc peek(st) != 59 and peek(st) != 123 and peek(st) != 0:
          adv(st)
       if peek(st) == 59:
@@ -5089,14 +5819,20 @@ fun c_func(st):
       syscall(64, fdt, load64(st + 24) + foff, fend - foff)
    return 0
 
-arena = syscall(222, 0, 335872, 3, 34, 0 - 1, 0)
+arena = syscall(222, 0, 360568, 3, 34, 0 - 1, 0)
 if arena <= 0:
    return 1
 st = arena + 102656
 store64(st + 0, arena)
 store64(st + 8, 0)
+store64(st + 112, 0)
+store64(st + 128, arena)
 store64(st + 16, 0)
-store64(st + 24, arena + 49152)
+cbuf = syscall(222, 0, 2097152, 3, 34, 0 - 1, 0)
+if cbuf <= 0:
+   syscall(215, arena, 360568)
+   return 1
+store64(st + 24, cbuf)
 store64(st + 32, 0)
 store64(st + 56, arena + 98304)
 store64(st + 64, 0)
@@ -5108,7 +5844,12 @@ store64(st + 136, 0)
 store64(st + 144, 0)
 store64(st + 152, arena + 102912)
 store64(st + 160, 0)
-store64(st + 168, arena + 107008)
+fnbuf = syscall(222, 0, 32768, 3, 34, 0 - 1, 0)
+if fnbuf <= 0:
+   syscall(215, load64(st + 24), 2097152)
+   syscall(215, arena, 360568)
+   return 1
+store64(st + 168, fnbuf)
 store64(st + 176, 0)
 store64(st + 184, arena + 262144)
 store64(st + 192, 0)
@@ -5119,11 +5860,21 @@ store64(st + 232, arena + 119552)
 store64(st + 240, 0)
 store64(st + 248, 0 - 1)
 store64(arena + 124672, 0)
-store64(arena + 126728, 0)
+store64(arena + 335968, 0)
+store64(arena + 352368, 0)
 store64(arena + 327680, 0)
 store64(arena + 335848, 0)
 store64(arena + 335856, 0)
 store64(arena + 335864, 0)
+store64(arena + 335872, 0)
+store64(arena + 335904, 0)
+store64(arena + 335912, 0)
+store64(arena + 335920, 0)
+store64(arena + 335936, 0)
+store64(arena + 335944, 0)
+store64(arena + 335952, 0)
+store64(arena + 335880, 0)
+store64(arena + 335888, 0)
 fd_lay = syscall(56, 0 - 100, "layout.tmp", 0, 0)
 if fd_lay >= 0:
    ln = syscall(63, fd_lay, arena + 119552, 8)
@@ -5154,17 +5905,85 @@ if fd_hc >= 0:
             syscall(215, hc_ptr, hc_sz)
    syscall(57, fd_hc)
 
+fd_kc = syscall(56, 0 - 100, "kcache_idx.bin", 0, 0)
+if fd_kc >= 0:
+   kc_sz = syscall(62, fd_kc, 0, 2)
+   if kc_sz >= 2072:
+      kc_ptr = syscall(222, 0, kc_sz, 1, 2, fd_kc, 0)
+      if kc_ptr > 0 and hc_rd_u32(kc_ptr) == 1145652043 and hc_rd_u32(kc_ptr + 4) == 1:
+         kc_nt = hc_rd_u32(kc_ptr + 8)
+         kc_nf = hc_rd_u32(kc_ptr + 12)
+         kc_soff = hc_rd_u32(kc_ptr + 16)
+         if 2072 + kc_nt * 32 + kc_nf * 20 <= kc_soff and kc_soff <= kc_sz:
+            store64(arena + 335872, kc_ptr)
+            store64(arena + 335880, kc_nt)
+            store64(arena + 335888, kc_sz)
+         else:
+            syscall(215, kc_ptr, kc_sz)
+      else:
+         if kc_ptr > 0:
+            syscall(215, kc_ptr, kc_sz)
+   syscall(57, fd_kc)
+
+fd_lc = syscall(56, 0 - 100, "lcache_idx.bin", 0, 0)
+if fd_lc >= 0:
+   lc_sz = syscall(62, fd_lc, 0, 2)
+   if lc_sz >= 2072:
+      lc_ptr = syscall(222, 0, lc_sz, 1, 2, fd_lc, 0)
+      if lc_ptr > 0 and hc_rd_u32(lc_ptr) == 1145652044 and hc_rd_u32(lc_ptr + 4) == 1:
+         lc_ns = hc_rd_u32(lc_ptr + 8)
+         lc_soff = hc_rd_u32(lc_ptr + 16)
+         if 2072 + lc_ns * 16 <= lc_soff and lc_soff <= lc_sz:
+            store64(arena + 335904, lc_ptr)
+            store64(arena + 335912, lc_ns)
+            store64(arena + 335920, lc_sz)
+         else:
+            syscall(215, lc_ptr, lc_sz)
+      else:
+         if lc_ptr > 0:
+            syscall(215, lc_ptr, lc_sz)
+   syscall(57, fd_lc)
+
+fd_pp = syscall(56, 0 - 100, "ppid_idx.bin", 0, 0)
+if fd_pp >= 0:
+   pp_sz = syscall(62, fd_pp, 0, 2)
+   if pp_sz >= 2072:
+      pp_ptr = syscall(222, 0, pp_sz, 1, 2, fd_pp, 0)
+      if pp_ptr > 0 and hc_rd_u32(pp_ptr) == 1145655376 and hc_rd_u32(pp_ptr + 4) == 1:
+         pp_ns = hc_rd_u32(pp_ptr + 8)
+         pp_soff = hc_rd_u32(pp_ptr + 16)
+         if 2072 + pp_ns * 16 <= pp_soff and pp_soff <= pp_sz:
+            store64(arena + 335936, pp_ptr)
+            store64(arena + 335944, pp_ns)
+            store64(arena + 335952, pp_sz)
+         else:
+            syscall(215, pp_ptr, pp_sz)
+      else:
+         if pp_ptr > 0:
+            syscall(215, pp_ptr, pp_sz)
+   syscall(57, fd_pp)
+
 fd_in = syscall(56, 0 - 100, "in.c", 0, 0)
 if fd_in < 0:
    return 2
-nread = syscall(63, fd_in, arena, 49151)
-syscall(57, fd_in)
+nread = syscall(62, fd_in, 0, 2)
 if nread < 0:
+   syscall(57, fd_in)
    return 3
-store8(arena + nread, 0)
+in_ptr = arena
+if nread == 0:
+   store8(arena, 0)
+else:
+   in_ptr = syscall(222, 0, nread, 1, 2, fd_in, 0)
+   if in_ptr <= 0:
+      syscall(57, fd_in)
+      return 3
+   store64(st + 112, nread)
+syscall(57, fd_in)
+store64(st + 0, in_ptr)
 store64(st + 8, nread)
 
-if nread >= 15 and match_kw(arena, 15, "// freestanding"):
+if nread >= 15 and match_kw(in_ptr, 15, "// freestanding"):
    store64(st + 144, 1)
 
 main_patch = emit_insn(st, 2483027968)
@@ -5180,6 +5999,7 @@ else:
 
 fd_txt = syscall(56, 0 - 100, "text.tmp", 577, 420)
 store64(st + 248, fd_txt)
+tu_prescan(st)
 skip_ws(st)
 cyc peek(st) != 0 and load64(st + 136) == 0:
    pg_main = load64(st + 16)
@@ -5190,6 +6010,8 @@ cyc peek(st) != 0 and load64(st + 136) == 0:
       dump_at(st, 32)
 if load64(st + 248) >= 0:
    syscall(57, load64(st + 248))
+if load64(st + 136) == 0 and load64(arena + 352368) > 0:
+   store64(st + 136, 13)
 if load64(st + 136) == 0:
    patch_all_calls(st)
 if load64(st + 136) != 0:
@@ -5227,6 +6049,18 @@ if fd_dbg >= 0:
 dump_rels_tmp(st)
 if load64(st + 72) != 0:
    syscall(215, load64(st + 72), load64(st + 88))
-syscall(215, arena, 335872)
-say("P-Roar Pillar 5C v19.2 AArch64 OK")
+if load64(arena + 335872) != 0:
+   syscall(215, load64(arena + 335872), load64(arena + 335888))
+if load64(arena + 335904) != 0:
+   syscall(215, load64(arena + 335904), load64(arena + 335920))
+if load64(arena + 335936) != 0:
+   syscall(215, load64(arena + 335936), load64(arena + 335952))
+if load64(st + 168) != 0:
+   syscall(215, load64(st + 168), 32768)
+if load64(st + 24) != 0:
+   syscall(215, load64(st + 24), 2097152)
+if load64(st + 112) > 0:
+   syscall(215, load64(st + 0), load64(st + 112))
+syscall(215, arena, 360568)
+say("P-Roar Pillar 5C v19.5 AArch64+4map+fn1024 OK")
 return 0
