@@ -1949,15 +1949,58 @@ fun c_atom(st):
          ec = peek(st)
          if ec == 110:
             ch = 10
+            adv(st)
          else:
             if ec == 116:
                ch = 9
+               adv(st)
             else:
-               if ec == 48:
-                  ch = 0
+               if ec == 114:
+                  ch = 13
+                  adv(st)
                else:
-                  ch = ec
-      adv(st)
+                  if ec == 98:
+                     ch = 8
+                     adv(st)
+                  else:
+                     if ec == 102:
+                        ch = 12
+                        adv(st)
+                     else:
+                        if ec == 118:
+                           ch = 11
+                           adv(st)
+                        else:
+                           if ec == 97:
+                              ch = 7
+                              adv(st)
+                           else:
+                              if ec >= 48 and ec <= 55:
+                                 ch = 0
+                                 od = 0
+                                 cyc od < 3 and peek(st) >= 48 and peek(st) <= 55:
+                                    ch = ch * 8 + (peek(st) - 48)
+                                    adv(st)
+                                    od = od + 1
+                              else:
+                                 if ec == 120:
+                                    adv(st)
+                                    ch = 0
+                                    cyc is_hex(peek(st)):
+                                       hx = peek(st)
+                                       if hx >= 48 and hx <= 57:
+                                          ch = ch * 16 + (hx - 48)
+                                       else:
+                                          if hx >= 97 and hx <= 102:
+                                             ch = ch * 16 + (hx - 87)
+                                          else:
+                                             ch = ch * 16 + (hx - 55)
+                                       adv(st)
+                                 else:
+                                    ch = ec
+                                    adv(st)
+      else:
+         adv(st)
       if peek(st) == 39:
          adv(st)
       emit_push_imm(st, ch)
