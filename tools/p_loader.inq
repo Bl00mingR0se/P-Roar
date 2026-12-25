@@ -1,0 +1,622 @@
+# P-Loader V2.0: Pure-.inq Touch + Keyboard Setup TUI (Sub-Tool of P-Whisper)
+# Companion app in Bl00mingR0se/P-Roar (tools/p_loader.inq)
+# Style: ms edit modal + status bar blended with htop two-column setup
+# Zero Rust | Zero LLVM | Zero libc | Zero ncurses | 64-bit targets only
+# Supports: SGR touch/mouse taps (Termux), Arrow/jk/Tab/Enter/Space/s/q keys
+# Writes: ploader_profile.tsv (atomic temp + renameat) with FNV-1a parity hash
+
+fun ob_reset(st):
+   store64(st + 0, 0)
+   return 0
+
+fun ob_b(ar, st, b):
+   olen = load64(st + 0)
+   if olen >= 64000:
+      return 0
+   store8(ar + 65536 + olen, b)
+   store64(st + 0, olen + 1)
+   return 0
+
+fun ob_mem(ar, st, p, n):
+   i = 0
+   cyc i < n:
+      ob_b(ar, st, load8(p + i))
+      i = i + 1
+   return 0
+
+fun ob_esc(ar, st):
+   ob_b(ar, st, 27)
+   ob_b(ar, st, 91)
+   return 0
+
+fun ob_u64(ar, st, v):
+   if v == 0:
+      ob_b(ar, st, 48)
+      return 0
+   nb = ar + 32768
+   k = 0
+   x = v
+   cyc x > 0:
+      q = x / 10
+      r = x - q * 10
+      store8(nb + k, 48 + r)
+      k = k + 1
+      x = q
+   cyc k > 0:
+      k = k - 1
+      ob_b(ar, st, load8(nb + k))
+   return 0
+
+fun ob_hex64(ar, st, v):
+   hex = "0123456789abcdef"
+   i = 60
+   cyc i >= 0:
+      nib = (v >> i) & 15
+      ob_b(ar, st, load8(hex + nib))
+      if i == 0:
+         return 0
+      i = i - 4
+   return 0
+
+fun ob_goto(ar, st, row, col):
+   ob_esc(ar, st)
+   ob_u64(ar, st, row)
+   ob_b(ar, st, 59)
+   ob_u64(ar, st, col)
+   ob_b(ar, st, 72)
+   return 0
+
+fun ob_sgr(ar, st, s, n):
+   ob_esc(ar, st)
+   ob_mem(ar, st, s, n)
+   ob_b(ar, st, 109)
+   return 0
+
+fun ob_flush(ar, st, fd):
+   olen = load64(st + 0)
+   off = 0
+   cyc off < olen:
+      nw = syscall(64, fd, ar + 65536 + off, olen - off)
+      if nw <= 0:
+         store64(st + 0, 0)
+         return 0
+      off = off + nw
+   store64(st + 0, 0)
+   return 1
+
+fun ob_pad_to(ar, st, cur, target):
+   i = cur
+   cyc i < target:
+      ob_b(ar, st, 32)
+      i = i + 1
+   return 0
+
+fun ob_kv(ar, st, k, kl, v, vl):
+   ob_mem(ar, st, k, kl)
+   ob_b(ar, st, 9)
+   ob_mem(ar, st, v, vl)
+   ob_b(ar, st, 10)
+   return 0
+
+fun fnv1a_mem(p, n):
+   h = 14695981039346656037
+   i = 0
+   cyc i < n:
+      b = load8(p + i)
+      h = h ^ b
+      h = h * 1099511628211
+      i = i + 1
+   return h
+
+fun copy_bytes(dst, src, n):
+   i = 0
+   cyc i < n:
+      store8(dst + i, load8(src + i))
+      i = i + 1
+   return 0
+
+fun term_enable(ar, orig_t, raw_t):
+   rc = syscall(29, 0, 21505, orig_t)
+   if rc != 0:
+      return 0
+   copy_bytes(raw_t, orig_t, 64)
+   lf = load32(raw_t + 12)
+   lf = lf & 4294967285
+   store32(raw_t + 12, lf)
+   store8(raw_t + 23, 1)
+   store8(raw_t + 22, 0)
+   syscall(29, 0, 21506, raw_t)
+   ob_reset(ar)
+   # Hide cursor + enable SGR mouse/touch reporting
+   ob_esc(ar, ar)
+   ob_mem(ar, ar, "?25l", 4)
+   ob_esc(ar, ar)
+   ob_mem(ar, ar, "?1000h", 6)
+   ob_esc(ar, ar)
+   ob_mem(ar, ar, "?1006h", 6)
+   ob_esc(ar, ar)
+   ob_mem(ar, ar, "2J", 2)
+   ob_flush(ar, ar, 1)
+   return 1
+
+fun term_restore(ar, orig_t, is_tty):
+   if is_tty == 0:
+      return 0
+   ob_reset(ar)
+   ob_esc(ar, ar)
+   ob_mem(ar, ar, "?1006l", 6)
+   ob_esc(ar, ar)
+   ob_mem(ar, ar, "?1000l", 6)
+   ob_esc(ar, ar)
+   ob_mem(ar, ar, "?25h", 4)
+   ob_sgr(ar, ar, "0", 1)
+   ob_esc(ar, ar)
+   ob_mem(ar, ar, "2J", 2)
+   ob_goto(ar, ar, 1, 1)
+   ob_flush(ar, ar, 1)
+   syscall(29, 0, 21506, orig_t)
+   return 0
+
+fun flush_file(path, ptr, n):
+   fd = syscall(56, 0 - 100, path, 577, 420)
+   if fd < 0:
+      return 0
+   off = 0
+   cyc off < n:
+      nw = syscall(64, fd, ptr + off, n - off)
+      if nw <= 0:
+         syscall(57, fd)
+         return 0
+      off = off + nw
+   syscall(57, fd)
+   return 1
+
+fun save_profile(ar):
+   arch_i = load64(ar + 80)
+   tool_i = load64(ar + 96)
+   sign_i = load64(ar + 112)
+   prep_i = load64(ar + 104)
+   ob_reset(ar)
+   ob_kv(ar, ar, "os", 2, "android", 7)
+   if arch_i == 0:
+      ob_kv(ar, ar, "arch", 4, "arm64", 5)
+      ob_kv(ar, ar, "bits", 4, "64", 2)
+      ob_kv(ar, ar, "config_page_shift", 17, "12", 2)
+   if arch_i == 1:
+      ob_kv(ar, ar, "arch", 4, "arm64_16k", 9)
+      ob_kv(ar, ar, "bits", 4, "64", 2)
+      ob_kv(ar, ar, "config_page_shift", 17, "14", 2)
+   if arch_i == 2:
+      ob_kv(ar, ar, "arch", 4, "x86_64", 6)
+      ob_kv(ar, ar, "bits", 4, "64", 2)
+      ob_kv(ar, ar, "config_page_shift", 17, "12", 2)
+   ob_kv(ar, ar, "kernel", 6, "common-6.18/17-qpr2", 19)
+   if tool_i == 0:
+      ob_kv(ar, ar, "config_tool", 11, "bazel", 5)
+      ob_kv(ar, ar, "defconfig", 9, "arch/arm64/configs/gki_defconfig", 32)
+      if arch_i == 0:
+         ob_kv(ar, ar, "target", 6, "//common:kernel_aarch64_dist", 28)
+      if arch_i == 1:
+         ob_kv(ar, ar, "target", 6, "//common:kernel_aarch64_16k_dist", 32)
+      if arch_i == 2:
+         ob_kv(ar, ar, "target", 6, "//common:kernel_x86_64_dist", 27)
+   if tool_i == 1:
+      ob_kv(ar, ar, "config_tool", 11, "kbuild", 6)
+      ob_kv(ar, ar, "defconfig", 9, "arch/arm64/configs/gki_defconfig", 32)
+      ob_kv(ar, ar, "target", 6, "obj-y", 5)
+   if prep_i == 0:
+      ob_kv(ar, ar, "prepare_chain", 13, "bounds.h,timeconst.h,asm-offsets.h,rq-offsets.h", 47)
+   if prep_i == 1:
+      ob_kv(ar, ar, "prepare_chain", 13, "none", 4)
+   if sign_i == 0:
+      ob_kv(ar, ar, "sign_tool", 9, "unlinked", 8)
+   if sign_i == 1:
+      ob_kv(ar, ar, "sign_tool", 9, "external_linked", 15)
+   olen = load64(ar + 0)
+   ph = fnv1a_mem(ar + 65536, olen)
+   ob_mem(ar, ar, "parity_fnv1a64", 14)
+   ob_b(ar, ar, 9)
+   ob_hex64(ar, ar, ph)
+   ob_b(ar, ar, 10)
+   olen = load64(ar + 0)
+   ok = flush_file("ploader_profile.tsv.tmp", ar + 65536, olen)
+   if ok == 0:
+      return 0
+   rn = syscall(38, 0 - 100, "ploader_profile.tsv.tmp", 0 - 100, "ploader_profile.tsv")
+   if rn != 0:
+      return 0
+   store64(ar + 120, 1)
+   return 1
+
+fun cat_opt_count(cat):
+   if cat == 0:
+      return 4
+   if cat == 1:
+      return 3
+   if cat == 2:
+      return 1
+   if cat == 3:
+      return 2
+   if cat == 4:
+      return 2
+   return 2
+
+fun draw_cat_row(ar, row, idx, active_cat, pane, label, llen):
+   ob_goto(ar, ar, row, 2)
+   if idx == active_cat:
+      if pane == 0:
+         ob_sgr(ar, ar, "42;30;1", 7)
+      else:
+         ob_sgr(ar, ar, "46;30", 5)
+   else:
+      ob_sgr(ar, ar, "0;37", 4)
+   ob_b(ar, ar, 32)
+   ob_mem(ar, ar, label, llen)
+   ob_pad_to(ar, ar, llen + 1, 18)
+   ob_sgr(ar, ar, "0", 1)
+   return 0
+
+fun draw_opt_row(ar, row, idx, opt_cur, pane, checked, label, llen):
+   ob_goto(ar, ar, row, 21)
+   if idx == opt_cur:
+      if pane == 1:
+         ob_sgr(ar, ar, "42;30;1", 7)
+      else:
+         ob_sgr(ar, ar, "0;37", 4)
+   else:
+      ob_sgr(ar, ar, "0;37", 4)
+   if checked == 1:
+      ob_mem(ar, ar, " [x] ", 5)
+   else:
+      ob_mem(ar, ar, " [ ] ", 5)
+   ob_mem(ar, ar, label, llen)
+   ob_pad_to(ar, ar, llen + 5, 36)
+   ob_sgr(ar, ar, "0", 1)
+   return 0
+
+fun draw_ui(ar):
+   cat = load64(ar + 56)
+   opt = load64(ar + 64)
+   pane = load64(ar + 72)
+   arch_i = load64(ar + 80)
+   tool_i = load64(ar + 96)
+   prep_i = load64(ar + 104)
+   sign_i = load64(ar + 112)
+   saved = load64(ar + 120)
+   ob_reset(ar)
+   # Top ms-edit style bar
+   ob_goto(ar, ar, 1, 1)
+   ob_sgr(ar, ar, "44;37;1", 7)
+   ob_mem(ar, ar, " P-Loader V2.1 | P-Whisper | 64-Bit Only | RAM: 2.5GB  ", 55)
+   ob_sgr(ar, ar, "0", 1)
+   # Box top border
+   ob_goto(ar, ar, 2, 1)
+   ob_sgr(ar, ar, "0;36", 4)
+   ob_mem(ar, ar, "+------------------+------------------------------------+", 57)
+   ob_sgr(ar, ar, "0", 1)
+   # Side borders rows 3..10
+   r = 3
+   cyc r <= 10:
+      ob_goto(ar, ar, r, 1)
+      ob_sgr(ar, ar, "0;36", 4)
+      ob_mem(ar, ar, "|", 1)
+      ob_goto(ar, ar, r, 20)
+      ob_mem(ar, ar, "|", 1)
+      ob_goto(ar, ar, r, 57)
+      ob_mem(ar, ar, "|", 1)
+      ob_sgr(ar, ar, "0", 1)
+      r = r + 1
+   # Clear right pane interior
+   r = 3
+   cyc r <= 10:
+      ob_goto(ar, ar, r, 21)
+      ob_sgr(ar, ar, "0", 1)
+      ob_pad_to(ar, ar, 0, 36)
+      r = r + 1
+   # Left pane categories (rows 3..8)
+   draw_cat_row(ar, 3, 0, cat, pane, "Target OS", 9)
+   draw_cat_row(ar, 4, 1, cat, pane, "Arch (64-bit)", 13)
+   draw_cat_row(ar, 5, 2, cat, pane, "Kernel", 6)
+   draw_cat_row(ar, 6, 3, cat, pane, "Config Tool", 11)
+   draw_cat_row(ar, 7, 4, cat, pane, "Prepare Chain", 13)
+   draw_cat_row(ar, 8, 5, cat, pane, "Sign Tool (opt)", 15)
+   # Right pane options
+   if cat == 0:
+      draw_opt_row(ar, 3, 0, opt, pane, 1, "android (active)", 16)
+      draw_opt_row(ar, 4, 1, opt, pane, 0, "linux   (planned)", 17)
+      draw_opt_row(ar, 5, 2, opt, pane, 0, "macos   (planned)", 17)
+      draw_opt_row(ar, 6, 3, opt, pane, 0, "windows (planned)", 17)
+   if cat == 1:
+      c0 = 0
+      c1 = 0
+      c2 = 0
+      if arch_i == 0:
+         c0 = 1
+      if arch_i == 1:
+         c1 = 1
+      if arch_i == 2:
+         c2 = 1
+      draw_opt_row(ar, 3, 0, opt, pane, c0, "arm64 (4K / shift 12)", 21)
+      draw_opt_row(ar, 4, 1, opt, pane, c1, "arm64_16k (16K / shift 14)", 26)
+      draw_opt_row(ar, 5, 2, opt, pane, c2, "x86_64 (4K / shift 12)", 22)
+   if cat == 2:
+      draw_opt_row(ar, 3, 0, opt, pane, 1, "common-6.18 / 17-qpr2 GKI", 25)
+   if cat == 3:
+      t0 = 0
+      t1 = 0
+      if tool_i == 0:
+         t0 = 1
+      if tool_i == 1:
+         t1 = 1
+      draw_opt_row(ar, 3, 0, opt, pane, t0, "kleaf / bazel (active)", 22)
+      draw_opt_row(ar, 4, 1, opt, pane, t1, "GKI / kbuild  (active)", 22)
+      draw_opt_row(ar, 5, 2, opt, pane, 0, "ART / JIT     (planned)", 23)
+      draw_opt_row(ar, 6, 3, opt, pane, 0, "AIDL          (planned)", 23)
+      draw_opt_row(ar, 7, 4, opt, pane, 0, "Bazzite       (planned)", 23)
+      draw_opt_row(ar, 8, 5, opt, pane, 0, "V8 / GN       (planned)", 23)
+   if cat == 4:
+      p0 = 0
+      p1 = 0
+      if prep_i == 0:
+         p0 = 1
+      if prep_i == 1:
+         p1 = 1
+      draw_opt_row(ar, 3, 0, opt, pane, p0, "Kbuild prepare chain (ON)", 25)
+      draw_opt_row(ar, 4, 1, opt, pane, p1, "Skip prepare chain", 18)
+   if cat == 5:
+      s0 = 0
+      s1 = 0
+      if sign_i == 0:
+         s0 = 1
+      if sign_i == 1:
+         s1 = 1
+      draw_opt_row(ar, 3, 0, opt, pane, s0, "unlinked (separate tool)", 24)
+      draw_opt_row(ar, 4, 1, opt, pane, s1, "link external sign hook", 23)
+   # WHY explanation line (never assume — state what P-Loader needs + why)
+   ob_goto(ar, ar, 10, 21)
+   ob_sgr(ar, ar, "0;33", 4)
+   if cat == 0:
+      ob_mem(ar, ar, "WHY: picks OS ABI/profile module", 32)
+   if cat == 1:
+      ob_mem(ar, ar, "WHY: sets CONFIG_PAGE_SHIFT value", 33)
+   if cat == 2:
+      ob_mem(ar, ar, "WHY: matches headers & Kbuild map", 33)
+   if cat == 3:
+      ob_mem(ar, ar, "WHY: selects input/order schema", 31)
+   if cat == 4:
+      ob_mem(ar, ar, "WHY: builds bounds/asm-offsets first", 36)
+   if cat == 5:
+      ob_mem(ar, ar, "WHY: optional separate signing tool", 35)
+   ob_sgr(ar, ar, "0", 1)
+   # Box bottom border
+   ob_goto(ar, ar, 11, 1)
+   ob_sgr(ar, ar, "0;36", 4)
+   ob_mem(ar, ar, "+------------------+------------------------------------+", 57)
+   ob_sgr(ar, ar, "0", 1)
+   # Bottom ms-edit status bar (row 12)
+   ob_goto(ar, ar, 12, 1)
+   ob_sgr(ar, ar, "46;30", 5)
+   ob_mem(ar, ar, " [android] ", 11)
+   if arch_i == 0:
+      ob_mem(ar, ar, "[arm64] [shift:12] ", 19)
+   if arch_i == 1:
+      ob_mem(ar, ar, "[arm64_16k] [shift:14] ", 23)
+   if arch_i == 2:
+      ob_mem(ar, ar, "[x86_64] [shift:12] ", 20)
+   if tool_i == 0:
+      ob_mem(ar, ar, "[bazel] ", 8)
+   if tool_i == 1:
+      ob_mem(ar, ar, "[kbuild] ", 9)
+   if saved == 1:
+      ob_mem(ar, ar, "[SAVED]  ", 9)
+   else:
+      ob_mem(ar, ar, "[UNSAVED]", 9)
+   ob_sgr(ar, ar, "0", 1)
+   # Touch-clickable action bar (row 13)
+   ob_goto(ar, ar, 13, 1)
+   ob_sgr(ar, ar, "42;30;1", 7)
+   ob_mem(ar, ar, " [s] Save ", 10)
+   ob_sgr(ar, ar, "0", 1)
+   ob_mem(ar, ar, "  ", 2)
+   ob_sgr(ar, ar, "41;37;1", 7)
+   ob_mem(ar, ar, " [q] Quit ", 10)
+   ob_sgr(ar, ar, "0", 1)
+   ob_mem(ar, ar, "  Tap row | Arrows/jk | Tab", 27)
+   ob_flush(ar, ar, 1)
+   return 0
+
+fun apply_selection(ar):
+   cat = load64(ar + 56)
+   opt = load64(ar + 64)
+   if cat == 1:
+      if opt >= 0 and opt <= 2:
+         store64(ar + 80, opt)
+         store64(ar + 120, 0)
+   if cat == 3:
+      if opt >= 0 and opt <= 1:
+         store64(ar + 96, opt)
+         store64(ar + 120, 0)
+   if cat == 4:
+      if opt >= 0 and opt <= 1:
+         store64(ar + 104, opt)
+         store64(ar + 120, 0)
+   if cat == 5:
+      if opt >= 0 and opt <= 1:
+         store64(ar + 112, opt)
+         store64(ar + 120, 0)
+   return 0
+
+fun read_sgr_num(p, endp, out_next):
+   v = 0
+   cur = p
+   cyc cur < endp:
+      c = load8(cur)
+      if c >= 48 and c <= 57:
+         v = v * 10 + (c - 48)
+         cur = cur + 1
+      else:
+         store64(out_next, cur)
+         return v
+   store64(out_next, cur)
+   return v
+
+fun handle_mouse(ar, col, row):
+   # Bottom action bar row 13: [s] Save (cols 1..10), [q] Quit (cols 13..22)
+   if row == 13:
+      if col >= 1 and col <= 11:
+         save_profile(ar)
+         return 0
+      if col >= 13 and col <= 23:
+         return 1
+      return 0
+   # Left pane categories rows 3..8, cols 1..19
+   if col >= 1 and col <= 19:
+      if row >= 3 and row <= 8:
+         store64(ar + 56, row - 3)
+         store64(ar + 64, 0)
+         store64(ar + 72, 0)
+      return 0
+   # Right pane options rows 3..10, cols 21..56
+   if col >= 21 and col <= 56:
+      cat = load64(ar + 56)
+      cnt = cat_opt_count(cat)
+      oi = row - 3
+      if oi >= 0 and oi < cnt:
+         store64(ar + 64, oi)
+         store64(ar + 72, 1)
+         apply_selection(ar)
+   return 0
+
+ar = syscall(222, 0, 262144, 3, 34, 0 - 1, 0)
+if ar <= 0:
+   say("P-LOADER ERR: arena mmap failed")
+   return 1
+
+orig_t = ar + 4096
+raw_t = ar + 4224
+inb = ar + 4352
+tmp_n = ar + 4608
+
+store64(ar + 56, 0)
+store64(ar + 64, 0)
+store64(ar + 72, 0)
+store64(ar + 80, 0)
+store64(ar + 96, 0)
+store64(ar + 104, 0)
+store64(ar + 112, 0)
+store64(ar + 120, 0)
+
+is_tty = term_enable(ar, orig_t, raw_t)
+if is_tty == 0:
+   # Non-interactive pipe fallback: write default android/arm64/bazel profile
+   save_profile(ar)
+   syscall(215, ar, 262144)
+   say("P-LOADER: non-TTY pipe -> saved default ploader_profile.tsv")
+   return 0
+
+done = 0
+cyc done == 0:
+   draw_ui(ar)
+   nr = syscall(63, 0, inb, 32)
+   if nr <= 0:
+      done = 1
+   else:
+      c0 = load8(inb)
+      if c0 == 113 or c0 == 81:
+         done = 1
+      if c0 == 115 or c0 == 83:
+         save_profile(ar)
+      if c0 == 9:
+         p = load64(ar + 72)
+         if p == 0:
+            store64(ar + 72, 1)
+         else:
+            store64(ar + 72, 0)
+      if c0 == 10 or c0 == 13 or c0 == 32:
+         if load64(ar + 72) == 0:
+            store64(ar + 72, 1)
+         else:
+            apply_selection(ar)
+      if c0 == 107:
+         if load64(ar + 72) == 0:
+            v = load64(ar + 56)
+            if v > 0:
+               store64(ar + 56, v - 1)
+               store64(ar + 64, 0)
+         else:
+            v = load64(ar + 64)
+            if v > 0:
+               store64(ar + 64, v - 1)
+      if c0 == 106:
+         if load64(ar + 72) == 0:
+            v = load64(ar + 56)
+            if v < 5:
+               store64(ar + 56, v + 1)
+               store64(ar + 64, 0)
+         else:
+            v = load64(ar + 64)
+            cnt = cat_opt_count(load64(ar + 56))
+            if v + 1 < cnt:
+               store64(ar + 64, v + 1)
+      if c0 == 104:
+         store64(ar + 72, 0)
+      if c0 == 108:
+         store64(ar + 72, 1)
+      # Escape sequences: Arrows + SGR touch/mouse
+      if c0 == 27 and nr >= 3:
+         if load8(inb + 1) == 91:
+            c2 = load8(inb + 2)
+            # Up arrow ESC [ A
+            if c2 == 65:
+               if load64(ar + 72) == 0:
+                  v = load64(ar + 56)
+                  if v > 0:
+                     store64(ar + 56, v - 1)
+                     store64(ar + 64, 0)
+               else:
+                  v = load64(ar + 64)
+                  if v > 0:
+                     store64(ar + 64, v - 1)
+            # Down arrow ESC [ B
+            if c2 == 66:
+               if load64(ar + 72) == 0:
+                  v = load64(ar + 56)
+                  if v < 5:
+                     store64(ar + 56, v + 1)
+                     store64(ar + 64, 0)
+               else:
+                  v = load64(ar + 64)
+                  cnt = cat_opt_count(load64(ar + 56))
+                  if v + 1 < cnt:
+                     store64(ar + 64, v + 1)
+            # Right arrow ESC [ C
+            if c2 == 67:
+               store64(ar + 72, 1)
+            # Left arrow ESC [ D
+            if c2 == 68:
+               store64(ar + 72, 0)
+            # SGR mouse/touch: ESC [ < btn ; col ; row M
+            if c2 == 60:
+               endp = inb + nr
+               btn = read_sgr_num(inb + 3, endp, tmp_n)
+               p1 = load64(tmp_n) + 1
+               if p1 < endp:
+                  col = read_sgr_num(p1, endp, tmp_n)
+                  p2 = load64(tmp_n) + 1
+                  if p2 < endp:
+                     row = read_sgr_num(p2, endp, tmp_n)
+                     tp = load64(tmp_n)
+                     if tp < endp:
+                        term_ch = load8(tp)
+                        if btn == 0 and term_ch == 77:
+                           if handle_mouse(ar, col, row) == 1:
+                              done = 1
+
+term_restore(ar, orig_t, is_tty)
+saved_end = load64(ar + 120)
+syscall(215, ar, 262144)
+if saved_end == 1:
+   say("P-LOADER: saved ploader_profile.tsv")
+else:
+   say("P-LOADER: exited without saving")
+return 0
