@@ -735,6 +735,17 @@ fun dbg_rpass(st, rp, a, b):
    syscall(64, 1, dbuf, 1)
    return 0
 
+fun dbg_mac(st, tag, nptr, nlen):
+   if load64(st + 224) == 15:
+      dbuf = load64(st + 0) + 298048
+      store8(dbuf, tag)
+      store8(dbuf + 1, 58)
+      syscall(64, 1, dbuf, 2)
+      syscall(64, 1, nptr, nlen)
+      store8(dbuf, 10)
+      syscall(64, 1, dbuf, 1)
+   return 0
+
 fun handle_dir(st, depth):
    src = load64(st + 112)
    n = load64(st + 72)
@@ -1109,6 +1120,7 @@ fun process_buf(st, depth):
                            skip_hws(st)
                            if load64(st + 8) < nread and load8(in_ptr + load64(st + 8)) == 40:
                               store64(st + 176, 1)
+                              dbg_mac(st, 70, iptr, ilen)
                               store64(st + 8, load64(st + 8) + 1)
                               abuf = load64(st + 0) + 327680
                               an = 0
@@ -1297,6 +1309,7 @@ fun process_buf(st, depth):
                                        bi = bi + 1
                         else:
                            store64(st + 176, 1)
+                           dbg_mac(st, 79, iptr, ilen)
                            emit_obj_macro(st, mptr, 0)
                      else:
                         if match_kw(iptr, ilen, "__attribute__") or match_kw(iptr, ilen, "__attribute"):
@@ -1423,6 +1436,7 @@ store64(st + 192, 0)
 store64(st + 200, 0)
 store64(st + 208, 0)
 store64(st + 216, 0)
+store64(st + 224, 0)
 
 fd_ac = syscall(56, 0 - 100, "autoconf_idx.bin", 0, 0)
 if fd_ac >= 0:
@@ -1545,6 +1559,7 @@ if load64(st + 168) == 1:
    same_sz = 0
    store64(st + 176, 1)
    cyc rpass < 16 and load64(st + 176) == 1:
+      store64(st + 224, rpass)
       store64(st + 176, 0)
       fd_r = syscall(56, 0 - 100, "stage_a.i.part", 0, 0)
       if fd_r >= 0:
