@@ -161,6 +161,212 @@ fun emit_obj_macro(st, mptr, depth):
             k = k + 1
    return 0
 
+fun emit_slice_prescan(st, ptr, n, depth):
+   if depth > 4 or n <= 0:
+      i = 0
+      cyc i < n:
+         out_b(st, load8(ptr + i))
+         i = i + 1
+      return 0
+   slbuf = load64(st + 0) + 33882112 + depth * 1024
+   i = 0
+   cyc i < n:
+      ch = load8(ptr + i)
+      if ch == 34 or ch == 39:
+         q = ch
+         out_b(st, ch)
+         i = i + 1
+         sd = 0
+         cyc i < n and sd == 0:
+            sc = load8(ptr + i)
+            out_b(st, sc)
+            if sc == 92 and i + 1 < n:
+               i = i + 1
+               out_b(st, load8(ptr + i))
+               i = i + 1
+            else:
+               i = i + 1
+               if sc == q:
+                  sd = 1
+      else:
+         if is_alpha(ch):
+            ts = i
+            cyc i < n and is_alnum(load8(ptr + i)):
+               i = i + 1
+            tlen = i - ts
+            am = mac_find_all(st, ptr + ts, tlen)
+            did = 0
+            if am > 0:
+               if load8(am + 128) == 1:
+                  j = i
+                  cyc j < n and (load8(ptr + j) == 32 or load8(ptr + j) == 9):
+                     j = j + 1
+                  if j < n and load8(ptr + j) == 40:
+                     j = j + 1
+                     pd = 1
+                     ac = 0
+                     as_pos = j
+                     cyc j < n and pd > 0:
+                        ach = load8(ptr + j)
+                        if ach == 40:
+                           pd = pd + 1
+                        else:
+                           if ach == 41:
+                              pd = pd - 1
+                        if pd > 0:
+                           if ach == 44 and pd == 1:
+                              if ac < 63:
+                                 e0 = as_pos
+                                 e1 = j
+                                 cyc e0 < e1 and (load8(ptr + e0) == 32 or load8(ptr + e0) == 9):
+                                    e0 = e0 + 1
+                                 cyc e1 > e0 and (load8(ptr + e1 - 1) == 32 or load8(ptr + e1 - 1) == 9):
+                                    e1 = e1 - 1
+                                 store64(slbuf + ac * 16, ptr + e0)
+                                 store64(slbuf + ac * 16 + 8, e1 - e0)
+                                 ac = ac + 1
+                              as_pos = j + 1
+                        j = j + 1
+                     if pd == 0:
+                        if ac < 64:
+                           e0 = as_pos
+                           e1 = j - 1
+                           cyc e0 < e1 and (load8(ptr + e0) == 32 or load8(ptr + e0) == 9):
+                              e0 = e0 + 1
+                           cyc e1 > e0 and (load8(ptr + e1 - 1) == 32 or load8(ptr + e1 - 1) == 9):
+                              e1 = e1 - 1
+                           store64(slbuf + ac * 16, ptr + e0)
+                           store64(slbuf + ac * 16 + 8, e1 - e0)
+                        bi = 1
+                        cyc load8(am + 128 + bi) != 2 and load8(am + 128 + bi) != 0:
+                           bi = bi + 1
+                        if load8(am + 128 + bi) == 2:
+                           bi = bi + 1
+                        cyc load8(am + 128 + bi) != 0:
+                           bc = load8(am + 128 + bi)
+                           if bc == 35 and load8(am + 128 + bi + 1) == 35:
+                              bi = bi + 2
+                              cyc load8(am + 128 + bi) == 32 or load8(am + 128 + bi) == 9:
+                                 bi = bi + 1
+                           else:
+                              if is_alpha(bc):
+                                 bts = bi
+                                 cyc is_alnum(load8(am + 128 + bi)):
+                                    bi = bi + 1
+                                 btl = bi - bts
+                                 pi = 1
+                                 pidx = 0
+                                 pm = 0
+                                 cyc load8(am + 128 + pi) != 2 and load8(am + 128 + pi) != 0 and pm == 0:
+                                    ps = pi
+                                    cyc load8(am + 128 + pi) != 44 and load8(am + 128 + pi) != 2 and load8(am + 128 + pi) != 0:
+                                       pi = pi + 1
+                                    plen = pi - ps
+                                    igv = 0
+                                    if plen > 3:
+                                       if load8(am + 128 + pi - 3) == 46:
+                                          if load8(am + 128 + pi - 2) == 46:
+                                             if load8(am + 128 + pi - 1) == 46:
+                                                plen = plen - 3
+                                                igv = 1
+                                    if plen == btl:
+                                       eqp = 1
+                                       qi = 0
+                                       cyc qi < plen and eqp == 1:
+                                          if load8(am + 128 + ps + qi) != load8(am + 128 + bts + qi):
+                                             eqp = 0
+                                          qi = qi + 1
+                                       if eqp == 1:
+                                          if igv == 1:
+                                             gj = pidx
+                                             cyc gj <= ac and gj < 64:
+                                                if gj > pidx:
+                                                   out_b(st, 44)
+                                                gp = load64(slbuf + gj * 16)
+                                                gl = load64(slbuf + gj * 16 + 8)
+                                                gk = 0
+                                                cyc gk < gl:
+                                                   out_b(st, load8(gp + gk))
+                                                   gk = gk + 1
+                                                gj = gj + 1
+                                          else:
+                                             if pidx <= ac and pidx < 64:
+                                                ap2 = 0
+                                                blp = bts - 1
+                                                cyc blp >= 0 and (load8(am + 128 + blp) == 32 or load8(am + 128 + blp) == 9):
+                                                   blp = blp - 1
+                                                if blp >= 1:
+                                                   if load8(am + 128 + blp) == 35 and load8(am + 128 + blp - 1) == 35:
+                                                      ap2 = 1
+                                                brp = bi
+                                                cyc load8(am + 128 + brp) == 32 or load8(am + 128 + brp) == 9:
+                                                   brp = brp + 1
+                                                if load8(am + 128 + brp) == 35 and load8(am + 128 + brp + 1) == 35:
+                                                   ap2 = 1
+                                                sp2 = load64(slbuf + pidx * 16)
+                                                sl2 = load64(slbuf + pidx * 16 + 8)
+                                                if ap2 == 0 and depth < 4:
+                                                   emit_slice_prescan(st, sp2, sl2, depth + 1)
+                                                else:
+                                                   sk = 0
+                                                   cyc sk < sl2:
+                                                      out_b(st, load8(sp2 + sk))
+                                                      sk = sk + 1
+                                          pm = 1
+                                    if load8(am + 128 + pi) == 44:
+                                       pi = pi + 1
+                                       pidx = pidx + 1
+                                 if pm == 0 and match_kw(am + 128 + bts, btl, "__VA_ARGS__"):
+                                    vi = 1
+                                    vidx = 0
+                                    vf = 0
+                                    cyc load8(am + 128 + vi) != 2 and load8(am + 128 + vi) != 0 and vf == 0:
+                                       vps = vi
+                                       cyc load8(am + 128 + vi) != 44 and load8(am + 128 + vi) != 2 and load8(am + 128 + vi) != 0:
+                                          vi = vi + 1
+                                       if vi - vps == 3 and load8(am + 128 + vps) == 46 and load8(am + 128 + vps + 1) == 46 and load8(am + 128 + vps + 2) == 46:
+                                          vf = 1
+                                       else:
+                                          if load8(am + 128 + vi) == 44:
+                                             vi = vi + 1
+                                             vidx = vidx + 1
+                                    if vf == 1:
+                                       vj = vidx
+                                       cyc vj <= ac and vj < 64:
+                                          if vj > vidx:
+                                             out_b(st, 44)
+                                          vp2 = load64(slbuf + vj * 16)
+                                          vl2 = load64(slbuf + vj * 16 + 8)
+                                          vk = 0
+                                          cyc vk < vl2:
+                                             out_b(st, load8(vp2 + vk))
+                                             vk = vk + 1
+                                          vj = vj + 1
+                                       pm = 1
+                                 if pm == 0:
+                                    qk = 0
+                                    cyc qk < btl:
+                                       out_b(st, load8(am + 128 + bts + qk))
+                                       qk = qk + 1
+                              else:
+                                 out_b(st, bc)
+                                 bi = bi + 1
+                        i = j
+                        did = 1
+               else:
+                  if load8(am + 128) != 1:
+                     emit_obj_macro(st, am, depth + 1)
+                     did = 1
+            if did == 0:
+               qk = 0
+               cyc qk < tlen:
+                  out_b(st, load8(ptr + ts + qk))
+                  qk = qk + 1
+         else:
+            out_b(st, ch)
+            i = i + 1
+   return 0
+
 fun emit_builtin_expect(st):
    skip_hws(st)
    ap = load64(st + 8)
@@ -1412,10 +1618,20 @@ fun process_buf(st, depth):
                                                             emit_obj_macro(st, am, 0)
                                                             did_exp = 1
                                                       if did_exp == 0:
-                                                         ai = 0
-                                                         cyc ai < alen_arg:
-                                                            out_b(st, load8(aptr_arg + ai))
-                                                            ai = ai + 1
+                                                         has_par = 0
+                                                         if adj_paste == 0:
+                                                            hp = 0
+                                                            cyc hp < alen_arg and has_par == 0:
+                                                               if load8(aptr_arg + hp) == 40:
+                                                                  has_par = 1
+                                                               hp = hp + 1
+                                                         if has_par == 1:
+                                                            emit_slice_prescan(st, aptr_arg, alen_arg, 0)
+                                                         else:
+                                                            ai = 0
+                                                            cyc ai < alen_arg:
+                                                               out_b(st, load8(aptr_arg + ai))
+                                                               ai = ai + 1
                                                 matched = 1
                                           if load8(mptr + 128 + pi) == 44:
                                              pi = pi + 1
@@ -1765,5 +1981,5 @@ if load64(st + 200) != 0:
 if load64(st + 184) != 0:
    syscall(215, load64(st + 184), load64(st + 192))
 syscall(215, arena, 34603008)
-say("P-Roar Part A V80.1 ARM64+rescan+asm+ctr OK")
+say("P-Roar Part A V80.2 ARM64+rescan+argfn+ctr OK")
 return 0
