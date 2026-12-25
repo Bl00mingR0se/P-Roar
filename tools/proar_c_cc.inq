@@ -5153,6 +5153,9 @@ fun c_stmt(st):
          if bc < 32:
             store64(load64(st + 216) + bc * 8, bp)
             store64(st + 224, bc + 1)
+         else:
+            say("OVF:break_32:RC22")
+            store64(st + 136, 22)
          skip_ws(st)
          if peek(st) == 59:
             adv(st)
@@ -5968,9 +5971,12 @@ fun c_func(st):
                      skip_ws(st)
                      if peek(st) == 44 or peek(st) == 41 or peek(st) == 91 or peek(st) == 0:
                         pd = 1
-      if pnlen > 0 and pcount < 16:
-         sym_add(st, pnptr, pnlen)
-         pcount = pcount + 1
+      if pnlen > 0:
+         if pcount < 16:
+            sym_add(st, pnptr, pnlen)
+            pcount = pcount + 1
+         else:
+            say("OVF:param_16")
       skip_ws(st)
       cyc peek(st) != 44 and peek(st) != 41 and peek(st) != 0:
          adv(st)
