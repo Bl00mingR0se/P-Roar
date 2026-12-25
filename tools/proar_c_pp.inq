@@ -1266,7 +1266,7 @@ if load64(st + 64) != 0:
 if load64(st + 168) == 1:
    rpass = 0
    store64(st + 176, 1)
-   cyc rpass < 32 and load64(st + 176) == 1:
+   cyc rpass < 16 and load64(st + 176) == 1:
       store64(st + 176, 0)
       fd_r = syscall(56, 0 - 100, "stage_a.i.part", 0, 0)
       if fd_r >= 0:
