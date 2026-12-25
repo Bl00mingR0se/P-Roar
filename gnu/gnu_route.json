@@ -1,0 +1,86 @@
+{
+  "schema": "proar-gnu-route-v1",
+  "internal": {
+    "abi_layout": [
+      "packed",
+      "aligned",
+      "__aligned__",
+      "__aligned_largest",
+      "may_alias",
+      "transparent_union"
+    ],
+    "elf_meta": [
+      "section",
+      "__section__",
+      "common",
+      "nocommon"
+    ],
+    "linkage": [
+      "weak",
+      "__weak__",
+      "alias",
+      "__alias__",
+      "visibility",
+      "ifunc"
+    ],
+    "cfg": [
+      "noreturn",
+      "__noreturn__"
+    ],
+    "call_abi": [
+      "noplt"
+    ],
+    "hints_noop": [
+      "gnu_inline",
+      "__gnu_inline__",
+      "always_inline",
+      "__always_inline__",
+      "noinline",
+      "__noinline__",
+      "flatten",
+      "no_instrument_function",
+      "__no_instrument_function__",
+      "unused",
+      "__unused__",
+      "used",
+      "__used__",
+      "cold",
+      "__cold__",
+      "hot",
+      "__hot__",
+      "format",
+      "__format__",
+      "malloc",
+      "pure",
+      "const",
+      "nonnull",
+      "sentinel",
+      "no_sanitize",
+      "deprecated"
+    ],
+    "kernel_quals": [
+      "__gnu_inline",
+      "__inline_maybe_unused",
+      "notrace",
+      "__maybe_unused",
+      "__always_unused",
+      "__used",
+      "__visible",
+      "asmlinkage",
+      "__noinline",
+      "__init",
+      "__exit",
+      "__flatten",
+      "__must_check",
+      "__ref",
+      "__no_sanitize_address",
+      "__no_kstack_erase"
+    ]
+  },
+  "user": {
+    "allow_unknown": false,
+    "strict_abi": true,
+    "extra_hints": [],
+    "cli_overrides": {}
+  }
+}
