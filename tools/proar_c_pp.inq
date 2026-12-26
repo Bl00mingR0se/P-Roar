@@ -800,6 +800,14 @@ fun handle_dir(st, depth):
                   fd_inc = try_open_prefix(fbuf, "lib/zstd/compress/", 18, src + fs, flen)
                if fd_inc < 0:
                   fd_inc = try_open_prefix(fbuf, "lib/zstd/common/", 16, src + fs, flen)
+               if fd_inc < 0:
+                  fd_inc = try_open_prefix(fbuf, "lib/xz/", 7, src + fs, flen)
+               if fd_inc < 0:
+                  fd_inc = try_open_prefix(fbuf, "kernel/sched/", 13, src + fs, flen)
+               if fd_inc < 0:
+                  fd_inc = try_open_prefix(fbuf, "kernel/cgroup/", 14, src + fs, flen)
+               if fd_inc < 0:
+                  fd_inc = try_open_prefix(fbuf, "mm/", 3, src + fs, flen)
                if fd_inc >= 0:
                   skip_eol(st)
                   include_file(st, fd_inc, depth, src + fs, flen)
