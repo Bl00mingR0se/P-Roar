@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # P-Roar .ptool Module: tools/proar_zip.inq (mod_id = 64)
 # License: Apache-2.0
 # Purpose: Zero-decompression ZIP/APK/JAR STORE writer & header validator.

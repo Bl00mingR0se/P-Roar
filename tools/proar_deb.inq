@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
 # tools/proar_deb.inq - Streaming pure-.inq Debian .deb archive emitter (Wave 1)
 # Single 64 KiB fixed mmap arena | Zero tar/dpkg/ar external dependencies

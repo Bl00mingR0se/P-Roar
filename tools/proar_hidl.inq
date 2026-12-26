@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # P-Roar Core Group 3 (2/4): tools/proar_hidl.inq
 # License: Apache-2.0
 # Purpose: Legacy/Treble .hal HIDL interface detector, exact keyword classifier,

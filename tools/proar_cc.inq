@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
 # tools/proar_cc.inq - Minimal AArch64 ELF64 machine-code emitter (zero Clang/GAS)
 # Emits hardened static ELF64 (BTI c landing pad + NX stack + W^X PF_R|PF_X)

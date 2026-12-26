@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # P-Roar Core Glue 2/3: tools/ptool_pack.inq
 # License: Apache-2.0
 # Purpose: Zero-decompression .ptool v1 (PTO1) STORE-only archive writer.

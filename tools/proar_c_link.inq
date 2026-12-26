@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
 # tools/proar_c_link.inq v2 - Pillar 5D 2-Pass Streaming Disk ELF64 Relocation Linker
 # Flat 64 KiB mmap arena | Zero Rust | Zero LLVM | Zero libc | Zero recursion

@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # P-Whisper V1.1: Pure-.inq Controlled Batch Feeder for P-Roar (ARM64 Linux)
 # Companion app in Bl00mingR0se/P-Roar (tools/p_whisper.inq)
 # Zero Rust | Zero LLVM | Zero libc | Zero eager-and OOB reads

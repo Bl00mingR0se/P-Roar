@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
 # tools/proar_cxx.inq v2.0 - Full C++ Subset Lowerer (AArch64, zero-GC, zero-libc)
 # Reads 'in.cpp' -> emits lowered C 'stage_cxx.i' in a 256 KiB mmap arena.

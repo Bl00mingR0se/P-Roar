@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # Apache License 2.0 - copied from Inquisition-language/bootstrap/p_roar_chain_link_arm64.inq
 # P-Roar Chain-Link V3-ARM64 (pure Inquisition, 128 KiB flat arena, Termux/aarch64 syscalls)
 # Same crash-safe pairwise incremental linker as V2, using state struct st

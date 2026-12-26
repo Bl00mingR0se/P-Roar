@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
 # tools/proar_harness_kernel_multi.sh - Multi-file GrapheneOS kernel C stress test (v2 diag)
 # Drives BOTH pipelines natively on ARM64 (or via qemu-aarch64-static in CI):

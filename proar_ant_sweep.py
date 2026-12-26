@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 """P-Roar Ant Colony Sweep:
   Route A (symlink+verify) || Route B (config) -> AND barrier
   -> Lane C warm-up -> firmware check -> HCID v2 cache via proar_ninja

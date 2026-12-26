@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
 # tools/proar_tui.inq - Phase 3 Skin: MS-Edit VT100/ANSI Chrome + .ptool Toggle View
 # Zero ncurses | Zero libc | Zero heap | Single 16 KiB mmap arena

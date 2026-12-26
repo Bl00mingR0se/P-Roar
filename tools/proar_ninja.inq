@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
 # Adapted in part from Ninja (Copyright Google Inc., Apache License 2.0)
 # tools/proar_ninja.inq v4 - Full Zero-GC Ninja Core (Phase 1+2+3+4, AArch64)

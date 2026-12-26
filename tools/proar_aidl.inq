@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # P-Roar Core Group 3 (1/4): tools/proar_aidl.inq
 # License: Apache-2.0
 # Purpose: .aidl IPC interface lexer, exact keyword classifier, method counter

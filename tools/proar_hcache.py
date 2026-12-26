@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
 # tools/proar_hcache.py - Auto-triggered fat-header scanner & incremental pre-cacher for P-Roar
 #

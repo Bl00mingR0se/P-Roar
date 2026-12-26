@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # P-Roar Core Group 3 (4/4): tools/proar_aapt.inq - CORE BATCH 1
 # License: Apache-2.0
 # Purpose: Android binary resource chunk (ResChunk_header, ResTable_header,

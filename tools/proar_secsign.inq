@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # P-Roar .ptool Module: tools/proar_secsign.inq (mod_id = 4096)
 # License: Apache-2.0
 # Purpose: Dedicated on-demand secure-signing .ptool (spare bit 12 of u16 mask).

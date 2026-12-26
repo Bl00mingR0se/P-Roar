@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
 # tools/proar_dyn.inq - Opt-in W^X dynamic shard verifier, symbol resolver & RX mapper
 # Built on top of PCACHE01 (.pcache) export/import tables; zero cost when unused.

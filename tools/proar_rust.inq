@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # P-Roar .ptool Module: tools/proar_rust.inq (mod_id = 32)
 # License: Apache-2.0
 # Purpose: Thin on-demand Rust crate driver/bridge for Microdroid & GrapheneOS.

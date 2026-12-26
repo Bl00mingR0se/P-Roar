@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # P-Roar Core Module: tools/proar_stage.inq
 # License: Apache-2.0
 # Purpose: Sequential URL/manifest stager ("The Stager").

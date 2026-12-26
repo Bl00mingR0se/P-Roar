@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # P-Roar Module: tools/proar_java.inq (Pass A - On-Demand Java/ClassFile Tool)
 # License: Apache-2.0
 # Targets: Java SE 24 (major 45..68) & Java SE 26 (major 45..70)

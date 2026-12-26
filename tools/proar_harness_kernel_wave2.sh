@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
 # tools/proar_harness_kernel_wave2.sh - Wave 2 harder GrapheneOS kernel_common-6.18 C stress test
 # Pulls ONE real file at a time (-s sequential), runs proar_c_pp -> proar_c_cc -> inq_imgbuild,

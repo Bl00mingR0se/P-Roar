@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
 # tools/proar_strpool.inq - Shared zero-copy slice & interned string pool
 # Pure Inquisition V1.0 | Single 64 KiB fixed mmap arena | Zero heap / zero libc

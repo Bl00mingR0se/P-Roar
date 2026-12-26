@@ -1,4 +1,6 @@
 #!/bin/sh
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
 # tools/proar_build_chunks.sh - Incremental .pcache chunk verifier + ARM64 shard merger
 # Usage: sh tools/proar_build_chunks.sh <out.bin> <manifest.pmanifest> <shard1.pcache> [shard2.pcache ...]

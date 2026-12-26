@@ -1,4 +1,6 @@
 #!/bin/sh
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
 # tools/proar_stream.sh - Single-file streaming builder driver for INQIMG01
 # Pulls ONE file at a time -> optional compile -> appends to single .img -> deletes temp -> seals

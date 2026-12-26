@@ -1,4 +1,6 @@
 #!/bin/sh
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # Apache License 2.0 - End-to-end C -> hardened ARM64 ELF64 -> sealed INQIMG01 pipeline
 # Usage: sh tools/proar_build_c.sh <in.c> <out.img>
 set -eu

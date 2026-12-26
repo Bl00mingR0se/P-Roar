@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # P-Roar Core Glue 3/3: tools/proar_fetch.inq
 # License: Apache-2.0
 # Purpose: Thin -u:<source> classifier & sequential pull-compile-drop tracker.

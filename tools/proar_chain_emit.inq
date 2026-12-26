@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # Apache License 2.0 - copied from Inquisition-language/bootstrap/p_roar_chain_emit_arm64.inq
 # P-Roar Chain-Emit V4-ARM64 (pure Inquisition, 128 KiB flat arena, Termux/aarch64 syscalls)
 # Finalizes chain_state.bin + chain_{text,rodata,data,syms,rels}.bin into

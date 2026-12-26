@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # P-Roar Core Group 5 Wave 2 (1/2): tools/proar_pe.inq
 # License: Apache-2.0
 # Purpose: Windows PE/COFF (PE32+) header validator, DOS stub, COFF/Optional header

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 """Target-aware Kconfig updater & public-repo scrubber for P-Roar.
 
 - tools/aosp.repo holds all target metadata (name, source_uri, branch, source_sha256, cfg_dir).

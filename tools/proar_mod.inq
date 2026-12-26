@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # P-Roar Core Glue 1/3: tools/proar_mod.inq
 # License: Apache-2.0
 # Synced to finalized 12-bit .ptool v1 (PTO1) module contract (u16, 4 bits spare).

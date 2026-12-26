@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
 # tools/proar_soong.inq v2.2 - Phoenix Soong (P-Soong)
 # Zero-GC JSON-like Android.bp -> build.ninja compiler driver (AArch64)

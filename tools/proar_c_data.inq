@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
 # tools/proar_c_data.inq v3 - Pillar 5B Real .rodata / .data / .bss Symbol Engine
 # Flat 256 KiB mmap arena | Zero Rust | Zero LLVM | Zero libc | Zero recursion

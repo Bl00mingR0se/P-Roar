@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # Apache License 2.0
 # P-Roar Lane C: Pure .inq 1-to-1 port of Linux 6.18 arch/arm64/tools/gen-cpucaps.awk
 # Reads  arch/arm64/tools/cpucaps

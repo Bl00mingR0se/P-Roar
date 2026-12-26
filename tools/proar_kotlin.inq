@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # P-Roar .ptool Module: tools/proar_kotlin.inq (mod_id = 16)
 # License: Apache-2.0
 # Purpose: On-demand Kotlin lexer, exact keyword classifier, declaration counter

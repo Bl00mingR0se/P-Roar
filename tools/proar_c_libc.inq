@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # Apache License 2.0 - ARM64 port of Inquisition-language/bootstrap/p_roar_c_part_e_libc.inq
 # P-Roar C-Bridge Part E: Freestanding libc_mini Runtime Emitter (x86_64)
 # Flat 64 KiB mmap arena | Zero Rust | Zero LLVM | Zero libc

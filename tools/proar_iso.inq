@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # P-Roar Core Group 5 Wave 2 (2/2): tools/proar_iso.inq
 # License: Apache-2.0
 # Purpose: ISO-9660 Primary Volume Descriptor, VDST & El Torito boot catalog

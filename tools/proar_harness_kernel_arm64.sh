@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 set -u
 
 export ARCH=arm64

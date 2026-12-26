@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
 # tools/inq_imgbuild.inq v2 - Single self-growing image builder + 2-pass reloc linker (INQIMG01)
 # Flat 64 KiB mmap arena | Zero libc | Zero heap | Zero GC | lmkd-safe streaming I/O

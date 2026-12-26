@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # Apache License 2.0 - P-Roar C-bridge V10.1 (native AArch64 EM_AARCH64=183 freestanding C subset)
 # 4-Map Memory Layout (zero GC, zero daemon, zero libc):
 #   1. src_map     (PROT_READ mmap)    -> st+0 (ptr), st+8 (len), st+112 (mmap_sz)

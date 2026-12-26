@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # P-Roar .ptool Module: tools/proar_pkg.inq (mod_id = 128)
 # License: Apache-2.0
 # Purpose: Linux .pkg (ustar tar) archive writer, verifier & .PKGINFO emitter.

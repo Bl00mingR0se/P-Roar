@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
 # tools/proar_sec.inq - AArch64 ELF64 hardening auditor (W^X, NX stack, BTI/PAC)
 # Flat 64 KiB mmap arena | Zero heap | Zero GC | pread64 streaming check

@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # P-Roar Core Group 3 (3/4): tools/proar_proto.inq
 # License: Apache-2.0
 # Purpose: Protobuf wire-format encoder/decoder (tags, varint, zigzag, fixed32,

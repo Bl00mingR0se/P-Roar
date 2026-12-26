@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # Apache License 2.0 - ARM64 port of Inquisition-language/bootstrap/p_roar_c_part_a_pp.inq
 # P-Roar C-Bridge Part A: Streaming Preprocessor (x86_64 Linux)
 # Flat 128 KiB mmap arena | Zero Rust | Zero LLVM | Zero libc

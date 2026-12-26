@@ -1,3 +1,5 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
 # Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
 # tools/proar_graph.inq - Streaming build queue & 5 GB RAM ceiling checker
 # Flat 64 KiB mmap arena | Zero heap | Zero GC | Tracks budget vs 5242880 KiB cap
