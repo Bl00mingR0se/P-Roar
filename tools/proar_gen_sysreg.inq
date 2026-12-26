@@ -277,7 +277,12 @@ fun mk_dir_ok(path):
 fun fail_c(in_ptr, in_sz, arena, msg):
    syscall(215, in_ptr, in_sz)
    syscall(215, arena, 262144)
-   say(msg)
+   # say() only takes a quoted string: write the message's bytes
+   n = 0
+   cyc load8(msg + n) != 0:
+      n = n + 1
+   syscall(64, 1, msg, n)
+   say("")
    return 2
 
 # Arena layout (262144 bytes):
