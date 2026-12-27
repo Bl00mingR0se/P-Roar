@@ -183,6 +183,8 @@ jobs:
         uses: actions/checkout@v4
       - name: Checkout Inquisition
         uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256  # the Inquisition repository uses SHA-256 object names
         with:
           repository: Bl00mingR0se/Inquisition-language
           ref: ${{ env.INQ_REF }}
