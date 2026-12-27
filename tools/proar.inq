@@ -400,6 +400,8 @@ fun p_modules(st, i):
       return "--java javac 0"
    if i == 9:
       return "--dex d8 0"
+   if i == 10:
+      return "--rust proar_rust2inq 1"
    return 0
 
 # word k (0..2) of a module row
