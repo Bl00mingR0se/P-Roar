@@ -1,0 +1,31 @@
+package	demo.app
+import	kotlin.math.max as biggest
+import	demo.lib.*
+val	TAG	internal	
+val	raw	public	
+var	counter	private	: Int
+interface	Shape	public	
+interface	Listener	public	
+fun	Listener.on	public	( event : String )
+class	Point	public	( val x : Int , var y : Int = 0 , label : String = "p" ) : Shape
+val	Point.x	public	: Int
+var	Point.y	public	: Int
+enum	Color	public	( val rgb : Int )
+val	Color.rgb	public	: Int
+entry	Color.RED	public	
+entry	Color.GREEN	public	
+companion	Color.Companion	public	
+fun	Color.Companion.parse	public	( s : String ) : Color
+class	Repo	public	@ Inject constructor ( private val db : Db ) : Base ( ) , Closeable by db
+val	Repo.db	private	: Db
+val	Repo.items	public	: MutableList < Map < String , Int > >
+var	Repo.size	public	: Int
+companion	Repo.Factory	public	
+object	Repo.Nested	public	
+var	Repo.Nested.cache	public	: Any ?
+class	Repo.Cursor	public	< out T : Any > where T : Comparable < T >
+fun	Repo.pick	public	( predicate : ( T ) -> Boolean , fallback : T ? = null ) : T ?
+fun	Repo.listen	public	( block : @ Composable RowScope . ( Int ) -> Unit ) : ( Int ) -> Unit
+typealias	Handler	public	
+fun	orDash	private	( )
+val	anything	public	

@@ -5,6 +5,19 @@
 # Purpose: On-demand Kotlin lexer, exact keyword classifier, declaration counter
 #          & <File>Kt companion class-name emitter for proar_dex.inq routing.
 # Zero heap allocation; Stage-0 Inquisition v1.0 clean.
+#
+# proar_kotlin: reads Kotlin sources one file at a time and writes each file's
+# manifest: what it needs (import = male plug) and what it declares
+# (female socket). Bodies are skipped, so RAM stays flat however many files.
+#
+# usage: proar_kotlin FILE.kt [MORE.kt ...]
+#        proar_kotlin @LIST          one path per line
+# output lines, tab separated:
+#   file <path>
+#   package <name>
+#   import <name> [as <alias>]
+#   <kind> <dotted name> <visibility> <signature tokens>
+# kinds: class interface enum object companion entry fun val var typealias
 
 fun mod_id_kotlin():
    return 16
@@ -305,3 +318,1000 @@ fun kotlin_gate_check(mod_mask):
 fun main():
    say("PROAR_KOTLIN PTOOL_16 READY")
    return 0
+
+# ---- manifest reader ----
+fun c_len(p):
+   n = 0
+   cyc load8(p + n) != 0:
+      n = n + 1
+   return n
+
+fun mem_eq(a, b, n):
+   i = 0
+   cyc i < n:
+      if load8(a + i) != load8(b + i):
+         return 0
+      i = i + 1
+   return 1
+
+# st layout (8-byte slots)
+# 0 src  8 src_len  16 toks  24 ntok  32 out  40 out_len  48 name buffer
+# 56 name_len  64 path  72 cmdline  80 failed
+fun put_bytes(st, p, n):
+   out = load64(st + 32)
+   len = load64(st + 40)
+   i = 0
+   cyc i < n:
+      store8(out + len, load8(p + i))
+      len = len + 1
+      if len >= 60000:
+         syscall(64, 1, out, len)
+         len = 0
+      i = i + 1
+   store64(st + 40, len)
+   return 0
+
+fun put_str(st, s):
+   put_bytes(st, s, c_len(s))
+   return 0
+
+fun flush_out(st):
+   if load64(st + 40) > 0:
+      syscall(64, 1, load64(st + 32), load64(st + 40))
+      store64(st + 40, 0)
+   return 0
+
+fun err_str(s):
+   syscall(64, 2, s, c_len(s))
+   return 0
+
+fun err_num(n):
+   buf = syscall(222, 0, 4096, 3, 34, 0 - 1, 0)
+   i = 31
+   done = 0
+   cyc done == 0:
+      store8(buf + i, 48 + n % 10)
+      n = n / 10
+      i = i - 1
+      if n == 0:
+         done = 1
+   syscall(64, 2, buf + i + 1, 31 - i)
+   syscall(215, buf, 4096)
+   return 0
+
+# halt with file:line:col, the reason, the line and a caret
+fun halt_at(st, pos, why, hint):
+   flush_out(st)
+   src = load64(st)
+   line = 1
+   bol = 0
+   i = 0
+   cyc i < pos:
+      if load8(src + i) == 10:
+         line = line + 1
+         bol = i + 1
+      i = i + 1
+   err_str("proar_kotlin halt! ")
+   err_str(load64(st + 64))
+   err_str(":")
+   err_num(line)
+   err_str(":")
+   err_num(pos - bol + 1)
+   err_str(" - ")
+   err_str(why)
+   err_str("\n   ")
+   e = bol
+   n = load64(st + 8)
+   cyc e < n:
+      if load8(src + e) == 10:
+         n = e
+      else:
+         e = e + 1
+   syscall(64, 2, src + bol, e - bol)
+   err_str("\n   ")
+   i = bol
+   cyc i < pos:
+      err_str(" ")
+      i = i + 1
+   err_str("^\n  Hint: ")
+   err_str(hint)
+   err_str("\n")
+   syscall(94, 1)
+   return 0
+
+fun at(st, i):
+   if i >= load64(st + 8):
+      return 0
+   return load8(load64(st) + i)
+
+fun is_alpha(c):
+   if c >= 128:
+      return 1
+   if c == 95:
+      return 1
+   if c >= 65 and c <= 90:
+      return 1
+   if c >= 97 and c <= 122:
+      return 1
+   return 0
+
+fun is_digit(c):
+   if c >= 48 and c <= 57:
+      return 1
+   return 0
+
+fun is_word(c):
+   if is_alpha(c) == 1:
+      return 1
+   return is_digit(c)
+
+# token record: 32 bytes [start, len, type, newline_before]
+# types: 1 word, 2 number, 3 string, 4 char, 5 punct
+fun add_tok(st, start, len, type, nl):
+   n = load64(st + 24)
+   if n >= 200000:
+      halt_at(st, start, "file has more than 200,000 tokens", "split the file")
+   t = load64(st + 16) + n * 32
+   store64(t, start)
+   store64(t + 8, len)
+   store64(t + 16, type)
+   store64(t + 24, nl)
+   store64(st + 24, n + 1)
+   return 0
+
+# /* */ comments nest in Kotlin
+fun skip_block_comment(st, i):
+   start = i
+   depth = 0
+   n = load64(st + 8)
+   cyc i < n:
+      if at(st, i) == 47 and at(st, i + 1) == 42:
+         depth = depth + 1
+         i = i + 2
+      else:
+         if at(st, i) == 42 and at(st, i + 1) == 47:
+            depth = depth - 1
+            i = i + 2
+            if depth == 0:
+               return i
+         else:
+            i = i + 1
+   halt_at(st, start, "comment is never closed", "add */")
+   return i
+
+fun skip_char(st, i):
+   start = i
+   i = i + 1
+   n = load64(st + 8)
+   cyc i < n:
+      c = at(st, i)
+      if c == 92:
+         i = i + 2
+      else:
+         if c == 39:
+            return i + 1
+         if c == 10:
+            halt_at(st, start, "character literal is never closed", "add '")
+         i = i + 1
+   halt_at(st, start, "character literal is never closed", "add '")
+   return i
+
+# code inside ${ } : runs to the matching brace; strings, chars and comments skipped
+fun skip_template(st, i):
+   start = i
+   depth = 1
+   n = load64(st + 8)
+   cyc i < n:
+      c = at(st, i)
+      if c == 34:
+         i = skip_string(st, i)
+      else:
+         if c == 39:
+            i = skip_char(st, i)
+         else:
+            if c == 47 and at(st, i + 1) == 42:
+               i = skip_block_comment(st, i)
+            else:
+               if c == 47 and at(st, i + 1) == 47:
+                  cyc i < n and at(st, i) != 10:
+                     i = i + 1
+               else:
+                  if c == 123:
+                     depth = depth + 1
+                  if c == 125:
+                     depth = depth - 1
+                     if depth == 0:
+                        return i + 1
+                  i = i + 1
+   halt_at(st, start, "string template ${ is never closed", "add }")
+   return i
+
+fun skip_string(st, i):
+   start = i
+   n = load64(st + 8)
+   if at(st, i + 1) == 34 and at(st, i + 2) == 34:
+      i = i + 3
+      cyc i < n:
+         if at(st, i) == 34 and at(st, i + 1) == 34 and at(st, i + 2) == 34:
+            cyc at(st, i) == 34:
+               i = i + 1
+            return i
+         if at(st, i) == 36 and at(st, i + 1) == 123:
+            i = skip_template(st, i + 2)
+         else:
+            i = i + 1
+      halt_at(st, start, "raw string is never closed", "add three quotes")
+   i = i + 1
+   cyc i < n:
+      c = at(st, i)
+      if c == 92:
+         i = i + 2
+      else:
+         if c == 34:
+            return i + 1
+         if c == 10:
+            halt_at(st, start, "string is never closed", "add a quote")
+         if c == 36 and at(st, i + 1) == 123:
+            i = skip_template(st, i + 2)
+         else:
+            i = i + 1
+   halt_at(st, start, "string is never closed", "add a quote")
+   return i
+
+fun punct_len(st, i):
+   a = at(st, i)
+   b = at(st, i + 1)
+   if a == 58 and b == 58:
+      return 2
+   if a == 46 and b == 46:
+      return 2
+   if a == 45 and b == 62:
+      return 2
+   if a == 63 and b == 46:
+      return 2
+   if a == 63 and b == 58:
+      return 2
+   if b == 61:
+      if a == 61 or a == 33:
+         if at(st, i + 2) == 61:
+            return 3
+         return 2
+      if a == 60 or a == 62:
+         return 2
+      if a == 43 or a == 45 or a == 42 or a == 47 or a == 37:
+         return 2
+   if a == b:
+      if a == 38 or a == 124 or a == 43 or a == 45:
+         return 2
+   return 1
+
+fun lex(st):
+   i = 0
+   nl = 1
+   n = load64(st + 8)
+   store64(st + 24, 0)
+   if at(st, 0) == 35 and at(st, 1) == 33:
+      cyc i < n and at(st, i) != 10:
+         i = i + 1
+   if at(st, 0) == 239 and at(st, 1) == 187 and at(st, 2) == 191:
+      i = 3
+   cyc i < n:
+      c = at(st, i)
+      if c == 10:
+         nl = 1
+         i = i + 1
+      else:
+         if c == 32 or c == 9 or c == 13:
+            i = i + 1
+         else:
+            if c == 47 and at(st, i + 1) == 47:
+               cyc i < n and at(st, i) != 10:
+                  i = i + 1
+            else:
+               if c == 47 and at(st, i + 1) == 42:
+                  s = i
+                  i = skip_block_comment(st, i)
+                  cyc s < i:
+                     if at(st, s) == 10:
+                        nl = 1
+                     s = s + 1
+               else:
+                  i = lex_one(st, i, nl)
+                  nl = 0
+   return 0
+
+fun lex_one(st, i, nl):
+   c = at(st, i)
+   s = i
+   if c == 34:
+      i = skip_string(st, i)
+      add_tok(st, s, i - s, 3, nl)
+      return i
+   if c == 39:
+      i = skip_char(st, i)
+      add_tok(st, s, i - s, 4, nl)
+      return i
+   if c == 96:
+      i = i + 1
+      cyc at(st, i) != 96:
+         if at(st, i) == 10 or at(st, i) == 0:
+            halt_at(st, s, "backtick name is never closed", "add `")
+         i = i + 1
+      add_tok(st, s, i + 1 - s, 1, nl)
+      return i + 1
+   if is_digit(c) == 1:
+      return lex_number(st, i, nl)
+   if is_alpha(c) == 1:
+      cyc is_word(at(st, i)) == 1:
+         i = i + 1
+      add_tok(st, s, i - s, 1, nl)
+      return i
+   k = punct_len(st, i)
+   add_tok(st, s, k, 5, nl)
+   return i + k
+
+fun lex_number(st, i, nl):
+   s = i
+   hex = 0
+   if at(st, i) == 48 and (at(st, i + 1) == 120 or at(st, i + 1) == 88):
+      hex = 1
+   done = 0
+   cyc done == 0:
+      c = at(st, i)
+      if is_word(c) == 1:
+         i = i + 1
+         if hex == 0 and (c == 101 or c == 69):
+            if at(st, i) == 43 or at(st, i) == 45:
+               i = i + 1
+      else:
+         if c == 46 and is_digit(at(st, i + 1)) == 1:
+            i = i + 1
+         else:
+            done = 1
+   add_tok(st, s, i - s, 2, nl)
+   return i
+
+# ---- token access
+fun tk(st, k):
+   return load64(st + 16) + k * 32
+
+fun tok_is(st, k, word):
+   if k < 0 or k >= load64(st + 24):
+      return 0
+   t = tk(st, k)
+   n = c_len(word)
+   if load64(t + 8) != n:
+      return 0
+   return mem_eq(load64(st) + load64(t), word, n)
+
+fun tok_type(st, k):
+   if k < 0 or k >= load64(st + 24):
+      return 0
+   return load64(tk(st, k) + 16)
+
+fun tok_nl(st, k):
+   if k < 0 or k >= load64(st + 24):
+      return 1
+   return load64(tk(st, k) + 24)
+
+# a token; newlines and tabs inside strings are written as \n and \t
+fun put_tok(st, k):
+   t = tk(st, k)
+   p = load64(st) + load64(t)
+   n = load64(t + 8)
+   i = 0
+   cyc i < n:
+      c = load8(p + i)
+      if c == 10:
+         put_str(st, "\\n")
+      else:
+         if c == 9:
+            put_str(st, "\\t")
+         else:
+            if c != 13:
+               put_bytes(st, p + i, 1)
+      i = i + 1
+   return 0
+
+# tokens a .. b-1 joined with single spaces
+fun put_range(st, a, b):
+   k = a
+   cyc k < b:
+      if k > a:
+         put_str(st, " ")
+      put_tok(st, k)
+      k = k + 1
+   return 0
+
+# index after the bracket group that opens at k
+fun skip_group(st, k):
+   depth = 0
+   n = load64(st + 24)
+   s = k
+   cyc k < n:
+      if tok_type(st, k) == 5:
+         if tok_is(st, k, "(") == 1 or tok_is(st, k, "[") == 1 or tok_is(st, k, "{") == 1:
+            depth = depth + 1
+         if tok_is(st, k, ")") == 1 or tok_is(st, k, "]") == 1 or tok_is(st, k, "}") == 1:
+            depth = depth - 1
+            if depth == 0:
+               return k + 1
+      k = k + 1
+   halt_at(st, load64(tk(st, s)), "bracket is never closed", "add the matching bracket")
+   return n
+
+# index after <...> at k (type arguments)
+fun skip_angles(st, k):
+   depth = 0
+   n = load64(st + 24)
+   s = k
+   cyc k < n:
+      if tok_is(st, k, "<") == 1:
+         depth = depth + 1
+         k = k + 1
+      else:
+         if tok_is(st, k, ">") == 1:
+            depth = depth - 1
+            k = k + 1
+            if depth == 0:
+               return k
+         else:
+            if tok_is(st, k, "(") == 1 or tok_is(st, k, "[") == 1:
+               k = skip_group(st, k)
+            else:
+               k = k + 1
+   halt_at(st, load64(tk(st, s)), "< is never closed", "add >")
+   return n
+
+# annotations only: "label@" and "this@Name" are labels, not annotations
+fun skip_annotation(st, k):
+   if k > 0:
+      if tok_type(st, k - 1) == 1:
+         if load64(tk(st, k - 1)) + load64(tk(st, k - 1) + 8) == load64(tk(st, k)):
+            if tok_type(st, k + 1) == 1 and tok_nl(st, k + 1) == 0:
+               if load64(tk(st, k)) + 1 == load64(tk(st, k + 1)):
+                  return k + 2
+            return k + 1
+   if tok_type(st, k + 1) != 1 and tok_is(st, k + 1, "[") == 0:
+      return k + 1
+   k = k + 1
+   if tok_type(st, k) == 1 and tok_is(st, k + 1, ":") == 1:
+      k = k + 2
+   if tok_is(st, k, "[") == 1:
+      return skip_group(st, k)
+   k = k + 1
+   cyc tok_is(st, k, ".") == 1:
+      k = k + 2
+   if tok_is(st, k, "<") == 1:
+      k = skip_angles(st, k)
+   if tok_is(st, k, "(") == 1 and tok_nl(st, k) == 0:
+      e = skip_group(st, k)
+      # "@Composable () -> Unit": the parens belong to the function type
+      if tok_is(st, e, "->") == 0:
+         return e
+   return k
+
+# index after the type that starts at k
+fun skip_type(st, k):
+   cyc tok_is(st, k, "@") == 1:
+      k = skip_annotation(st, k)
+   if tok_is(st, k, "suspend") == 1:
+      k = k + 1
+   if tok_is(st, k, "(") == 1:
+      k = skip_group(st, k)
+   else:
+      k = k + 1
+      if tok_is(st, k, "<") == 1:
+         k = skip_angles(st, k)
+   more = 1
+   cyc more == 1:
+      more = 0
+      if tok_is(st, k, "?") == 1:
+         k = k + 1
+         more = 1
+      if tok_is(st, k, "?:") == 1 or tok_is(st, k, "&") == 1:
+         k = skip_type(st, k + 1)
+         more = 1
+      if tok_is(st, k, ".") == 1 or tok_is(st, k, "?.") == 1:
+         k = k + 1
+         if tok_is(st, k, "(") == 1:
+            k = skip_group(st, k)
+         else:
+            k = k + 1
+            if tok_is(st, k, "<") == 1:
+               k = skip_angles(st, k)
+         more = 1
+      if tok_is(st, k, "->") == 1:
+         k = skip_type(st, k + 1)
+         more = 1
+   return k
+
+# ---- names: a dotted container path kept in the name buffer
+fun name_push(st, k):
+   nb = load64(st + 48)
+   len = load64(st + 56)
+   t = tk(st, k)
+   n = load64(t + 8)
+   if len + n + 2 >= 4000:
+      halt_at(st, load64(t), "names nest too deeply", "flatten the classes")
+   if len > 0:
+      store8(nb + len, 46)
+      len = len + 1
+   i = 0
+   cyc i < n:
+      store8(nb + len, load8(load64(st) + load64(t) + i))
+      len = len + 1
+      i = i + 1
+   store64(st + 56, len)
+   return 0
+
+fun name_push_str(st, s):
+   nb = load64(st + 48)
+   len = load64(st + 56)
+   if len > 0:
+      store8(nb + len, 46)
+      len = len + 1
+   i = 0
+   cyc load8(s + i) != 0:
+      store8(nb + len, load8(s + i))
+      len = len + 1
+      i = i + 1
+   store64(st + 56, len)
+   return 0
+
+fun emit_head(st, kind, vis):
+   put_str(st, kind)
+   put_str(st, "\t")
+   put_bytes(st, load64(st + 48), load64(st + 56))
+   put_str(st, "\t")
+   if vis == 1:
+      put_str(st, "private")
+   if vis == 2:
+      put_str(st, "internal")
+   if vis == 3:
+      put_str(st, "protected")
+   if vis == 0:
+      put_str(st, "public")
+   put_str(st, "\t")
+   return 0
+
+# visibility of the declaration whose keyword is at k: look back over modifiers
+fun vis_before(st, k):
+   j = k - 1
+   cyc j >= 0 and tok_type(st, j) == 1:
+      if tok_is(st, j, "private") == 1:
+         return 1
+      if tok_is(st, j, "internal") == 1:
+         return 2
+      if tok_is(st, j, "protected") == 1:
+         return 3
+      if is_modifier(st, j) == 0:
+         return 0
+      j = j - 1
+   return 0
+
+fun has_modifier(st, k, word):
+   j = k - 1
+   cyc j >= 0 and tok_type(st, j) == 1:
+      if tok_is(st, j, word) == 1:
+         return 1
+      if is_modifier(st, j) == 0:
+         return 0
+      j = j - 1
+   return 0
+
+fun is_modifier(st, j):
+   if tok_is(st, j, "public") == 1 or tok_is(st, j, "open") == 1 or tok_is(st, j, "override") == 1:
+      return 1
+   if tok_is(st, j, "abstract") == 1 or tok_is(st, j, "final") == 1 or tok_is(st, j, "sealed") == 1:
+      return 1
+   if tok_is(st, j, "data") == 1 or tok_is(st, j, "enum") == 1 or tok_is(st, j, "annotation") == 1:
+      return 1
+   if tok_is(st, j, "value") == 1 or tok_is(st, j, "inline") == 1 or tok_is(st, j, "inner") == 1:
+      return 1
+   if tok_is(st, j, "lateinit") == 1 or tok_is(st, j, "const") == 1 or tok_is(st, j, "suspend") == 1:
+      return 1
+   if tok_is(st, j, "tailrec") == 1 or tok_is(st, j, "operator") == 1 or tok_is(st, j, "infix") == 1:
+      return 1
+   if tok_is(st, j, "external") == 1 or tok_is(st, j, "expect") == 1 or tok_is(st, j, "actual") == 1:
+      return 1
+   if tok_is(st, j, "private") == 1 or tok_is(st, j, "internal") == 1 or tok_is(st, j, "protected") == 1:
+      return 1
+   if tok_is(st, j, "companion") == 1 or tok_is(st, j, "noinline") == 1 or tok_is(st, j, "crossinline") == 1:
+      return 1
+   return tok_is(st, j, "vararg") | tok_is(st, j, "fun")
+
+# 1 when a new declaration starts at k (at the current bracket depth)
+fun starts_decl(st, k):
+   if tok_type(st, k) != 1:
+      return 0
+   if tok_is(st, k - 1, "::") == 1 or tok_is(st, k - 1, ".") == 1 or tok_is(st, k - 1, "?.") == 1:
+      return 0
+   if tok_is(st, k, "class") == 1 or tok_is(st, k, "interface") == 1:
+      return 1
+   if tok_is(st, k, "val") == 1 or tok_is(st, k, "var") == 1 or tok_is(st, k, "typealias") == 1:
+      return 1
+   if tok_is(st, k, "object") == 1:
+      if tok_type(st, k + 1) == 1 and tok_nl(st, k + 1) == 0:
+         return 1
+      return tok_is(st, k - 1, "companion")
+   if tok_is(st, k, "fun") == 1:
+      if tok_is(st, k + 1, "(") == 1:
+         e = skip_group(st, k + 1)
+         return tok_is(st, e, ".")
+      return 1
+   return 0
+
+# val / var: k is the keyword; returns the index after the header
+fun do_property(st, k, emit):
+   kw = k
+   k = k + 1
+   if tok_is(st, k, "<") == 1:
+      k = skip_angles(st, k)
+   if tok_is(st, k, "(") == 1:
+      return skip_group(st, k)
+   cyc tok_is(st, k, "@") == 1:
+      k = skip_annotation(st, k)
+   name = k
+   more = 1
+   cyc more == 1:
+      more = 0
+      if tok_is(st, k, "(") == 1:
+         k = skip_group(st, k)
+      else:
+         name = k
+         k = k + 1
+         if tok_is(st, k, "<") == 1:
+            k = skip_angles(st, k)
+      cyc tok_is(st, k, "?") == 1:
+         k = k + 1
+      if tok_is(st, k, ".") == 1 or tok_is(st, k, "?.") == 1:
+         k = k + 1
+         more = 1
+   sig = k
+   end = k
+   if tok_is(st, k, ":") == 1:
+      end = skip_type(st, k + 1)
+   if emit == 1:
+      mark = load64(st + 56)
+      name_push(st, name)
+      if tok_is(st, kw, "val") == 1:
+         emit_head(st, "val", vis_before(st, kw))
+      else:
+         emit_head(st, "var", vis_before(st, kw))
+      put_range(st, sig, end)
+      put_str(st, "\n")
+      store64(st + 56, mark)
+   return end
+
+# fun: k is the keyword; returns the index after the signature
+fun do_fun(st, k):
+   kw = k
+   k = k + 1
+   if tok_is(st, k, "<") == 1:
+      k = skip_angles(st, k)
+   cyc tok_is(st, k, "@") == 1:
+      k = skip_annotation(st, k)
+   name = k
+   found = 0
+   cyc found == 0:
+      if k >= load64(st + 24):
+         halt_at(st, load64(tk(st, kw)), "fun has no parameter list", "add ( ) after the name")
+      if tok_is(st, k, "(") == 1:
+         e = skip_group(st, k)
+         if tok_is(st, e, ".") == 1 or tok_is(st, e, "?") == 1 or tok_is(st, e, "?.") == 1:
+            k = e
+         else:
+            found = 1
+      else:
+         if tok_is(st, k, "<") == 1:
+            k = skip_angles(st, k)
+         else:
+            if tok_type(st, k) == 1:
+               name = k
+            k = k + 1
+   params = k
+   end = skip_group(st, k)
+   if tok_is(st, end, ":") == 1:
+      end = skip_type(st, end + 1)
+   mark = load64(st + 56)
+   name_push(st, name)
+   emit_head(st, "fun", vis_before(st, kw))
+   put_range(st, params, end)
+   put_str(st, "\n")
+   store64(st + 56, mark)
+   return end
+
+# primary constructor val/var parameters are properties of the class
+fun do_ctor(st, k):
+   end = skip_group(st, k)
+   i = k + 1
+   cyc i < end - 1:
+      if tok_is(st, i, "@") == 1:
+         i = skip_annotation(st, i)
+      else:
+         if tok_is(st, i, "(") == 1 or tok_is(st, i, "{") == 1 or tok_is(st, i, "[") == 1:
+            i = skip_group(st, i)
+         else:
+            if tok_is(st, i, "val") == 1 or tok_is(st, i, "var") == 1:
+               i = do_property(st, i, 1)
+            else:
+               i = i + 1
+   return end
+
+# class, interface, object, companion: k is the keyword
+fun do_class(st, k):
+   kw = k
+   kind = "class"
+   if tok_is(st, kw, "interface") == 1:
+      kind = "interface"
+   if tok_is(st, kw, "object") == 1:
+      kind = "object"
+      if has_modifier(st, kw, "companion") == 1:
+         kind = "companion"
+   is_enum = has_modifier(st, kw, "enum")
+   if is_enum == 1:
+      kind = "enum"
+   vis = vis_before(st, kw)
+   k = k + 1
+   mark = load64(st + 56)
+   named = 1
+   if has_modifier(st, kw, "companion") == 1:
+      if tok_type(st, k) != 1 or tok_nl(st, k) == 1:
+         named = 0
+   if named == 1:
+      name_push(st, k)
+      k = k + 1
+   else:
+      name_push_str(st, "Companion")
+   sig = k
+   if tok_is(st, k, "<") == 1:
+      k = skip_angles(st, k)
+   # "private constructor(" with its annotations
+   j = k
+   cyc tok_is(st, j, "@") == 1 or (tok_type(st, j) == 1 and is_modifier(st, j) == 1):
+      if tok_is(st, j, "@") == 1:
+         j = skip_annotation(st, j)
+      else:
+         j = j + 1
+   if tok_is(st, j, "constructor") == 1:
+      k = j + 1
+   ctor = 0
+   if tok_is(st, k, "(") == 1:
+      ctor = k
+      k = skip_group(st, k)
+   if tok_is(st, k, ":") == 1 or tok_is(st, k, "where") == 1:
+      k = k + 1
+      done = 0
+      cyc done == 0:
+         if k >= load64(st + 24) or tok_is(st, k, "{") == 1 or tok_is(st, k, "}") == 1:
+            done = 1
+         else:
+            if starts_decl(st, k) == 1 or (tok_nl(st, k) == 1 and (tok_is(st, k, "@") == 1 or is_modifier(st, k) == 1 or tok_is(st, k, "init") == 1 or tok_is(st, k, "constructor") == 1)):
+               done = 1
+            else:
+               if tok_is(st, k, "(") == 1 or tok_is(st, k, "[") == 1:
+                  k = skip_group(st, k)
+               else:
+                  if tok_is(st, k, "<") == 1:
+                     k = skip_angles(st, k)
+                  else:
+                     if tok_is(st, k, "by") == 1 and tok_is(st, k + 1, "object") == 1:
+                        k = k + 2
+                     else:
+                        k = k + 1
+   emit_head(st, kind, vis)
+   put_range(st, sig, k)
+   put_str(st, "\n")
+   if ctor > 0:
+      do_ctor(st, ctor)
+   if tok_is(st, k, "{") == 1:
+      end = skip_group(st, k)
+      if is_enum == 1:
+         k = do_entries(st, k + 1, end - 1)
+         do_members(st, k, end - 1)
+      else:
+         do_members(st, k + 1, end - 1)
+      k = end
+   store64(st + 56, mark)
+   return k
+
+# enum entries come first, up to ; or the closing brace
+fun do_entries(st, k, end):
+   cyc k < end:
+      cyc tok_is(st, k, "@") == 1:
+         k = skip_annotation(st, k)
+      if tok_is(st, k, ";") == 1:
+         return k + 1
+      if tok_type(st, k) != 1 or starts_decl(st, k) == 1:
+         return k
+      if tok_is(st, k, "companion") == 1 or tok_is(st, k, "init") == 1:
+         return k
+      if is_modifier(st, k) == 1 and tok_type(st, k + 1) == 1 and tok_nl(st, k + 1) == 0:
+         return k
+      mark = load64(st + 56)
+      name_push(st, k)
+      emit_head(st, "entry", 0)
+      put_str(st, "\n")
+      store64(st + 56, mark)
+      k = k + 1
+      if tok_is(st, k, "(") == 1:
+         k = skip_group(st, k)
+      if tok_is(st, k, "{") == 1:
+         k = skip_group(st, k)
+      if tok_is(st, k, ",") == 1:
+         k = k + 1
+   return k
+
+# declarations of a file or class body; expressions and blocks are skipped whole
+fun do_members(st, k, end):
+   cyc k < end:
+      if tok_is(st, k, "@") == 1:
+         k = skip_annotation(st, k)
+      else:
+         if starts_decl(st, k) == 1:
+            k = do_decl(st, k)
+         else:
+            if tok_is(st, k, "(") == 1 or tok_is(st, k, "[") == 1 or tok_is(st, k, "{") == 1:
+               k = skip_group(st, k)
+            else:
+               if tok_is(st, k, ")") == 1 or tok_is(st, k, "]") == 1 or tok_is(st, k, "}") == 1:
+                  halt_at(st, load64(tk(st, k)), "closing bracket without an opening one", "remove it or add the opening bracket")
+               k = k + 1
+   return k
+
+fun do_decl(st, k):
+   if tok_is(st, k, "val") == 1 or tok_is(st, k, "var") == 1:
+      return do_property(st, k, 1)
+   if tok_is(st, k, "fun") == 1:
+      if tok_is(st, k + 1, "interface") == 1:
+         return do_class(st, k + 1)
+      return do_fun(st, k)
+   if tok_is(st, k, "typealias") == 1:
+      mark = load64(st + 56)
+      name_push(st, k + 1)
+      emit_head(st, "typealias", vis_before(st, k))
+      put_str(st, "\n")
+      store64(st + 56, mark)
+      k = k + 2
+      if tok_is(st, k, "<") == 1:
+         k = skip_angles(st, k)
+      return skip_type(st, k + 1)
+   return do_class(st, k)
+
+# package a.b.c  /  import a.b.* [as X]; returns the index after it
+fun do_header(st, k):
+   is_import = tok_is(st, k, "import")
+   if is_import == 1:
+      put_str(st, "import\t")
+   else:
+      put_str(st, "package\t")
+   k = k + 1
+   done = 0
+   cyc done == 0:
+      put_tok(st, k)
+      k = k + 1
+      if tok_is(st, k, ".") == 1 and tok_nl(st, k) == 0:
+         put_tok(st, k)
+         k = k + 1
+      else:
+         done = 1
+   if is_import == 1 and tok_is(st, k, "as") == 1 and tok_nl(st, k) == 0:
+      put_str(st, " as ")
+      put_tok(st, k + 1)
+      k = k + 2
+   put_str(st, "\n")
+   if tok_is(st, k, ";") == 1:
+      k = k + 1
+   return k
+
+fun scan_file(st, path):
+   store64(st + 64, path)
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      flush_out(st)
+      err_str("proar_kotlin halt! cannot open ")
+      err_str(path)
+      err_str("\n  Hint: check the path\n")
+      syscall(94, 1)
+   src = load64(st)
+   total = 0
+   done = 0
+   cyc done == 0:
+      n = syscall(63, fd, src + total, 4194304 - total)
+      if n <= 0:
+         done = 1
+      else:
+         total = total + n
+         if total >= 4194304:
+            syscall(57, fd)
+            err_str("proar_kotlin halt! file over 4 MB: ")
+            err_str(path)
+            err_str("\n  Hint: split the file\n")
+            syscall(94, 1)
+   syscall(57, fd)
+   store64(st + 8, total)
+   store64(st + 56, 0)
+   put_str(st, "file\t")
+   put_str(st, path)
+   put_str(st, "\n")
+   lex(st)
+   k = 0
+   ntok = load64(st + 24)
+   cyc k < ntok:
+      if tok_is(st, k, "@") == 1:
+         k = skip_annotation(st, k)
+      else:
+         if tok_is(st, k, "package") == 1 or tok_is(st, k, "import") == 1:
+            k = do_header(st, k)
+         else:
+            do_members(st, k, ntok)
+            k = ntok
+   return 0
+
+fun run_list(st, path, list):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      err_str("proar_kotlin halt! cannot open the list file\n  Hint: check the path\n")
+      syscall(94, 1)
+   total = 0
+   done = 0
+   cyc done == 0:
+      n = syscall(63, fd, list + total, 1048575 - total)
+      if n <= 0:
+         done = 1
+      else:
+         total = total + n
+   syscall(57, fd)
+   store8(list + total, 0)
+   i = 0
+   s = 0
+   cyc i <= total:
+      c = load8(list + i)
+      if c == 10 or i == total:
+         store8(list + i, 0)
+         if i > s:
+            scan_file(st, list + s)
+         s = i + 1
+      i = i + 1
+   return 0
+
+fun main_kt():
+   st = syscall(222, 0, 4096, 3, 34, 0 - 1, 0)
+   store64(st, syscall(222, 0, 4198400, 3, 34, 0 - 1, 0))
+   store64(st + 16, syscall(222, 0, 6400000, 3, 34, 0 - 1, 0))
+   store64(st + 32, syscall(222, 0, 65536, 3, 34, 0 - 1, 0))
+   store64(st + 48, syscall(222, 0, 4096, 3, 34, 0 - 1, 0))
+   cmd = syscall(222, 0, 1048576, 3, 34, 0 - 1, 0)
+   fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
+   total = 0
+   done = 0
+   cyc done == 0:
+      n = syscall(63, fd, cmd + total, 1048575 - total)
+      if n <= 0:
+         done = 1
+      else:
+         total = total + n
+   syscall(57, fd)
+   i = 0
+   cyc i < total and load8(cmd + i) != 0:
+      i = i + 1
+   i = i + 1
+   if i >= total:
+      main()
+      err_str("usage: proar_kotlin FILE.kt [MORE.kt ...] | @LIST\n")
+      return 0
+   cyc i < total:
+      a = cmd + i
+      if load8(a) == 64:
+         list = syscall(222, 0, 1048576, 3, 34, 0 - 1, 0)
+         run_list(st, a + 1, list)
+      else:
+         scan_file(st, a)
+      cyc i < total and load8(cmd + i) != 0:
+         i = i + 1
+      i = i + 1
+   flush_out(st)
+   return 0
+
+syscall(94, main_kt())
