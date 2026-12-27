@@ -1,0 +1,1950 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
+# proar_gradle: tells how a source tree is built, and turns a Gradle project
+# into P-Roar manifests without running Gradle. It reads the build files as
+# text (Kotlin or Groovy), following the parts that declare things. What it
+# cannot work out it writes down as "unresolved" with the file and line, and
+# the run fails: nothing is guessed.
+#
+#   proar_gradle identify DIR
+#   proar_gradle read DIR -o OUTDIR [-P name=value ...]
+#
+# read writes OUTDIR/project.pgm (the modules in build order) and one
+# OUTDIR/<module>.pgm a module:
+#   module :a:b          dir a/b
+#   plugin ID            namespace NAME            applicationId NAME
+#   feature NAME         source SET KIND FOLDER    manifest SET FILE
+#   dep CONFIG project :x
+#   dep CONFIG maven group:name:version           (version - when a BOM gives it)
+#   dep CONFIG platform group:name:version
+#   dep CONFIG files PATH
+#   unresolved FILE:LINE TEXT
+#
+# Token: 0 kind (1 word 2 string 3 number 4 sign 5 end of line), 8 text,
+# 16 line, 24 quote character of a string.
+# Statement: 0 first head token, 8 past the last, 16 block (first statement),
+# 24 else block, 32 next statement, 40 line, 48 has a block, 56 has an else.
+# Value: 0 kind (0 unknown 1 text 2 boolean 3 null), 8 text.
+# State: 0 arena next, 8 arena end, 16 tokens, 24 token count, 32 cursor,
+# 40 file name, 48 source root, 56 -P settings, 64 names (val, extra, ext),
+# 72 catalog, 80 module lines, 88 unresolved count, 96 module names, 104 their
+# folders, 112 output folder, 120 project dependency edges, 128 current module,
+# 136 extra build folder of convention plugins, 144 eval cursor, 152 eval end,
+# 160 unused, 168 envp, 176 one-line functions, 184 how deep in one.
+
+# ---------------------------------------------------------------- basics
+fun slen(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
+
+fun eput(s):
+   syscall(64, 2, s, slen(s))
+   return 0
+
+fun oput(s):
+   syscall(64, 1, s, slen(s))
+   return 0
+
+fun quit():
+   syscall(94, 1)
+   return 0
+
+fun die2(msg, a):
+   eput("proar_gradle halt! ")
+   eput(msg)
+   eput(" ")
+   eput(a)
+   eput("\n")
+   quit()
+   return 0
+
+fun map_mem(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if (p < 0) & (p > (0 - 4096)):
+      die2("out of", "memory")
+   return p
+
+fun alloc(st, n):
+   p = load64(st)
+   q = p + ((n + 15) & (0 - 16))
+   if q > load64(st + 8):
+      die2("out of memory", "(arena)")
+   store64(st, q)
+   return p
+
+fun copy(dst, src, n):
+   i = 0
+   cyc i < n:
+      store8(dst + i, load8(src + i))
+      i = i + 1
+   return 0
+
+fun dup_n(st, p, n):
+   q = alloc(st, n + 1)
+   copy(q, p, n)
+   store8(q + n, 0)
+   return q
+
+fun same(a, b):
+   i = 0
+   cyc load8(a + i) == load8(b + i):
+      if load8(a + i) == 0:
+         return 1
+      i = i + 1
+   return 0
+
+fun starts(p, w):
+   i = 0
+   cyc load8(w + i) != 0:
+      if load8(p + i) != load8(w + i):
+         return 0
+      i = i + 1
+   return 1
+
+fun ends(s, w):
+   n = slen(s)
+   k = slen(w)
+   if k > n:
+      return 0
+   return same(s + n - k, w)
+
+fun num_text(st, v):
+   buf = alloc(st, 32)
+   n = 31
+   more = 1
+   cyc more == 1:
+      n = n - 1
+      q = v / 10
+      store8(buf + n, 48 + v - q * 10)
+      v = q
+      if v == 0:
+         more = 0
+   return buf + n
+
+fun cat2(st, a, b):
+   x = slen(a)
+   y = slen(b)
+   q = alloc(st, x + y + 1)
+   copy(q, a, x)
+   copy(q + x, b, y)
+   store8(q + x + y, 0)
+   return q
+
+fun cat3(st, a, b, c):
+   return cat2(st, cat2(st, a, b), c)
+
+# ---- a list: 0 count, 8 room, 16 items
+fun list_new(st):
+   w = alloc(st, 32)
+   store64(w, 0)
+   store64(w + 8, 16)
+   store64(w + 16, alloc(st, 128))
+   return w
+
+fun list_add(st, w, item):
+   n = load64(w)
+   if n >= load64(w + 8):
+      room = load64(w + 8) * 2
+      data = alloc(st, room * 8)
+      copy(data, load64(w + 16), n * 8)
+      store64(w + 8, room)
+      store64(w + 16, data)
+   store64(load64(w + 16) + n * 8, item)
+   store64(w, n + 1)
+   return 0
+
+fun list_at(w, i):
+   return load64(load64(w + 16) + i * 8)
+
+fun list_has(w, s):
+   i = 0
+   cyc i < load64(w):
+      if same(list_at(w, i), s) != 0:
+         return 1
+      i = i + 1
+   return 0
+
+fun list_add_once(st, w, s):
+   if list_has(w, s) == 0:
+      list_add(st, w, s)
+   return 0
+
+# ---- names and their values: a list of (name, value) pairs
+fun map_put(st, m, name, value):
+   list_add(st, m, name)
+   list_add(st, m, value)
+   return 0
+
+# the latest value of name, or 0
+fun map_get(m, name):
+   i = load64(m) - 2
+   cyc i >= 0:
+      if same(list_at(m, i), name) != 0:
+         return list_at(m, i + 1)
+      i = i - 2
+   return 0
+
+# ---------------------------------------------------------------- files
+fun exists(path):
+   return syscall(48, 0 - 100, path, 0) >= 0
+
+fun is_dir(path):
+   fd = syscall(56, 0 - 100, path, 16384, 0)
+   if fd < 0:
+      return 0
+   syscall(57, fd)
+   return 1
+
+# the whole file, or 0 when it cannot be opened
+fun read_file(st, path):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      return 0
+   buf = alloc(st, 2097152)
+   n = 0
+   r = 1
+   cyc r > 0:
+      r = syscall(63, fd, buf + n, 2097150 - n)
+      if r < 0:
+         die2("cannot read", path)
+      n = n + r
+      if n >= 2097150:
+         die2("file too large:", path)
+   syscall(57, fd)
+   store8(buf + n, 0)
+   # give back what was not used
+   store64(st, buf + ((n + 16) & (0 - 16)))
+   return buf
+
+fun write_lines(st, path, lines):
+   fd = syscall(56, 0 - 100, path, 577, 420)
+   if fd < 0:
+      die2("cannot write", path)
+   i = 0
+   cyc i < load64(lines):
+      line = cat2(st, list_at(lines, i), "\n")
+      syscall(64, fd, line, slen(line))
+      i = i + 1
+   syscall(57, fd)
+   return 0
+
+# ---------------------------------------------------------------- identify
+fun found(st, dir, name, kind, any):
+   if exists(cat3(st, dir, "/", name)) != 0:
+      oput(cat3(st, kind, " ", name))
+      oput("\n")
+      store64(any, 1)
+   return 0
+
+fun identify(st, dir):
+   if is_dir(dir) == 0:
+      die2("no such folder:", dir)
+   any = alloc(st, 8)
+   store64(any, 0)
+   found(st, dir, "settings.gradle.kts", "gradle", any)
+   found(st, dir, "settings.gradle", "gradle", any)
+   if load64(any) == 0:
+      found(st, dir, "build.gradle.kts", "gradle", any)
+      found(st, dir, "build.gradle", "gradle", any)
+   found(st, dir, "Android.bp", "soong", any)
+   found(st, dir, "Kconfig", "kbuild", any)
+   found(st, dir, "Android.mk", "ndk-build", any)
+   found(st, dir, "jni/Android.mk", "ndk-build", any)
+   found(st, dir, "CMakeLists.txt", "cmake", any)
+   found(st, dir, "Cargo.toml", "cargo", any)
+   found(st, dir, "meson.build", "meson", any)
+   found(st, dir, "WORKSPACE", "bazel", any)
+   found(st, dir, "MODULE.bazel", "bazel", any)
+   found(st, dir, "pom.xml", "maven", any)
+   found(st, dir, "build.ninja", "ninja", any)
+   found(st, dir, "Makefile", "make", any)
+   found(st, dir, "AndroidManifest.xml", "apk-folder", any)
+   found(st, dir, "app/src/main/AndroidManifest.xml", "apk-folder", any)
+   if load64(any) == 0:
+      die2("cannot tell how this is built:", dir)
+   return 0
+
+# ---------------------------------------------------------------- tokens
+fun add_token(st, kind, text, line):
+   n = load64(st + 24)
+   if n >= 60000:
+      die2("too many tokens in", load64(st + 40))
+   t = alloc(st, 32)
+   store64(t, kind)
+   store64(t + 8, text)
+   store64(t + 16, line)
+   store64(t + 24, 0)
+   store64(load64(st + 16) + n * 8, t)
+   store64(st + 24, n + 1)
+   return t
+
+fun is_word(c):
+   return ((c >= 97) & (c <= 122)) | ((c >= 65) & (c <= 90)) | ((c >= 48) & (c <= 57)) | (c == 95)
+
+# where a comment or string starting at i ends
+fun skip_comment(s, i):
+   if load8(s + i + 1) == 47:
+      cyc (load8(s + i) != 0) & (load8(s + i) != 10):
+         i = i + 1
+      return i
+   i = i + 2
+   cyc load8(s + i) != 0:
+      if (load8(s + i) == 42) & (load8(s + i + 1) == 47):
+         return i + 2
+      i = i + 1
+   return i
+
+# s[i] is a quote; the token keeps what is inside, backslashes and all
+fun string_token(st, s, i, line):
+   q = load8(s + i)
+   triple = 0
+   if load8(s + i + 1) == q:
+      if load8(s + i + 2) == q:
+         triple = 1
+   step = 1
+   if triple != 0:
+      step = 3
+   a = i + step
+   j = a
+   nest = 0
+   done = 0
+   cyc done == 0:
+      c = load8(s + j)
+      if c == 0:
+         die2("a string is never closed in", load64(st + 40))
+      if (c == 92) & (triple == 0):
+         j = j + 2
+      else:
+         if (c == 36) & (load8(s + j + 1) == 123) & (q == 34):
+            nest = nest + 1
+            j = j + 2
+         else:
+            if (c == 125) & (nest > 0):
+               nest = nest - 1
+               j = j + 1
+            else:
+               closed = 0
+               if (c == q) & (nest == 0):
+                  closed = 1
+                  if triple != 0:
+                     closed = 0
+                     if load8(s + j + 1) == q:
+                        if load8(s + j + 2) == q:
+                           closed = 1
+               if closed != 0:
+                  done = 1
+               else:
+                  j = j + 1
+   t = add_token(st, 2, dup_n(st, s + a, j - a), line)
+   store64(t + 24, q)
+   return j + step
+
+fun tokenize(st, s):
+   store64(st + 24, 0)
+   i = 0
+   line = 1
+   cyc load8(s + i) != 0:
+      c = load8(s + i)
+      d = load8(s + i + 1)
+      if c == 10:
+         add_token(st, 5, "\n", line)
+         line = line + 1
+         i = i + 1
+      else:
+         if (c == 32) | (c == 9) | (c == 13):
+            i = i + 1
+         else:
+            if (c == 47) & ((d == 47) | (d == 42)):
+               j = skip_comment(s, i)
+               cyc i < j:
+                  if load8(s + i) == 10:
+                     line = line + 1
+                  i = i + 1
+            else:
+               if (c == 34) | (c == 39):
+                  j = string_token(st, s, i, line)
+                  cyc i < j:
+                     if load8(s + i) == 10:
+                        line = line + 1
+                     i = i + 1
+               else:
+                  if is_word(c) != 0:
+                     a = i
+                     cyc is_word(load8(s + i)) != 0:
+                        i = i + 1
+                     kind = 1
+                     if (c >= 48) & (c <= 57):
+                        kind = 3
+                     add_token(st, kind, dup_n(st, s + a, i - a), line)
+                  else:
+                     n = 1
+                     if ((c == 61) | (c == 33) | (c == 60) | (c == 62) | (c == 43)) & (d == 61):
+                        n = 2
+                     if ((c == 45) & (d == 62)) | ((c == 63) & (d == 58)) | ((c == 63) & (d == 46)):
+                        n = 2
+                     if ((c == 38) & (d == 38)) | ((c == 124) & (d == 124)):
+                        n = 2
+                     add_token(st, 4, dup_n(st, s + i, n), line)
+                     i = i + n
+   return 0
+
+fun tok(st, i):
+   return load64(load64(st + 16) + i * 8)
+
+fun kind_at(st, i):
+   if i >= load64(st + 24):
+      return 0
+   return load64(tok(st, i))
+
+fun text_at(st, i):
+   if i >= load64(st + 24):
+      return ""
+   return load64(tok(st, i) + 8)
+
+fun sign_at(st, i, s):
+   if kind_at(st, i) != 4:
+      return 0
+   return same(text_at(st, i), s)
+
+fun word_at(st, i, s):
+   if kind_at(st, i) != 1:
+      return 0
+   return same(text_at(st, i), s)
+
+# ---------------------------------------------------------------- statements
+fun next_real(st, i):
+   cyc kind_at(st, i) == 5:
+      i = i + 1
+   return i
+
+# does the line carry on after the end of line at i?
+fun carries_on(st, a, i):
+   if i > a:
+      p = text_at(st, i - 1)
+      if kind_at(st, i - 1) == 4:
+         if (same(p, "=") != 0) | (same(p, ",") != 0) | (same(p, "+") != 0) | (same(p, ".") != 0):
+            return 1
+         if (same(p, "&&") != 0) | (same(p, "||") != 0) | (same(p, "?:") != 0) | (same(p, "->") != 0):
+            return 1
+   j = next_real(st, i)
+   if (sign_at(st, j, ".") != 0) | (sign_at(st, j, "?.") != 0) | (sign_at(st, j, "?:") != 0):
+      return 1
+   if (sign_at(st, j, "&&") != 0) | (sign_at(st, j, "||") != 0) | (sign_at(st, j, "+") != 0):
+      return 1
+   return 0
+
+fun new_statement(st, first):
+   s = alloc(st, 64)
+   store64(s, first)
+   store64(s + 8, first)
+   store64(s + 16, 0)
+   store64(s + 24, 0)
+   store64(s + 32, 0)
+   store64(s + 40, load64(tok(st, first) + 16))
+   store64(s + 48, 0)
+   store64(s + 56, 0)
+   return s
+
+# the statements up to a closing brace or the end; the cursor is left on it
+fun parse_block(st, depth):
+   if depth > 60:
+      die2("blocks nested too deeply in", load64(st + 40))
+   head = 0
+   last = 0
+   cyc 1 == 1:
+      i = load64(st + 32)
+      cyc (kind_at(st, i) == 5) | (sign_at(st, i, ";") != 0):
+         i = i + 1
+      store64(st + 32, i)
+      if (kind_at(st, i) == 0) | (sign_at(st, i, "}") != 0):
+         return head
+      s = statement_at(st, depth)
+      if head == 0:
+         head = s
+      else:
+         store64(last + 32, s)
+      last = s
+   return head
+
+fun statement_at(st, depth):
+   i = load64(st + 32)
+   a = i
+   s = new_statement(st, i)
+   nest = 0
+   done = 0
+   end = 0
+   cyc done == 0:
+      k = kind_at(st, i)
+      if k == 0:
+         done = 1
+      else:
+         if (sign_at(st, i, "(") != 0) | (sign_at(st, i, "[") != 0):
+            nest = nest + 1
+         if (sign_at(st, i, ")") != 0) | (sign_at(st, i, "]") != 0):
+            nest = nest - 1
+         if (nest > 0) & (sign_at(st, i, "{") != 0):
+            nest = nest + 1
+         if (nest > 0) & (sign_at(st, i, "}") != 0):
+            nest = nest - 1
+         if (nest <= 0) & ((k == 5) | (sign_at(st, i, ";") != 0)):
+            if (carries_on(st, a, i) == 0) | (k != 5):
+               done = 1
+         if (nest <= 0) & (sign_at(st, i, "}") != 0):
+            done = 1
+         if (nest <= 0) & (sign_at(st, i, "{") != 0) & (done == 0):
+            if end == 0:
+               end = i
+            store64(st + 32, i + 1)
+            block = parse_block(st, depth + 1)
+            i = load64(st + 32)
+            if sign_at(st, i, "}") == 0:
+               die2("a { is never closed in", load64(st + 40))
+            if load64(s + 48) == 0:
+               store64(s + 16, block)
+               store64(s + 48, 1)
+            # "} else {" belongs to the same statement
+            j = next_real(st, i + 1)
+            if word_at(st, j, "else") != 0:
+               k2 = j + 1
+               cyc (sign_at(st, k2, "{") == 0) & (kind_at(st, k2) != 0) & (kind_at(st, k2) != 5):
+                  k2 = k2 + 1
+               if sign_at(st, k2, "{") != 0:
+                  if word_at(st, j + 1, "if") == 0:
+                     store64(st + 32, k2 + 1)
+                     other = parse_block(st, depth + 1)
+                     store64(s + 24, other)
+                     store64(s + 56, 1)
+                     i = load64(st + 32)
+            # anything chained after the block stays with this statement
+            if (kind_at(st, i + 1) == 5) | (sign_at(st, i + 1, "}") != 0) | (kind_at(st, i + 1) == 0):
+               if carries_on(st, a, i + 1) == 0:
+                  done = 1
+      if done == 0:
+         i = i + 1
+   if end == 0:
+      end = i
+   store64(s + 8, end)
+   if (kind_at(st, i) != 0) & (sign_at(st, i, "}") == 0):
+      i = i + 1
+   if load64(s + 48) != 0:
+      if sign_at(st, i - 1, "}") == 0:
+         if i == load64(st + 32):
+            i = i + 1
+   else:
+      if (sign_at(st, i, "}") != 0) & (i == a):
+         i = i + 1
+   store64(st + 32, i)
+   return s
+
+# tokenizes and parses one file
+fun parse_file(st, path):
+   data = read_file(st, path)
+   if data == 0:
+      die2("cannot read", path)
+   store64(st + 40, path)
+   store64(st + 16, alloc(st, 8 * 60000))
+   tokenize(st, data)
+   store64(st + 32, 0)
+   top = parse_block(st, 0)
+   if kind_at(st, load64(st + 32)) != 0:
+      die2("a } too many in", path)
+   return top
+
+# ---------------------------------------------------------------- values
+fun value(st, kind, text):
+   v = alloc(st, 16)
+   store64(v, kind)
+   store64(v + 8, text)
+   return v
+
+fun unknown(st):
+   return value(st, 0, "")
+
+fun truth(st, b):
+   if b != 0:
+      return value(st, 2, "true")
+   return value(st, 2, "false")
+
+# -P name=value, or null
+fun property(st, name):
+   v = map_get(load64(st + 56), name)
+   if v == 0:
+      return value(st, 3, "null")
+   return value(st, 1, v)
+
+fun env_value(st, name):
+   envp = load64(st + 168)
+   n = slen(name)
+   i = 0
+   cyc load64(envp + i * 8) != 0:
+      e = load64(envp + i * 8)
+      if starts(e, name) != 0:
+         if load8(e + n) == 61:
+            return value(st, 1, e + n + 1)
+      i = i + 1
+   return value(st, 3, "null")
+
+fun named_value(st, name):
+   v = map_get(load64(st + 64), name)
+   if v == 0:
+      return unknown(st)
+   return v
+
+# the text of a string token with its ${...} and $name filled in
+fun filled(st, t):
+   text = load64(t + 8)
+   if load64(t + 24) != 34:
+      return value(st, 1, text)
+   out = alloc(st, 4096)
+   n = 0
+   i = 0
+   cyc load8(text + i) != 0:
+      c = load8(text + i)
+      if n > 3000:
+         return unknown(st)
+      if c == 92:
+         d = load8(text + i + 1)
+         if d == 110:
+            d = 10
+         if d == 116:
+            d = 9
+         store8(out + n, d)
+         n = n + 1
+         i = i + 2
+      else:
+         if c != 36:
+            store8(out + n, c)
+            n = n + 1
+            i = i + 1
+         else:
+            part = 0
+            if load8(text + i + 1) == 123:
+               j = i + 2
+               nest = 1
+               cyc (load8(text + j) != 0) & (nest > 0):
+                  if load8(text + j) == 123:
+                     nest = nest + 1
+                  if load8(text + j) == 125:
+                     nest = nest - 1
+                  j = j + 1
+               part = eval_string(st, dup_n(st, text + i + 2, j - i - 3))
+               i = j
+            else:
+               j = i + 1
+               cyc is_word(load8(text + j)) != 0:
+                  j = j + 1
+               if j == i + 1:
+                  part = value(st, 1, "$")
+               else:
+                  part = named_value(st, dup_n(st, text + i + 1, j - i - 1))
+               i = j
+            if load64(part) == 0:
+               return unknown(st)
+            k = slen(load64(part + 8))
+            if n + k > 3500:
+               return unknown(st)
+            copy(out + n, load64(part + 8), k)
+            n = n + k
+   store8(out + n, 0)
+   return value(st, 1, out)
+
+# an expression given as text (inside a "${ }")
+fun eval_string(st, s):
+   keep_tokens = load64(st + 16)
+   keep_count = load64(st + 24)
+   store64(st + 16, alloc(st, 8 * 512))
+   tokenize(st, s)
+   keep_at = load64(st + 144)
+   keep_end = load64(st + 152)
+   v = eval_range(st, 0, load64(st + 24))
+   store64(st + 144, keep_at)
+   store64(st + 152, keep_end)
+   store64(st + 16, keep_tokens)
+   store64(st + 24, keep_count)
+   return v
+
+# the value of tokens a..z; unknown unless every one is understood
+fun eval_range(st, a, z):
+   store64(st + 144, a)
+   store64(st + 152, z)
+   v = eval_or(st)
+   if load64(st + 144) != z:
+      return unknown(st)
+   return v
+
+fun at_sign(st, s):
+   i = load64(st + 144)
+   if i >= load64(st + 152):
+      return 0
+   return sign_at(st, i, s)
+
+fun eat(st):
+   store64(st + 144, load64(st + 144) + 1)
+   return 0
+
+fun skip_ends(st):
+   cyc (load64(st + 144) < load64(st + 152)) & (kind_at(st, load64(st + 144)) == 5):
+      eat(st)
+   return 0
+
+fun eval_or(st):
+   v = eval_and(st)
+   cyc at_sign(st, "||") != 0:
+      eat(st)
+      w = eval_and(st)
+      if (load64(v) == 2) & (load64(w) == 2):
+         v = truth(st, same(load64(v + 8), "true") | same(load64(w + 8), "true"))
+      else:
+         v = unknown(st)
+   return v
+
+fun eval_and(st):
+   v = eval_equal(st)
+   cyc at_sign(st, "&&") != 0:
+      eat(st)
+      w = eval_equal(st)
+      if (load64(v) == 2) & (load64(w) == 2):
+         v = truth(st, same(load64(v + 8), "true") & same(load64(w + 8), "true"))
+      else:
+         v = unknown(st)
+   return v
+
+fun eval_equal(st):
+   v = eval_elvis(st)
+   op = 0
+   if at_sign(st, "==") != 0:
+      op = 1
+   if at_sign(st, "!=") != 0:
+      op = 2
+   if op == 0:
+      return v
+   eat(st)
+   w = eval_elvis(st)
+   if (load64(v) == 0) | (load64(w) == 0):
+      return unknown(st)
+   eq = 0
+   if load64(v) == load64(w):
+      eq = same(load64(v + 8), load64(w + 8))
+   if op == 2:
+      eq = 1 - eq
+   return truth(st, eq)
+
+fun eval_elvis(st):
+   v = eval_unary(st)
+   cyc at_sign(st, "?:") != 0:
+      eat(st)
+      w = eval_unary(st)
+      if load64(v) == 3:
+         v = w
+   return v
+
+fun eval_unary(st):
+   skip_ends(st)
+   if at_sign(st, "!") != 0:
+      eat(st)
+      v = eval_unary(st)
+      if load64(v) != 2:
+         return unknown(st)
+      return truth(st, 1 - same(load64(v + 8), "true"))
+   return eval_postfix(st)
+
+# "(" one expression ")" after a call; unknown when it is anything else
+fun call_argument(st):
+   if at_sign(st, "(") == 0:
+      return unknown(st)
+   eat(st)
+   v = unknown(st)
+   if at_sign(st, ")") == 0:
+      v = eval_or(st)
+   if at_sign(st, ")") == 0:
+      skip_brackets(st, 1)
+      return unknown(st)
+   eat(st)
+   return v
+
+fun skip_brackets(st, nest):
+   cyc (load64(st + 144) < load64(st + 152)) & (nest > 0):
+      if (at_sign(st, "(") != 0) | (at_sign(st, "[") != 0) | (at_sign(st, "{") != 0):
+         nest = nest + 1
+      if (at_sign(st, ")") != 0) | (at_sign(st, "]") != 0) | (at_sign(st, "}") != 0):
+         nest = nest - 1
+      eat(st)
+   return 0
+
+# name after rootProject. / project. / extra and friends: a looked-up value
+fun eval_primary(st):
+   i = load64(st + 144)
+   if i >= load64(st + 152):
+      return unknown(st)
+   k = kind_at(st, i)
+   s = text_at(st, i)
+   eat(st)
+   if k == 2:
+      return filled(st, tok(st, i))
+   if k == 3:
+      return value(st, 1, s)
+   if k == 4:
+      if same(s, "(") != 0:
+         v = eval_or(st)
+         if at_sign(st, ")") == 0:
+            return unknown(st)
+         eat(st)
+         return v
+      return unknown(st)
+   if (same(s, "true") != 0) | (same(s, "false") != 0):
+      return value(st, 2, s)
+   if same(s, "null") != 0:
+      return value(st, 3, "null")
+   if same(s, "if") != 0:
+      c = call_argument(st)
+      skip_ends(st)
+      yes = eval_or(st)
+      skip_ends(st)
+      if word_at(st, load64(st + 144), "else") == 0:
+         return unknown(st)
+      eat(st)
+      skip_ends(st)
+      no = eval_or(st)
+      if load64(c) != 2:
+         return unknown(st)
+      if same(load64(c + 8), "true") != 0:
+         return yes
+      return no
+   if (same(s, "rootProject") != 0) | (same(s, "project") != 0):
+      if at_sign(st, ".") != 0:
+         eat(st)
+         return eval_primary(st)
+      return unknown(st)
+   if (same(s, "extra") != 0) | (same(s, "ext") != 0):
+      if at_sign(st, "[") != 0:
+         eat(st)
+         n = eval_or(st)
+         if at_sign(st, "]") != 0:
+            eat(st)
+         return named_value(st, load64(n + 8))
+      if at_sign(st, ".") != 0:
+         eat(st)
+         return eval_primary(st)
+      return unknown(st)
+   if same(s, "providers") != 0:
+      if at_sign(st, ".") != 0:
+         eat(st)
+         return eval_primary(st)
+      return unknown(st)
+   if (same(s, "gradleProperty") != 0) | (same(s, "findProperty") != 0):
+      n = call_argument(st)
+      return property(st, load64(n + 8))
+   if same(s, "libs") != 0:
+      if (at_sign(st, ".") != 0) & (word_at(st, load64(st + 144) + 1, "versions") != 0):
+         eat(st)
+         eat(st)
+         return catalog_version(st)
+      return unknown(st)
+   if same(s, "versionCatalog") != 0:
+      if at_sign(st, ".") != 0:
+         eat(st)
+         if word_at(st, load64(st + 144), "findVersion") != 0:
+            eat(st)
+            n = call_argument(st)
+            v = map_get(load64(st + 72), cat2(st, "versions.", dotted(st, load64(n + 8))))
+            if v != 0:
+               return value(st, 1, v)
+      return unknown(st)
+   if at_sign(st, "(") != 0:
+      f = map_get(load64(st + 176), s)
+      if f != 0:
+         return call_function(st, f)
+   if same(s, "System") != 0:
+      if at_sign(st, ".") != 0:
+         eat(st)
+         if word_at(st, load64(st + 144), "getenv") != 0:
+            eat(st)
+            n = call_argument(st)
+            return env_value(st, load64(n + 8))
+      return unknown(st)
+   return named_value(st, s)
+
+# after "libs.versions": the rest of the name, up to .get()
+fun catalog_version(st):
+   name = ""
+   cyc at_sign(st, ".") != 0:
+      part = text_at(st, load64(st + 144) + 1)
+      if same(part, "get") != 0:
+         return version_named(st, name)
+      eat(st)
+      eat(st)
+      if load8(name) == 0:
+         name = part
+      else:
+         name = cat3(st, name, ".", part)
+   return version_named(st, name)
+
+fun version_named(st, name):
+   v = map_get(load64(st + 72), cat2(st, "versions.", name))
+   if v == 0:
+      return unknown(st)
+   return value(st, 1, v)
+
+# a function written as "fun name(p: Type): Type = expression":
+# 0 the file's tokens, 8 their count, 16 first, 24 end, 32 parameter
+fun note_function(st, s):
+   a = load64(s)
+   z = load64(s + 8)
+   if (load64(s + 48) != 0) | (sign_at(st, a + 2, "(") == 0) | (kind_at(st, a + 3) != 1):
+      return 0
+   close = match_at(st, a + 2, z)
+   eq = close
+   cyc (eq < z) & (sign_at(st, eq, "=") == 0):
+      if sign_at(st, eq, ",") != 0:
+         return 0
+      eq = eq + 1
+   if eq >= z:
+      return 0
+   f = alloc(st, 48)
+   store64(f, load64(st + 16))
+   store64(f + 8, load64(st + 24))
+   store64(f + 16, eq + 1)
+   store64(f + 24, z)
+   store64(f + 32, text_at(st, a + 3))
+   map_put(st, load64(st + 176), text_at(st, a + 1), f)
+   return 0
+
+fun call_function(st, f):
+   given_value = call_argument(st)
+   names = load64(st + 64)
+   keep_names = load64(names)
+   keep_tokens = load64(st + 16)
+   keep_count = load64(st + 24)
+   keep_at = load64(st + 144)
+   keep_end = load64(st + 152)
+   map_put(st, names, load64(f + 32), given_value)
+   v = unknown(st)
+   if load64(st + 184) < 8:
+      store64(st + 184, load64(st + 184) + 1)
+      store64(st + 16, load64(f))
+      store64(st + 24, load64(f + 8))
+      v = eval_range(st, load64(f + 16), load64(f + 24))
+      store64(st + 184, load64(st + 184) - 1)
+   store64(names, keep_names)
+   store64(st + 16, keep_tokens)
+   store64(st + 24, keep_count)
+   store64(st + 144, keep_at)
+   store64(st + 152, keep_end)
+   return v
+
+fun eval_postfix(st):
+   v = eval_primary(st)
+   cyc 1 == 1:
+      if word_at(st, load64(st + 144), "as") != 0:
+         if load64(st + 144) < load64(st + 152):
+            eat(st)
+            eat(st)
+            if at_sign(st, "?") != 0:
+               eat(st)
+         else:
+            return v
+      else:
+         if (at_sign(st, ".") == 0) & (at_sign(st, "?.") == 0):
+            return v
+         safe = at_sign(st, "?.")
+         eat(st)
+         name = text_at(st, load64(st + 144))
+         eat(st)
+         arg = unknown(st)
+         if at_sign(st, "(") != 0:
+            arg = call_argument(st)
+         v = method(st, v, name, safe)
+   return v
+
+fun method(st, v, name, safe):
+   kind = load64(v)
+   if same(name, "isPresent") != 0:
+      if kind == 0:
+         return v
+      return truth(st, kind != 3)
+   if same(name, "orNull") != 0:
+      return v
+   if (safe != 0) & (kind == 3):
+      return v
+   if (kind == 0) | (kind == 3):
+      return unknown(st)
+   if (same(name, "get") != 0) | (same(name, "toString") != 0) | (same(name, "trim") != 0) | (same(name, "requiredVersion") != 0):
+      return v
+   if same(name, "toBoolean") != 0:
+      return truth(st, same(load64(v + 8), "true"))
+   return unknown(st)
+
+# ---------------------------------------------------------------- output
+fun emit(st, line):
+   list_add_once(st, load64(st + 80), line)
+   return 0
+
+# "FILE:LINE": the file relative to the source root
+fun where(st, line):
+   f = load64(st + 40)
+   root = load64(st + 48)
+   if starts(f, root) != 0:
+      f = f + slen(root) + 1
+   return cat3(st, f, ":", num_text(st, line))
+
+# the head of a statement as one line of text
+fun head_text(st, s):
+   out = alloc(st, 512)
+   n = 0
+   i = load64(s)
+   cyc (i < load64(s + 8)) & (n < 300):
+      if kind_at(st, i) != 5:
+         t = text_at(st, i)
+         if kind_at(st, i) == 2:
+            t = cat3(st, "\"", t, "\"")
+         k = slen(t)
+         if n + k < 500:
+            copy(out + n, t, k)
+            n = n + k
+      i = i + 1
+   store8(out + n, 0)
+   return out
+
+fun unresolved(st, s):
+   store64(st + 88, load64(st + 88) + 1)
+   emit(st, cat3(st, cat3(st, "unresolved ", where(st, load64(s + 40)), " "), head_text(st, s), ""))
+   return 0
+
+# the index of the ")" or "]" or "}" that closes the bracket at i
+fun match_at(st, i, z):
+   nest = 0
+   cyc i < z:
+      if (sign_at(st, i, "(") != 0) | (sign_at(st, i, "[") != 0) | (sign_at(st, i, "{") != 0):
+         nest = nest + 1
+      if (sign_at(st, i, ")") != 0) | (sign_at(st, i, "]") != 0) | (sign_at(st, i, "}") != 0):
+         nest = nest - 1
+         if nest == 0:
+            return i
+      i = i + 1
+   return z
+
+# the values of a comma separated list in a..z: texts, or 0 when one is unknown
+fun value_list(st, a, z, out):
+   start = a
+   nest = 0
+   i = a
+   cyc i <= z:
+      cut = i == z
+      if i < z:
+         if (sign_at(st, i, "(") != 0) | (sign_at(st, i, "[") != 0):
+            nest = nest + 1
+         if (sign_at(st, i, ")") != 0) | (sign_at(st, i, "]") != 0):
+            nest = nest - 1
+         if (nest == 0) & (sign_at(st, i, ",") != 0):
+            cut = 1
+      if cut != 0:
+         b = start
+         cyc (b < i) & (kind_at(st, b) == 5):
+            b = b + 1
+         e = i
+         more = 1
+         cyc more == 1:
+            more = 0
+            if e > b:
+               if kind_at(st, e - 1) == 5:
+                  e = e - 1
+                  more = 1
+         if e > b:
+            if (word_at(st, b, "if") != 0) & (sign_at(st, b + 1, "(") != 0):
+               if_list(st, b, e, out)
+            else:
+               if list_call(st, b) != 0:
+                  value_list(st, b + 2, match_at(st, b + 1, e), out)
+               else:
+                  v = eval_range(st, b, e)
+                  if load64(v) != 1:
+                     list_add(st, out, 0)
+                  else:
+                     list_add(st, out, load64(v + 8))
+         start = i + 1
+      i = i + 1
+   return 0
+
+fun if_list(st, a, z, out):
+   close = match_at(st, a + 1, z)
+   c = eval_range(st, a + 2, close)
+   other = z
+   nest = 0
+   i = close + 1
+   cyc (i < z) & (other == z):
+      if (sign_at(st, i, "(") != 0) | (sign_at(st, i, "[") != 0):
+         nest = nest + 1
+      if (sign_at(st, i, ")") != 0) | (sign_at(st, i, "]") != 0):
+         nest = nest - 1
+      if (nest == 0) & (word_at(st, i, "else") != 0):
+         other = i
+      i = i + 1
+   if (load64(c) != 2) | (other == z):
+      list_add(st, out, 0)
+      return 0
+   if same(load64(c + 8), "true") != 0:
+      value_list(st, close + 1, other, out)
+   else:
+      value_list(st, other + 1, z, out)
+   return 0
+
+fun list_call(st, i):
+   if sign_at(st, i + 1, "(") == 0:
+      return 0
+   return word_at(st, i, "listOf") | word_at(st, i, "setOf") | word_at(st, i, "arrayOf")
+
+# the values given to something: "(a, b)", "= x", "+= listOf(..)", or " 'a'"
+fun given(st, i, z):
+   out = list_new(st)
+   if (sign_at(st, i, "=") != 0) | (sign_at(st, i, "+=") != 0):
+      i = i + 1
+   if (sign_at(st, i, "[") != 0) | (sign_at(st, i, "(") != 0):
+      close = match_at(st, i, z)
+      if close >= z - 1:
+         value_list(st, i + 1, close, out)
+         return out
+   value_list(st, i, z, out)
+   return out
+
+# ---------------------------------------------------------------- catalog
+# gradle/libs.versions.toml: keys are kept as "versions.x", "libraries.x" ...
+# with "-" and "_" read as "."
+fun dotted(st, s):
+   n = slen(s)
+   q = dup_n(st, s, n)
+   i = 0
+   cyc i < n:
+      if (load8(q + i) == 45) | (load8(q + i) == 95):
+         store8(q + i, 46)
+      i = i + 1
+   return q
+
+fun inline_field(st, line, name):
+   i = 0
+   k = slen(name)
+   cyc load8(line + i) != 0:
+      if starts(line + i, name) != 0:
+         before = 123
+         if i > 0:
+            before = load8(line + i - 1)
+         j = i + k
+         cyc (load8(line + j) == 32) | (load8(line + j) == 9):
+            j = j + 1
+         if (load8(line + j) == 61) & ((before == 123) | (before == 32) | (before == 44) | (before == 9)):
+            j = j + 1
+            cyc (load8(line + j) == 32) | (load8(line + j) == 9):
+               j = j + 1
+            if (load8(line + j) == 34) | (load8(line + j) == 39):
+               q = load8(line + j)
+               e = j + 1
+               cyc (load8(line + e) != 0) & (load8(line + e) != q):
+                  e = e + 1
+               return dup_n(st, line + j + 1, e - j - 1)
+      i = i + 1
+   return 0
+
+fun quoted_items(st, line, out):
+   i = 0
+   cyc load8(line + i) != 0:
+      c = load8(line + i)
+      if (c == 34) | (c == 39):
+         e = i + 1
+         cyc (load8(line + e) != 0) & (load8(line + e) != c):
+            e = e + 1
+         list_add(st, out, dup_n(st, line + i + 1, e - i - 1))
+         i = e + 1
+      else:
+         if c == 35:
+            return 0
+         i = i + 1
+   return 0
+
+fun catalog_line(st, section, line):
+   i = 0
+   cyc (load8(line + i) == 32) | (load8(line + i) == 9):
+      i = i + 1
+   a = i
+   cyc (load8(line + i) != 0) & (load8(line + i) != 61) & (load8(line + i) != 32) & (load8(line + i) != 9):
+      i = i + 1
+   if (i == a) | (load8(line + a) == 35):
+      return 0
+   key = dup_n(st, line + a, i - a)
+   cyc (load8(line + i) == 32) | (load8(line + i) == 9):
+      i = i + 1
+   if load8(line + i) != 61:
+      return 0
+   rest = line + i + 1
+   name = cat3(st, section, ".", dotted(st, key))
+   cat = load64(st + 72)
+   brace = 0
+   j = 0
+   cyc load8(rest + j) != 0:
+      if load8(rest + j) == 123:
+         brace = 1
+      j = j + 1
+   items = list_new(st)
+   quoted_items(st, rest, items)
+   if same(section, "bundles") != 0:
+      map_put(st, cat, name, items)
+      return 0
+   if brace == 0:
+      if load64(items) > 0:
+         map_put(st, cat, name, list_at(items, 0))
+      return 0
+   ref = inline_field(st, rest, "version.ref")
+   ver = inline_field(st, rest, "version")
+   if ref != 0:
+      ver = map_get(cat, cat2(st, "versions.", dotted(st, ref)))
+      if ver == 0:
+         die2("the catalog has no version", ref)
+   if ver == 0:
+      ver = "-"
+   if same(section, "plugins") != 0:
+      id = inline_field(st, rest, "id")
+      if id != 0:
+         map_put(st, cat, name, id)
+      return 0
+   if same(section, "libraries") != 0:
+      module = inline_field(st, rest, "module")
+      if module == 0:
+         g = inline_field(st, rest, "group")
+         n = inline_field(st, rest, "name")
+         if (g != 0) & (n != 0):
+            module = cat3(st, g, ":", n)
+      if module != 0:
+         map_put(st, cat, name, cat3(st, module, ":", ver))
+      return 0
+   map_put(st, cat, name, ver)
+   return 0
+
+# versions first: libraries refer to them wherever they are in the file
+fun load_catalog(st, path):
+   data = read_file(st, path)
+   if data == 0:
+      return 0
+   store64(st + 40, path)
+   pass = 0
+   cyc pass < 2:
+      section = ""
+      i = 0
+      cyc load8(data + i) != 0:
+         a = i
+         cyc (load8(data + i) != 0) & (load8(data + i) != 10):
+            i = i + 1
+         line = dup_n(st, data + a, i - a)
+         if load8(data + i) == 10:
+            i = i + 1
+         if load8(line) == 91:
+            e = 1
+            cyc (load8(line + e) != 0) & (load8(line + e) != 93):
+               e = e + 1
+            section = dup_n(st, line + 1, e - 1)
+         else:
+            if same(section, "versions") == (pass == 0):
+               if load8(section) != 0:
+                  catalog_line(st, section, line)
+      pass = pass + 1
+   return 0
+
+# ---------------------------------------------------------------- names
+# val x = ..., def x = ..., extra["x"] = ..., ext.x = ..., ext { x = ... }
+fun note_name(st, s, context):
+   a = load64(s)
+   z = load64(s + 8)
+   eq = a
+   nest = 0
+   found_eq = 0
+   cyc (eq < z) & (found_eq == 0):
+      if (sign_at(st, eq, "(") != 0) | (sign_at(st, eq, "[") != 0):
+         nest = nest + 1
+      if (sign_at(st, eq, ")") != 0) | (sign_at(st, eq, "]") != 0):
+         nest = nest - 1
+      if (nest == 0) & (sign_at(st, eq, "=") != 0):
+         found_eq = 1
+      else:
+         eq = eq + 1
+   if found_eq == 0:
+      return 0
+   name = 0
+   if (word_at(st, a, "val") != 0) | (word_at(st, a, "def") != 0) | (word_at(st, a, "var") != 0):
+      if eq == a + 2:
+         name = text_at(st, a + 1)
+   i = a
+   if (word_at(st, i, "rootProject") != 0) | (word_at(st, i, "project") != 0):
+      if sign_at(st, i + 1, ".") != 0:
+         i = i + 2
+   if (word_at(st, i, "extra") != 0) & (sign_at(st, i + 1, "[") != 0) & (kind_at(st, i + 2) == 2):
+      name = text_at(st, i + 2)
+   if (word_at(st, i, "ext") != 0) & (sign_at(st, i + 1, ".") != 0) & (eq == i + 3):
+      name = text_at(st, i + 2)
+   if (same(context, "ext") != 0) & (eq == a + 1):
+      name = text_at(st, a)
+   if name == 0:
+      return 0
+   v = eval_range(st, eq + 1, z)
+   if load64(s + 48) != 0:
+      v = unknown(st)
+   map_put(st, load64(st + 64), name, v)
+   return 1
+
+# ---------------------------------------------------------------- dependencies
+# libs.a.b.c (or libs.bundles.x): the catalog's text, one a line
+fun catalog_refs(st, i, z, out):
+   name = ""
+   cyc (i + 2 <= z) & (sign_at(st, i + 1, ".") != 0) & (kind_at(st, i + 2) == 1):
+      part = text_at(st, i + 2)
+      if same(part, "get") == 0:
+         if load8(name) == 0:
+            name = part
+         else:
+            name = cat3(st, name, ".", part)
+      i = i + 2
+   cat = load64(st + 72)
+   if starts(name, "bundles.") != 0:
+      items = map_get(cat, name)
+      if items == 0:
+         return 0
+      k = 0
+      cyc k < load64(items):
+         one = map_get(cat, cat2(st, "libraries.", dotted(st, list_at(items, k))))
+         if one == 0:
+            return 0
+         list_add(st, out, one)
+         k = k + 1
+      return 1
+   one = map_get(cat, cat2(st, "libraries.", name))
+   if one == 0:
+      return 0
+   list_add(st, out, one)
+   return 1
+
+# one argument of a dependency; kind is maven or platform
+fun dep_argument(st, s, config, a, z, kind):
+   if (word_at(st, a, "project") != 0) & (sign_at(st, a + 1, "(") != 0):
+      v = list_new(st)
+      value_list(st, a + 2, match_at(st, a + 1, z), v)
+      p = 0
+      if load64(v) > 0:
+         p = list_at(v, 0)
+      if p == 0:
+         i = a + 2
+         cyc i < match_at(st, a + 1, z):
+            if kind_at(st, i) == 2:
+               p = text_at(st, i)
+            i = i + 1
+      if p == 0:
+         unresolved(st, s)
+         return 0
+      emit(st, cat3(st, cat3(st, "dep ", config, " project "), p, ""))
+      if (starts(config, "test") == 0) & (starts(config, "androidTest") == 0):
+         list_add(st, load64(st + 120), load64(st + 128))
+         list_add(st, load64(st + 120), p)
+      return 0
+   if ((word_at(st, a, "platform") != 0) | (word_at(st, a, "enforcedPlatform") != 0)) & (sign_at(st, a + 1, "(") != 0):
+      dep_argument(st, s, config, a + 2, match_at(st, a + 1, z), "platform")
+      return 0
+   if ((word_at(st, a, "files") != 0) | (word_at(st, a, "fileTree") != 0)) & (sign_at(st, a + 1, "(") != 0):
+      emit(st, cat3(st, cat3(st, "dep ", config, " files "), head_text(st, s), ""))
+      return 0
+   if (word_at(st, a, "kotlin") != 0) & (sign_at(st, a + 1, "(") != 0) & (kind_at(st, a + 2) == 2):
+      emit(st, cat3(st, cat3(st, "dep ", config, " maven org.jetbrains.kotlin:kotlin-"), text_at(st, a + 2), ":-"))
+      return 0
+   found = list_new(st)
+   if word_at(st, a, "libs") != 0:
+      if catalog_refs(st, a, z, found) == 0:
+         unresolved(st, s)
+         return 0
+   else:
+      v = eval_range(st, a, z)
+      if load64(v) != 1:
+         unresolved(st, s)
+         return 0
+      list_add(st, found, load64(v + 8))
+   k = 0
+   cyc k < load64(found):
+      emit_maven(st, s, config, kind, list_at(found, k))
+      k = k + 1
+   return 0
+
+fun emit_maven(st, s, config, kind, text):
+   colons = 0
+   i = 0
+   cyc load8(text + i) != 0:
+      if load8(text + i) == 58:
+         colons = colons + 1
+      i = i + 1
+   if colons == 0:
+      unresolved(st, s)
+      return 0
+   if colons == 1:
+      text = cat2(st, text, ":-")
+   emit(st, cat3(st, cat3(st, cat3(st, "dep ", config, " "), kind, " "), text, ""))
+   return 0
+
+# group: 'g', name: 'a', version: 'v'
+fun dep_named_parts(st, s, config, a, z):
+   g = 0
+   n = 0
+   ver = "-"
+   i = a
+   cyc i + 2 < z:
+      if (sign_at(st, i + 1, ":") != 0) & (kind_at(st, i + 2) == 2):
+         if word_at(st, i, "group") != 0:
+            g = text_at(st, i + 2)
+         if word_at(st, i, "name") != 0:
+            n = text_at(st, i + 2)
+         if word_at(st, i, "version") != 0:
+            ver = text_at(st, i + 2)
+      i = i + 1
+   if (g == 0) | (n == 0):
+      unresolved(st, s)
+      return 0
+   emit_maven(st, s, config, "maven", cat3(st, cat3(st, g, ":", n), ":", ver))
+   return 0
+
+fun dependency(st, s):
+   a = load64(s)
+   z = load64(s + 8)
+   if kind_at(st, a) != 1:
+      return 0
+   config = text_at(st, a)
+   if (same(config, "val") != 0) | (same(config, "def") != 0) | (same(config, "var") != 0):
+      return 0
+   i = a + 1
+   close = z
+   if sign_at(st, i, "(") != 0:
+      close = match_at(st, i, z)
+      i = i + 1
+   if same(config, "add") != 0:
+      c = eval_range(st, i, i + 1)
+      if (load64(c) != 1) | (sign_at(st, i + 1, ",") == 0):
+         unresolved(st, s)
+         return 0
+      dep_argument(st, s, load64(c + 8), i + 2, close, "maven")
+      return 0
+   if i >= close:
+      return 0
+   if (word_at(st, i, "group") != 0) & (sign_at(st, i + 1, ":") != 0):
+      dep_named_parts(st, s, config, i, close)
+      return 0
+   # a version or exclude block after the call does not change what is named
+   if (kind_at(st, i) != 1) & (kind_at(st, i) != 2):
+      unresolved(st, s)
+      return 0
+   dep_argument(st, s, config, i, close, "maven")
+   return 0
+
+# ---------------------------------------------------------------- the module
+# the name a block is known by: getByName("main") is "main"
+fun block_name(st, s):
+   a = load64(s)
+   z = load64(s + 8)
+   if kind_at(st, a) == 2:
+      return text_at(st, a)
+   if kind_at(st, a) != 1:
+      return "?"
+   w = text_at(st, a)
+   if (same(w, "getByName") != 0) | (same(w, "create") != 0) | (same(w, "named") != 0) | (same(w, "register") != 0) | (same(w, "maybeCreate") != 0):
+      if (sign_at(st, a + 1, "(") != 0) & (kind_at(st, a + 2) == 2):
+         return text_at(st, a + 2)
+   return w
+
+fun walk(st, s, context):
+   cyc s != 0:
+      statement_in(st, s, context)
+      s = load64(s + 32)
+   return 0
+
+fun statement_in(st, s, context):
+   a = load64(s)
+   z = load64(s + 8)
+   if (word_at(st, a, "if") != 0) & (sign_at(st, a + 1, "(") != 0):
+      close = match_at(st, a + 1, z)
+      if load64(s + 48) != 0:
+         c = eval_range(st, a + 2, close)
+         if load64(c) == 2:
+            if same(load64(c + 8), "true") != 0:
+               walk(st, load64(s + 16), context)
+            else:
+               walk(st, load64(s + 24), context)
+         else:
+            if same(context, "dependencies") != 0:
+               unresolved(st, s)
+            else:
+               walk(st, load64(s + 16), context)
+               walk(st, load64(s + 24), context)
+      return 0
+   if word_at(st, a, "fun") != 0:
+      note_function(st, s)
+      return 0
+   if same(context, "dependencies") != 0:
+      if (word_at(st, a, "val") != 0) | (word_at(st, a, "def") != 0):
+         note_name(st, s, context)
+         return 0
+      dependency(st, s)
+      return 0
+   if same(context, "plugins") != 0:
+      plugin(st, s)
+      return 0
+   if word_at(st, a, "apply") != 0:
+      apply_plugin(st, a, z)
+   if (word_at(st, a, "pluginManager") != 0) & (word_at(st, a + 2, "apply") != 0) & (kind_at(st, a + 4) == 2):
+      found_plugin(st, text_at(st, a + 4))
+   note_name(st, s, context)
+   android_setting(st, s, context)
+   if load64(s + 48) != 0:
+      name = block_name(st, s)
+      # extensions.configure<ApplicationExtension> { } is the android block
+      if (same(name, "extensions") != 0) & (word_at(st, a + 2, "configure") != 0):
+         if ends(head_text(st, s), "Extension>") != 0:
+            name = "android"
+      inner = name
+      if (same(context, "") == 0) & (same(name, "dependencies") == 0):
+         inner = cat3(st, context, "/", name)
+      walk(st, load64(s + 16), inner)
+   return 0
+
+fun apply_plugin(st, a, z):
+   i = a + 1
+   cyc i < z:
+      if (word_at(st, i, "plugin") != 0) & (kind_at(st, i + 2) == 2):
+         found_plugin(st, text_at(st, i + 2))
+      i = i + 1
+   return 0
+
+fun plugin(st, s):
+   a = load64(s)
+   z = load64(s + 8)
+   # "apply false" only puts the plugin within reach of the modules
+   i = a
+   cyc i < z:
+      if (word_at(st, i, "apply") != 0) & (word_at(st, i + 1, "false") != 0):
+         return 0
+      i = i + 1
+   i = a + 1
+   if sign_at(st, i, "(") != 0:
+      i = i + 1
+   if (word_at(st, a, "id") != 0) & (kind_at(st, i) == 2):
+      found_plugin(st, text_at(st, i))
+      return 0
+   if (word_at(st, a, "kotlin") != 0) & (kind_at(st, i) == 2):
+      found_plugin(st, cat2(st, "org.jetbrains.kotlin.", text_at(st, i)))
+      return 0
+   if (word_at(st, a, "alias") != 0) & (word_at(st, i, "libs") != 0):
+      name = ""
+      cyc (sign_at(st, i + 1, ".") != 0) & (i + 2 < z):
+         part = text_at(st, i + 2)
+         if load8(name) == 0:
+            name = part
+         else:
+            name = cat3(st, name, ".", part)
+         i = i + 2
+      id = map_get(load64(st + 72), name)
+      if id == 0:
+         unresolved(st, s)
+      else:
+         found_plugin(st, id)
+      return 0
+   if kind_at(st, a) == 1:
+      # a plugin written as a bare name, like `java-library`
+      found_plugin(st, text_at(st, a))
+   return 0
+
+# a plugin of the project's own build (build-logic, buildSrc) is read too
+fun found_plugin(st, id):
+   emit(st, cat2(st, "plugin ", id))
+   root = load64(st + 48)
+   k = 0
+   dirs = load64(st + 136)
+   cyc k < load64(dirs):
+      path = cat3(st, cat3(st, root, "/", list_at(dirs, k)), "/src/main/kotlin/", cat2(st, id, ".gradle.kts"))
+      if exists(path) == 0:
+         path = cat3(st, cat3(st, root, "/", list_at(dirs, k)), "/src/main/groovy/", cat2(st, id, ".gradle"))
+      if exists(path) != 0:
+         read_script(st, path)
+         return 0
+      k = k + 1
+   return 0
+
+# reads another script in the middle of the one being read
+fun read_script(st, path):
+   tokens = load64(st + 16)
+   count = load64(st + 24)
+   cursor = load64(st + 32)
+   file = load64(st + 40)
+   top = parse_file(st, path)
+   walk(st, top, "")
+   store64(st + 16, tokens)
+   store64(st + 24, count)
+   store64(st + 32, cursor)
+   store64(st + 40, file)
+   return 0
+
+# namespace, sdk levels, features and source folders
+fun android_setting(st, s, context):
+   a = load64(s)
+   z = load64(s + 8)
+   if kind_at(st, a) != 1:
+      return 0
+   if starts(context, "android") == 0:
+      return 0
+   w = text_at(st, a)
+   if (same(w, "namespace") != 0) | (same(w, "applicationId") != 0) | (same(w, "compileSdk") != 0) | (same(w, "minSdk") != 0) | (same(w, "targetSdk") != 0):
+      if (ends(context, "android") != 0) | (ends(context, "defaultConfig") != 0):
+         v = given(st, a + 1, z)
+         if load64(v) != 1:
+            unresolved(st, s)
+         else:
+            if list_at(v, 0) == 0:
+               unresolved(st, s)
+            else:
+               emit(st, cat3(st, w, " ", list_at(v, 0)))
+   if (ends(context, "buildFeatures") != 0) | (ends(context, "dataBinding") != 0) | (ends(context, "viewBinding") != 0):
+      feature_setting(st, s, context)
+   if (starts(context, "android/sourceSets/") != 0) & (load64(s + 48) == 0):
+      source_setting(st, s, context)
+   return 0
+
+fun feature_setting(st, s, context):
+   a = load64(s)
+   z = load64(s + 8)
+   name = text_at(st, a)
+   i = a + 1
+   if sign_at(st, i, "=") != 0:
+      i = i + 1
+   v = eval_range(st, i, z)
+   if load64(v) != 2:
+      return 0
+   if same(load64(v + 8), "true") == 0:
+      return 0
+   if (same(name, "enable") != 0) | (same(name, "enabled") != 0):
+      if ends(context, "dataBinding") != 0:
+         name = "dataBinding"
+      else:
+         name = "viewBinding"
+   emit(st, cat2(st, "feature ", name))
+   return 0
+
+# java.srcDirs(...), res.srcDirs = [...], manifest.srcFile("..."), or
+# inside a java { } block: srcDirs(...)
+fun source_setting(st, s, context):
+   a = load64(s)
+   z = load64(s + 8)
+   set = context + 19
+   k = 0
+   cyc (load8(set + k) != 0) & (load8(set + k) != 47):
+      k = k + 1
+   kind = 0
+   if load8(set + k) == 47:
+      kind = set + k + 1
+   set = dup_n(st, set, k)
+   i = a
+   if (sign_at(st, a + 1, ".") != 0) & (kind_at(st, a + 2) == 1):
+      kind = text_at(st, a)
+      i = a + 2
+   if kind == 0:
+      return 0
+   op = text_at(st, i)
+   if (same(op, "srcDirs") == 0) & (same(op, "srcDir") == 0) & (same(op, "srcFile") == 0):
+      return 0
+   v = given(st, i + 1, z)
+   n = 0
+   cyc n < load64(v):
+      item = list_at(v, n)
+      if item == 0:
+         unresolved(st, s)
+      else:
+         if same(op, "srcFile") != 0:
+            emit(st, cat3(st, cat3(st, "manifest ", set, " "), item, ""))
+         else:
+            if starts(item, "./") != 0:
+               item = item + 2
+            emit(st, cat3(st, cat3(st, "source ", set, " "), cat3(st, kind, " ", item), ""))
+      n = n + 1
+   return 0
+
+# ---------------------------------------------------------------- project
+# include(":a", ":b:c") in the settings file
+fun settings_walk(st, s):
+   cyc s != 0:
+      a = load64(s)
+      z = load64(s + 8)
+      if (word_at(st, a, "include") != 0) | (word_at(st, a, "includeBuild") != 0):
+         i = a + 1
+         cyc i < z:
+            if kind_at(st, i) == 2:
+               if word_at(st, a, "include") != 0:
+                  add_module(st, text_at(st, i))
+               else:
+                  list_add_once(st, load64(st + 136), text_at(st, i))
+            i = i + 1
+      note_name(st, s, "")
+      project_dir(st, s)
+      if load64(s + 48) != 0:
+         if word_at(st, a, "plugins") == 0:
+            if (word_at(st, a, "pluginManagement") == 0) & (word_at(st, a, "dependencyResolutionManagement") == 0):
+               settings_walk(st, load64(s + 16))
+               settings_walk(st, load64(s + 24))
+            else:
+               settings_walk(st, load64(s + 16))
+      s = load64(s + 32)
+   return 0
+
+fun add_module(st, name):
+   if load8(name) != 58:
+      name = cat2(st, ":", name)
+   if list_has(load64(st + 96), name) != 0:
+      return 0
+   n = slen(name)
+   dir = dup_n(st, name + 1, n - 1)
+   i = 0
+   cyc i < n - 1:
+      if load8(dir + i) == 58:
+         store8(dir + i, 47)
+      i = i + 1
+   list_add(st, load64(st + 96), name)
+   list_add(st, load64(st + 104), dir)
+   return 0
+
+# project(":x").projectDir = file("path")
+fun project_dir(st, s):
+   a = load64(s)
+   z = load64(s + 8)
+   if (word_at(st, a, "project") == 0) | (sign_at(st, a + 1, "(") == 0) | (kind_at(st, a + 2) != 2):
+      return 0
+   if word_at(st, a + 5, "projectDir") == 0:
+      return 0
+   name = text_at(st, a + 2)
+   i = a + 6
+   dir = 0
+   cyc i < z:
+      if kind_at(st, i) == 2:
+         dir = text_at(st, i)
+      i = i + 1
+   names = load64(st + 96)
+   k = 0
+   cyc k < load64(names):
+      if same(list_at(names, k), name) != 0:
+         if dir != 0:
+            store64(load64(load64(st + 104) + 16) + k * 8, dir)
+      k = k + 1
+   return 0
+
+fun script_in(st, dir, base):
+   path = cat3(st, dir, "/", cat2(st, base, ".gradle.kts"))
+   if exists(path) != 0:
+      return path
+   path = cat3(st, dir, "/", cat2(st, base, ".gradle"))
+   if exists(path) != 0:
+      return path
+   return 0
+
+# a file name for a module: ":a:b" is "a.b"
+fun file_name(st, module):
+   n = slen(module)
+   q = dup_n(st, module + 1, n - 1)
+   i = 0
+   cyc i < n - 1:
+      if (load8(q + i) == 58) | (load8(q + i) == 47):
+         store8(q + i, 46)
+      i = i + 1
+   return q
+
+fun read_module(st, k):
+   name = list_at(load64(st + 96), k)
+   dir = list_at(load64(st + 104), k)
+   store64(st + 128, name)
+   store64(st + 80, list_new(st))
+   emit(st, cat2(st, "module ", name))
+   emit(st, cat2(st, "dir ", dir))
+   script = script_in(st, cat3(st, load64(st + 48), "/", dir), "build")
+   # names a module declares are its own
+   names = load64(st + 64)
+   keep = load64(names)
+   map_put(st, names, "projectDir", value(st, 1, "."))
+   if script == 0:
+      # an included folder that brings its own sources later
+      emit(st, "missing build file")
+   else:
+      store64(st + 40, script)
+      top = parse_file(st, script)
+      walk(st, top, "")
+   store64(names, keep)
+   out = cat3(st, load64(st + 112), "/", cat2(st, file_name(st, name), ".pgm"))
+   write_lines(st, out, load64(st + 80))
+   return script != 0
+
+# modules so that each comes after every module it depends on
+fun build_order(st, out):
+   names = load64(st + 96)
+   edges = load64(st + 120)
+   done = list_new(st)
+   progress = 1
+   cyc progress == 1:
+      progress = 0
+      k = 0
+      cyc k < load64(names):
+         name = list_at(names, k)
+         if list_has(done, name) == 0:
+            ready = 1
+            e = 0
+            cyc e < load64(edges):
+               if same(list_at(edges, e), name) != 0:
+                  need = list_at(edges, e + 1)
+                  if list_has(names, need) == 0:
+                     die2("a module depends on one the settings do not include:", need)
+                  if list_has(done, need) == 0:
+                     ready = 0
+               e = e + 2
+            if ready == 1:
+               list_add(st, done, name)
+               progress = 1
+         k = k + 1
+   if load64(done) != load64(names):
+      die2("modules depend on each other in a circle", "")
+   i = 0
+   cyc i < load64(done):
+      list_add(st, out, cat2(st, "build ", list_at(done, i)))
+      i = i + 1
+   return 0
+
+fun read_project(st, dir):
+   store64(st + 48, dir)
+   load_catalog(st, cat2(st, dir, "/gradle/libs.versions.toml"))
+   settings = script_in(st, dir, "settings")
+   if settings != 0:
+      store64(st + 40, settings)
+      settings_walk(st, parse_file(st, settings))
+   if exists(cat2(st, dir, "/buildSrc")) != 0:
+      list_add_once(st, load64(st + 136), "buildSrc")
+   # the root build file holds the names the modules share
+   store64(st + 80, list_new(st))
+   root = script_in(st, dir, "build")
+   if root != 0:
+      store64(st + 40, root)
+      top = parse_file(st, root)
+      store64(st + 128, ":")
+      walk(st, top, "")
+   root_lines = load64(st + 80)
+   if load64(load64(st + 96)) == 0:
+      if root == 0:
+         die2("no Gradle build files in", dir)
+      die2("a project with no include() is not supported yet:", dir)
+   store64(st + 88, 0)
+   missing = 0
+   k = 0
+   cyc k < load64(load64(st + 96)):
+      if read_module(st, k) == 0:
+         missing = missing + 1
+      k = k + 1
+   out = list_new(st)
+   list_add(st, out, "system gradle")
+   build_order(st, out)
+   write_lines(st, cat2(st, load64(st + 112), "/project.pgm"), out)
+   oput("proar_gradle: ")
+   oput(num_text(st, load64(load64(st + 96))))
+   oput(" modules, ")
+   oput(num_text(st, missing))
+   oput(" without a build file, ")
+   oput(num_text(st, load64(st + 88)))
+   oput(" unresolved\n")
+   if load64(st + 88) != 0:
+      syscall(94, 3)
+   return 0
+
+# ---------------------------------------------------------------- command
+fun usage():
+   eput("usage: proar_gradle identify DIR\n")
+   eput("       proar_gradle read DIR -o OUTDIR [-P name=value ...]\n")
+   syscall(94, 2)
+   return 0
+
+fun proc_list(st, path):
+   data = alloc(st, 1048576)
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      die2("cannot read", path)
+   n = 0
+   r = 1
+   cyc r > 0:
+      r = syscall(63, fd, data + n, 1048570 - n)
+      if r > 0:
+         n = n + r
+   syscall(57, fd)
+   list = alloc(st, 8 * 8192)
+   count = 0
+   i = 0
+   cyc i < n:
+      if count < 8190:
+         store64(list + count * 8, data + i)
+         count = count + 1
+      cyc load8(data + i) != 0:
+         i = i + 1
+      i = i + 1
+   store64(list + count * 8, 0)
+   return list
+
+fun add_setting(st, text):
+   k = 0
+   cyc (load8(text + k) != 0) & (load8(text + k) != 61):
+      k = k + 1
+   if load8(text + k) != 61:
+      usage()
+   map_put(st, load64(st + 56), dup_n(st, text, k), text + k + 1)
+   return 0
+
+fun main_entry():
+   st = map_mem(65536)
+   arena = map_mem(268435456)
+   store64(st, arena)
+   store64(st + 8, arena + 268435456)
+   store64(st + 56, list_new(st))
+   store64(st + 64, list_new(st))
+   store64(st + 72, list_new(st))
+   store64(st + 80, list_new(st))
+   store64(st + 96, list_new(st))
+   store64(st + 104, list_new(st))
+   store64(st + 120, list_new(st))
+   store64(st + 136, list_new(st))
+   store64(st + 176, list_new(st))
+   store64(st + 168, proc_list(st, "/proc/self/environ"))
+   argv = proc_list(st, "/proc/self/cmdline")
+   verb = load64(argv + 8)
+   if verb == 0:
+      usage()
+   dir = load64(argv + 16)
+   if dir == 0:
+      usage()
+   if same(verb, "identify") != 0:
+      identify(st, dir)
+      syscall(94, 0)
+   if same(verb, "read") == 0:
+      usage()
+   out = 0
+   i = 3
+   cyc load64(argv + i * 8) != 0:
+      a = load64(argv + i * 8)
+      next = load64(argv + i * 8 + 8)
+      if next == 0:
+         usage()
+      known = 0
+      if same(a, "-o") != 0:
+         out = next
+         known = 1
+      if same(a, "-P") != 0:
+         add_setting(st, next)
+         known = 1
+      if known == 0:
+         usage()
+      i = i + 2
+   if out == 0:
+      usage()
+   store64(st + 112, out)
+   syscall(34, 0 - 100, out, 493)
+   read_project(st, dir)
+   syscall(94, 0)
+   return 0
+
+main_entry()

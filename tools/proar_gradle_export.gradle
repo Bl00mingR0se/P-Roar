@@ -1,0 +1,48 @@
+// Copyright 2026 Bl00mingR0se
+// SPDX-License-Identifier: Apache-2.0
+// Gradle init script: writes what Gradle itself knows about each module in the
+// manifest form proar_gradle writes, so the two can be compared line by line.
+//   gradle -I proar_gradle_export.gradle -Dproar.out=DIR --no-configuration-cache proarExport
+// With -Dproar.classpath=NAME it also writes the resolved jars of that
+// configuration ("jar PATH SHA-256"), which a P-Roar build can take as its
+// class path.
+gradle.allprojects { p ->
+    p.tasks.register('proarExport') { t ->
+        t.doLast {
+            if (p == p.rootProject) return
+            def out = new File(System.getProperty('proar.out'))
+            out.mkdirs()
+            def wanted = System.getProperty('proar.classpath')
+            def lines = []
+            p.configurations.each { c ->
+                c.dependencies.each { d ->
+                    if (d instanceof org.gradle.api.artifacts.ProjectDependency) {
+                        lines << "dep ${c.name} project ${d.path}".toString()
+                    } else if (d instanceof org.gradle.api.artifacts.ExternalModuleDependency) {
+                        def category = d.attributes.keySet().find { it.name == 'org.gradle.category' }
+                        def kind = category && d.attributes.getAttribute(category).toString().contains('platform') ? 'platform' : 'maven'
+                        lines << "dep ${c.name} ${kind} ${d.group}:${d.name}:${d.version ?: '-'}".toString()
+                    }
+                }
+            }
+            def android = p.extensions.findByName('android')
+            if (android != null && android.namespace != null) lines << "namespace ${android.namespace}".toString()
+            def name = p.path.substring(1).replace(':', '.')
+            new File(out, name + '.gradle.pgm').text = lines.unique().sort().join('\n') + '\n'
+            def cp = wanted == null ? null : p.configurations.findByName(wanted)
+            if (cp == null) return
+            // libraries only (not other modules), as class jars: an AAR is opened by Android's own step
+            // no leniency: a library that cannot be fetched stops the run
+            def view = cp.incoming.artifactView {
+                componentFilter { it instanceof org.gradle.api.artifacts.component.ModuleComponentIdentifier }
+                attributes { attribute(org.gradle.api.attributes.Attribute.of('artifactType', String), 'android-classes-jar') }
+            }
+            def jars = view.artifacts.artifactFiles.files
+            new File(out, name + '.classpath.pgm').text = jars.sort().collect { f ->
+                def digest = java.security.MessageDigest.getInstance('SHA-256')
+                f.withInputStream { s -> s.eachByte(65536) { b, n -> digest.update(b, 0, n) } }
+                "jar ${f.absolutePath} ${digest.digest().encodeHex()}"
+            }.join('\n') + '\n'
+        }
+    }
+}

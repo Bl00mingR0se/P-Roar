@@ -1,0 +1,1844 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
+# proar_pkbuild: reads Makefiles the way GNU make reads them, so that the
+# kernel's own Kbuild files decide what gets built. It does the reading half of
+# make only: variables, conditionals, functions, include and eval. Rules and
+# recipes are passed over, nothing is ever built by it.
+#
+#   proar_pkbuild -f FILE [-f FILE ...] [NAME=value ...]
+#       evaluate, like "make -rR -f FILE NAME=value" without the building
+#   proar_pkbuild --walk OUTFILE -f FILE [NAME=value ...]
+#       evaluate once a folder (D=folder), following the "subdir-ym:" line each
+#       one prints, and write every folder's lists to OUTFILE
+#
+# Anything it does not know how to read stops it with the file and line.
+#
+# Variable: 0 name, 8 value text (growing), 16 simple, 24 origin (0 undefined
+# 1 default 2 environment 3 file 4 command line 5 override 6 automatic),
+# 32 hash chain.
+# State: 0 arena next, 8 arena end, 16 hash table, 24 envp, 32 file name,
+# 40 line, 48 depth, 56 conditional stack, 64 conditional depth, 72 working
+# folder, 80 files to read, 88 their count.
+
+# ---------------------------------------------------------------- basics
+fun slen(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
+
+fun eput(s):
+   syscall(64, 2, s, slen(s))
+   return 0
+
+fun quit():
+   syscall(94, 2)
+   return 0
+
+fun die2(msg, a):
+   eput("proar_pkbuild halt! ")
+   eput(msg)
+   eput(" ")
+   eput(a)
+   eput("\n")
+   quit()
+   return 0
+
+fun num_text(st, v):
+   buf = alloc(st, 32)
+   n = 31
+   neg = v < 0
+   if neg != 0:
+      v = 0 - v
+   more = 1
+   cyc more == 1:
+      n = n - 1
+      q = v / 10
+      store8(buf + n, 48 + v - q * 10)
+      v = q
+      if v == 0:
+         more = 0
+   if neg != 0:
+      n = n - 1
+      store8(buf + n, 45)
+   return buf + n
+
+fun at_line(st):
+   eput(load64(st + 32))
+   eput(":")
+   eput(num_text(st, load64(st + 40)))
+   eput(": ")
+   return 0
+
+# a reading error: file and line first
+fun bad(st, why):
+   eput("proar_pkbuild halt! ")
+   at_line(st)
+   eput(why)
+   eput("\n")
+   quit()
+   return 0
+
+fun map_mem(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if (p < 0) & (p > (0 - 4096)):
+      die2("out of", "memory")
+   return p
+
+fun alloc(st, n):
+   p = load64(st)
+   q = p + ((n + 15) & (0 - 16))
+   if q > load64(st + 8):
+      die2("out of memory", "(arena)")
+   store64(st, q)
+   return p
+
+fun copy(dst, src, n):
+   i = 0
+   cyc i < n:
+      store8(dst + i, load8(src + i))
+      i = i + 1
+   return 0
+
+fun dup_n(st, p, n):
+   q = alloc(st, n + 1)
+   copy(q, p, n)
+   store8(q + n, 0)
+   return q
+
+fun dup(st, s):
+   return dup_n(st, s, slen(s))
+
+fun same(a, b):
+   i = 0
+   cyc load8(a + i) == load8(b + i):
+      if load8(a + i) == 0:
+         return 1
+      i = i + 1
+   return 0
+
+fun starts(p, w):
+   i = 0
+   cyc load8(w + i) != 0:
+      if load8(p + i) != load8(w + i):
+         return 0
+      i = i + 1
+   return 1
+
+fun is_blank(c):
+   return (c == 32) | (c == 9) | (c == 10) | (c == 13)
+
+# ---- a growing text: 0 data, 8 length, 16 room
+fun sb_new(st):
+   b = alloc(st, 32)
+   store64(b, alloc(st, 32))
+   store64(b + 8, 0)
+   store64(b + 16, 32)
+   store8(load64(b), 0)
+   return b
+
+fun sb_room(st, b, more):
+   need = load64(b + 8) + more + 1
+   room = load64(b + 16)
+   if need > room:
+      cyc need > room:
+         room = room * 2
+      data = alloc(st, room)
+      copy(data, load64(b), load64(b + 8) + 1)
+      store64(b, data)
+      store64(b + 16, room)
+   return 0
+
+fun sb_mem(st, b, p, n):
+   sb_room(st, b, n)
+   len = load64(b + 8)
+   copy(load64(b) + len, p, n)
+   store8(load64(b) + len + n, 0)
+   store64(b + 8, len + n)
+   return 0
+
+fun sb_char(st, b, c):
+   sb_room(st, b, 1)
+   len = load64(b + 8)
+   store8(load64(b) + len, c)
+   store8(load64(b) + len + 1, 0)
+   store64(b + 8, len + 1)
+   return 0
+
+fun sb_text(st, b, s):
+   sb_mem(st, b, s, slen(s))
+   return 0
+
+# adds a space first unless nothing was added yet (count says how many)
+fun sb_word(st, b, w, count):
+   if count > 0:
+      sb_char(st, b, 32)
+   sb_text(st, b, w)
+   return count + 1
+
+# the text without blanks at either end
+fun trimmed(st, p, n):
+   a = 0
+   cyc (a < n) & (is_blank(load8(p + a))):
+      a = a + 1
+   z = n
+   more = 1
+   cyc more == 1:
+      more = 0
+      if z > a:
+         if is_blank(load8(p + z - 1)) != 0:
+            z = z - 1
+            more = 1
+   return dup_n(st, p + a, z - a)
+
+fun strip_text(st, s):
+   return trimmed(st, s, slen(s))
+
+# ---- the words of a text: 0 count, 8 room, 16 array of words
+fun words_of(st, s):
+   w = alloc(st, 32)
+   store64(w, 0)
+   store64(w + 8, 16)
+   store64(w + 16, alloc(st, 128))
+   i = 0
+   cyc load8(s + i) != 0:
+      cyc (load8(s + i) != 0) & (is_blank(load8(s + i))):
+         i = i + 1
+      a = i
+      cyc (load8(s + i) != 0) & (is_blank(load8(s + i)) == 0):
+         i = i + 1
+      if i > a:
+         list_add(st, w, dup_n(st, s + a, i - a))
+   return w
+
+fun list_add(st, w, item):
+   n = load64(w)
+   if n >= load64(w + 8):
+      room = load64(w + 8) * 2
+      data = alloc(st, room * 8)
+      copy(data, load64(w + 16), n * 8)
+      store64(w + 8, room)
+      store64(w + 16, data)
+   store64(load64(w + 16) + n * 8, item)
+   store64(w, n + 1)
+   return 0
+
+fun list_at(w, i):
+   return load64(load64(w + 16) + i * 8)
+
+fun text_less(a, b):
+   i = 0
+   cyc load8(a + i) == load8(b + i):
+      if load8(a + i) == 0:
+         return 0
+      i = i + 1
+   return load8(a + i) < load8(b + i)
+
+# ---------------------------------------------------------------- variables
+fun hash(name):
+   h = 2166136261
+   i = 0
+   cyc load8(name + i) != 0:
+      h = ((h ^ load8(name + i)) * 16777619) & 4294967295
+      i = i + 1
+   return h & 8191
+
+fun find_var(st, name):
+   v = load64(load64(st + 16) + hash(name) * 8)
+   cyc v != 0:
+      if same(load64(v), name) != 0:
+         return v
+      v = load64(v + 32)
+   return 0
+
+fun get_var(st, name):
+   v = find_var(st, name)
+   if v == 0:
+      v = alloc(st, 48)
+      store64(v, dup(st, name))
+      store64(v + 8, sb_new(st))
+      store64(v + 16, 0)
+      store64(v + 24, 0)
+      slot = load64(st + 16) + hash(name) * 8
+      store64(v + 32, load64(slot))
+      store64(slot, v)
+   return v
+
+fun new_value(st, v, text, simple, origin):
+   b = sb_new(st)
+   sb_text(st, b, text)
+   store64(v + 8, b)
+   store64(v + 16, simple)
+   store64(v + 24, origin)
+   return 0
+
+fun define_var(st, name, text, origin):
+   new_value(st, get_var(st, name), text, 0, origin)
+   return 0
+
+# may a line with this origin change v?
+fun may_set(v, origin):
+   had = load64(v + 24)
+   if had == 4:
+      return origin >= 4
+   if had == 5:
+      return origin >= 5
+   return 1
+
+# op: 0 "="  1 ":="  2 "+="  3 "?="  4 "!="
+fun assign(st, name, value, op, origin):
+   v = get_var(st, name)
+   if may_set(v, origin) == 0:
+      return 0
+   defined = load64(v + 24) != 0
+   if op == 0:
+      new_value(st, v, value, 0, origin)
+   if op == 1:
+      new_value(st, v, expand_text(st, value), 1, origin)
+   if op == 3:
+      if defined == 0:
+         new_value(st, v, value, 0, origin)
+   if op == 4:
+      new_value(st, v, run_shell(st, expand_text(st, value)), 0, origin)
+   if op == 2:
+      if defined == 0:
+         new_value(st, v, value, 0, origin)
+      else:
+         add = value
+         if load64(v + 16) != 0:
+            add = expand_text(st, value)
+         b = load64(v + 8)
+         if load64(b + 8) > 0:
+            sb_char(st, b, 32)
+         sb_text(st, b, add)
+         store64(v + 24, origin)
+   return 0
+
+# binds a name for a while (call, foreach); returns what to restore
+fun bind(st, name, text):
+   v = get_var(st, name)
+   old = alloc(st, 32)
+   store64(old, v)
+   store64(old + 8, load64(v + 8))
+   store64(old + 16, load64(v + 16))
+   store64(old + 24, load64(v + 24))
+   new_value(st, v, text, 1, 6)
+   return old
+
+fun unbind(old):
+   v = load64(old)
+   store64(v + 8, load64(old + 8))
+   store64(v + 16, load64(old + 16))
+   store64(v + 24, load64(old + 24))
+   return 0
+
+# ---------------------------------------------------------------- expansion
+fun expand_text(st, s):
+   out = sb_new(st)
+   expand_into(st, s, slen(s), out)
+   return load64(out)
+
+fun expand_n(st, p, n):
+   out = sb_new(st)
+   expand_into(st, p, n, out)
+   return load64(out)
+
+# p is at "(" or "{"; returns the offset of its partner, or -1
+fun closing(p, n):
+   open = load8(p)
+   shut = 41
+   if open == 123:
+      shut = 125
+   nest = 0
+   i = 0
+   cyc i < n:
+      c = load8(p + i)
+      if c == open:
+         nest = nest + 1
+      if c == shut:
+         nest = nest - 1
+         if nest == 0:
+            return i
+      i = i + 1
+   return 0 - 1
+
+fun expand_into(st, p, n, out):
+   depth = load64(st + 48) + 1
+   if depth > 300:
+      bad(st, "variables refer to each other too deeply")
+   store64(st + 48, depth)
+   i = 0
+   cyc i < n:
+      c = load8(p + i)
+      if c != 36:
+         a = i
+         cyc (i < n) & (load8(p + i) != 36):
+            i = i + 1
+         sb_mem(st, out, p + a, i - a)
+      else:
+         i = i + 1
+         if i < n:
+            d = load8(p + i)
+            if d == 36:
+               sb_char(st, out, 36)
+               i = i + 1
+            else:
+               if (d == 40) | (d == 123):
+                  end = closing(p + i, n - i)
+                  if end < 0:
+                     bad(st, "a $( is never closed")
+                  reference(st, p + i + 1, end - 1, out)
+                  i = i + end + 1
+               else:
+                  variable(st, dup_n(st, p + i, 1), out)
+                  i = i + 1
+   store64(st + 48, depth - 1)
+   return 0
+
+fun variable(st, name, out):
+   v = find_var(st, name)
+   if v == 0:
+      return 0
+   if load64(v + 24) == 0:
+      return 0
+   b = load64(v + 8)
+   if load64(v + 16) != 0:
+      sb_mem(st, out, load64(b), load64(b + 8))
+   else:
+      expand_into(st, load64(b), load64(b + 8), out)
+   return 0
+
+# the inside of $( ... )
+fun reference(st, p, n, out):
+   k = 0
+   cyc (k < n) & (is_blank(load8(p + k)) == 0) & (load8(p + k) != 36):
+      k = k + 1
+   if k < n:
+      if is_blank(load8(p + k)) != 0:
+         name = dup_n(st, p, k)
+         most = max_args(name)
+         if most > 0:
+            cyc (k < n) & (is_blank(load8(p + k))):
+               k = k + 1
+            run_function(st, name, split_args(st, p + k, n - k, most), out)
+            return 0
+   name = expand_n(st, p, n)
+   colon = 0 - 1
+   equals = 0 - 1
+   i = 0
+   cyc load8(name + i) != 0:
+      if (load8(name + i) == 58) & (colon < 0):
+         colon = i
+      else:
+         if (load8(name + i) == 61) & (colon >= 0) & (equals < 0):
+            equals = i
+      i = i + 1
+   if equals < 0:
+      variable(st, name, out)
+      return 0
+   # $(var:a=b)
+   held = sb_new(st)
+   variable(st, dup_n(st, name, colon), held)
+   from = dup_n(st, name + colon + 1, equals - colon - 1)
+   to = dup(st, name + equals + 1)
+   if percent_at(from) < 0:
+      from = join_text(st, "%", from)
+      to = join_text(st, "%", to)
+   sb_text(st, out, patsubst(st, from, to, load64(held)))
+   return 0
+
+fun join_text(st, a, b):
+   s = sb_new(st)
+   sb_text(st, s, a)
+   sb_text(st, s, b)
+   return load64(s)
+
+# arguments not yet expanded: 0 count, then 16 bytes each (start, length)
+fun split_args(st, p, n, most):
+   a = alloc(st, 8 + 16 * 24)
+   count = 0
+   nest = 0
+   prev = 0
+   i = 0
+   cyc i <= n:
+      cut = 0
+      if i == n:
+         cut = 1
+      else:
+         c = load8(p + i)
+         if (c == 40) | (c == 123):
+            nest = nest + 1
+         if (c == 41) | (c == 125):
+            nest = nest - 1
+         if (c == 44) & (nest == 0) & (count < most - 1):
+            cut = 1
+      if cut == 1:
+         if count >= 23:
+            bad(st, "too many function arguments")
+         store64(a + 8 + count * 16, p + prev)
+         store64(a + 16 + count * 16, i - prev)
+         count = count + 1
+         prev = i + 1
+      i = i + 1
+   store64(a, count)
+   return a
+
+# argument i expanded, "" when there is none
+fun arg(st, a, i):
+   if i >= load64(a):
+      return ""
+   return expand_n(st, load64(a + 8 + i * 16), load64(a + 16 + i * 16))
+
+# argument i with blanks at both ends removed, then expanded
+fun arg_cond(st, a, i):
+   if i >= load64(a):
+      return ""
+   s = trimmed(st, load64(a + 8 + i * 16), load64(a + 16 + i * 16))
+   return expand_text(st, s)
+
+# how many arguments a function takes at most; 0 when name is not a function
+fun max_args(name):
+   one = "strip eval value origin flavor sort words firstword lastword dir notdir suffix basename wildcard realpath abspath shell error warning info"
+   if in_words(one, name) != 0:
+      return 1
+   if in_words("filter filter-out findstring word addsuffix addprefix join file", name) != 0:
+      return 2
+   if in_words("subst patsubst if foreach wordlist", name) != 0:
+      return 3
+   if same(name, "intcmp") != 0:
+      return 5
+   if in_words("or and call", name) != 0:
+      return 20
+   return 0
+
+fun in_words(list, name):
+   i = 0
+   cyc load8(list + i) != 0:
+      k = 0
+      cyc (load8(name + k) != 0) & (load8(list + i + k) == load8(name + k)):
+         k = k + 1
+      if load8(name + k) == 0:
+         if (load8(list + i + k) == 32) | (load8(list + i + k) == 0):
+            return 1
+      cyc (load8(list + i) != 0) & (load8(list + i) != 32):
+         i = i + 1
+      if load8(list + i) == 32:
+         i = i + 1
+   return 0
+
+fun run_function(st, name, a, out):
+   if flow_function(st, name, a, out) != 0:
+      return 0
+   if same(name, "call") != 0:
+      call_function(st, a, out)
+      return 0
+   x = arg(st, a, 0)
+   if text_function(st, name, a, x, out) != 0:
+      return 0
+   if list_function(st, name, a, x, out) != 0:
+      return 0
+   if other_function(st, name, a, x, out) != 0:
+      return 0
+   bad(st, join_text(st, "function not supported: ", name))
+   return 0
+
+# if, or, and, foreach, intcmp: they decide what gets expanded
+fun flow_function(st, name, a, out):
+   if same(name, "if") != 0:
+      pick = 2
+      if load8(arg_cond(st, a, 0)) != 0:
+         pick = 1
+      sb_text(st, out, arg(st, a, pick))
+      return 1
+   if same(name, "or") != 0:
+      i = 0
+      cyc i < load64(a):
+         r = arg_cond(st, a, i)
+         if load8(r) != 0:
+            sb_text(st, out, r)
+            return 1
+         i = i + 1
+      return 1
+   if same(name, "and") != 0:
+      r = ""
+      i = 0
+      cyc i < load64(a):
+         r = arg_cond(st, a, i)
+         if load8(r) == 0:
+            return 1
+         i = i + 1
+      sb_text(st, out, r)
+      return 1
+   if same(name, "foreach") != 0:
+      var = strip_text(st, arg(st, a, 0))
+      w = words_of(st, arg(st, a, 1))
+      i = 0
+      cyc i < load64(w):
+         old = bind(st, var, list_at(w, i))
+         if i > 0:
+            sb_char(st, out, 32)
+         sb_text(st, out, arg(st, a, 2))
+         unbind(old)
+         i = i + 1
+      return 1
+   if same(name, "intcmp") != 0:
+      l = number(st, strip_text(st, arg(st, a, 0)))
+      r = number(st, strip_text(st, arg(st, a, 1)))
+      if load64(a) == 2:
+         if l == r:
+            sb_text(st, out, num_text(st, l))
+         return 1
+      pick = 3
+      if l < r:
+         pick = 2
+      if l > r:
+         pick = 4
+         if load64(a) < 5:
+            pick = 3
+            if load64(a) < 4:
+               pick = 9
+      sb_text(st, out, arg(st, a, pick))
+      return 1
+   return 0
+
+fun number(st, s):
+   i = 0
+   sign = 1
+   if load8(s) == 45:
+      sign = 0 - 1
+      i = 1
+   v = 0
+   if load8(s + i) == 0:
+      bad(st, "a number was expected")
+   cyc load8(s + i) != 0:
+      c = load8(s + i)
+      if (c < 48) | (c > 57):
+         bad(st, join_text(st, "not a number: ", s))
+      v = v * 10 + c - 48
+      i = i + 1
+   return v * sign
+
+fun call_function(st, a, out):
+   name = strip_text(st, arg(st, a, 0))
+   if max_args(name) > 0:
+      sub = alloc(st, 8 + 16 * 24)
+      store64(sub, load64(a) - 1)
+      copy(sub + 8, a + 24, (load64(a) - 1) * 16)
+      run_function(st, name, sub, out)
+      return 0
+   v = find_var(st, name)
+   if v == 0:
+      return 0
+   values = alloc(st, 8 * 24)
+   i = 1
+   cyc i < load64(a):
+      store64(values + i * 8, arg(st, a, i))
+      i = i + 1
+   olds = alloc(st, 8 * 24)
+   store64(olds, bind(st, "0", name))
+   # numbers past the given ones are empty, as in make
+   i = 1
+   cyc i < 10:
+      text = ""
+      if i < load64(a):
+         text = load64(values + i * 8)
+      store64(olds + i * 8, bind(st, num_text(st, i), text))
+      i = i + 1
+   variable(st, name, out)
+   i = 0
+   cyc i < 10:
+      unbind(load64(olds + i * 8))
+      i = i + 1
+   return 0
+
+# ---------------------------------------------------------------- text
+fun percent_at(p):
+   i = 0
+   cyc load8(p + i) != 0:
+      if load8(p + i) == 37:
+         return i
+      i = i + 1
+   return 0 - 1
+
+# the part of word that "%" matches, or 0 when the pattern does not match
+fun match_stem(st, pattern, word):
+   k = percent_at(pattern)
+   if k < 0:
+      if same(pattern, word) != 0:
+         return ""
+      return 0
+   n = slen(word)
+   tail = slen(pattern) - k - 1
+   if n < k + tail:
+      return 0
+   i = 0
+   cyc i < k:
+      if load8(word + i) != load8(pattern + i):
+         return 0
+      i = i + 1
+   i = 0
+   cyc i < tail:
+      if load8(word + n - tail + i) != load8(pattern + k + 1 + i):
+         return 0
+      i = i + 1
+   return dup_n(st, word + k, n - k - tail)
+
+fun patsubst(st, pattern, to, text):
+   w = words_of(st, text)
+   out = sb_new(st)
+   wild = percent_at(pattern) >= 0
+   count = 0
+   i = 0
+   cyc i < load64(w):
+      item = list_at(w, i)
+      stem = match_stem(st, pattern, item)
+      if stem != 0:
+         item = to
+         k = percent_at(to)
+         if (wild != 0) & (k >= 0):
+            s = sb_new(st)
+            sb_mem(st, s, to, k)
+            sb_text(st, s, stem)
+            sb_text(st, s, to + k + 1)
+            item = load64(s)
+      if load8(item) != 0:
+         count = sb_word(st, out, item, count)
+      i = i + 1
+   return load64(out)
+
+fun subst(st, from, to, text, out):
+   n = slen(from)
+   if n == 0:
+      sb_text(st, out, text)
+      sb_text(st, out, to)
+      return 0
+   i = 0
+   cyc load8(text + i) != 0:
+      if starts(text + i, from) != 0:
+         sb_text(st, out, to)
+         i = i + n
+      else:
+         sb_char(st, out, load8(text + i))
+         i = i + 1
+   return 0
+
+fun contains(text, part):
+   if load8(part) == 0:
+      return 1
+   i = 0
+   cyc load8(text + i) != 0:
+      if starts(text + i, part) != 0:
+         return 1
+      i = i + 1
+   return 0
+
+fun text_function(st, name, a, x, out):
+   if same(name, "subst") != 0:
+      y = arg(st, a, 1)
+      subst(st, x, y, arg(st, a, 2), out)
+      return 1
+   if same(name, "patsubst") != 0:
+      y = arg(st, a, 1)
+      sb_text(st, out, patsubst(st, x, y, arg(st, a, 2)))
+      return 1
+   if same(name, "strip") != 0:
+      w = words_of(st, x)
+      i = 0
+      cyc i < load64(w):
+         sb_word(st, out, list_at(w, i), i)
+         i = i + 1
+      return 1
+   if same(name, "findstring") != 0:
+      if contains(arg(st, a, 1), x) != 0:
+         sb_text(st, out, x)
+      return 1
+   if (same(name, "filter") != 0) | (same(name, "filter-out") != 0):
+      want = same(name, "filter")
+      pats = words_of(st, x)
+      w = words_of(st, arg(st, a, 1))
+      count = 0
+      i = 0
+      cyc i < load64(w):
+         hit = 0
+         k = 0
+         cyc (k < load64(pats)) & (hit == 0):
+            if match_stem(st, list_at(pats, k), list_at(w, i)) != 0:
+               hit = 1
+            k = k + 1
+         if hit == want:
+            count = sb_word(st, out, list_at(w, i), count)
+         i = i + 1
+      return 1
+   return 0
+
+fun sorted_words(st, w):
+   r = alloc(st, 32)
+   store64(r, 0)
+   store64(r + 8, 16)
+   store64(r + 16, alloc(st, 128))
+   i = 0
+   cyc i < load64(w):
+      item = list_at(w, i)
+      lo = 0
+      hi = load64(r)
+      cyc lo < hi:
+         mid = (lo + hi) / 2
+         if text_less(list_at(r, mid), item) != 0:
+            lo = mid + 1
+         else:
+            hi = mid
+      fresh = 1
+      if lo < load64(r):
+         if same(list_at(r, lo), item) != 0:
+            fresh = 0
+      if fresh == 1:
+         list_add(st, r, item)
+         data = load64(r + 16)
+         k = load64(r) - 1
+         cyc k > lo:
+            store64(data + k * 8, load64(data + (k - 1) * 8))
+            k = k - 1
+         store64(data + lo * 8, item)
+      i = i + 1
+   return r
+
+# where the last part of a path starts
+fun last_part(s):
+   i = 0
+   a = 0
+   cyc load8(s + i) != 0:
+      if load8(s + i) == 47:
+         a = i + 1
+      i = i + 1
+   return a
+
+# the last "." of the last part, or -1
+fun dot_at(s):
+   i = last_part(s)
+   d = 0 - 1
+   cyc load8(s + i) != 0:
+      if load8(s + i) == 46:
+         d = i
+      i = i + 1
+   return d
+
+# dir notdir suffix basename: one result a word (0 when the word gives none)
+fun part_of(st, name, w):
+   if same(name, "dir") != 0:
+      if last_part(w) == 0:
+         return "./"
+      return dup_n(st, w, last_part(w))
+   if same(name, "notdir") != 0:
+      return w + last_part(w)
+   if same(name, "suffix") != 0:
+      if dot_at(w) < 0:
+         return 0
+      return w + dot_at(w)
+   if dot_at(w) < 0:
+      return w
+   return dup_n(st, w, dot_at(w))
+
+fun list_function(st, name, a, x, out):
+   if same(name, "sort") != 0:
+      w = sorted_words(st, words_of(st, x))
+      i = 0
+      cyc i < load64(w):
+         sb_word(st, out, list_at(w, i), i)
+         i = i + 1
+      return 1
+   if in_words("dir notdir suffix basename", name) != 0:
+      w = words_of(st, x)
+      count = 0
+      i = 0
+      cyc i < load64(w):
+         r = part_of(st, name, list_at(w, i))
+         if r != 0:
+            count = sb_word(st, out, r, count)
+         i = i + 1
+      return 1
+   if (same(name, "addprefix") != 0) | (same(name, "addsuffix") != 0):
+      pre = same(name, "addprefix")
+      w = words_of(st, arg(st, a, 1))
+      i = 0
+      cyc i < load64(w):
+         if i > 0:
+            sb_char(st, out, 32)
+         if pre != 0:
+            sb_text(st, out, x)
+         sb_text(st, out, list_at(w, i))
+         if pre == 0:
+            sb_text(st, out, x)
+         i = i + 1
+      return 1
+   if same(name, "join") != 0:
+      l = words_of(st, x)
+      r = words_of(st, arg(st, a, 1))
+      i = 0
+      cyc (i < load64(l)) | (i < load64(r)):
+         if i > 0:
+            sb_char(st, out, 32)
+         if i < load64(l):
+            sb_text(st, out, list_at(l, i))
+         if i < load64(r):
+            sb_text(st, out, list_at(r, i))
+         i = i + 1
+      return 1
+   if same(name, "words") != 0:
+      sb_text(st, out, num_text(st, load64(words_of(st, x))))
+      return 1
+   if (same(name, "firstword") != 0) | (same(name, "lastword") != 0):
+      w = words_of(st, x)
+      if load64(w) > 0:
+         if same(name, "firstword") != 0:
+            sb_text(st, out, list_at(w, 0))
+         else:
+            sb_text(st, out, list_at(w, load64(w) - 1))
+      return 1
+   if same(name, "word") != 0:
+      k = number(st, strip_text(st, x))
+      w = words_of(st, arg(st, a, 1))
+      if k < 1:
+         bad(st, "$(word 0) is not allowed")
+      if k <= load64(w):
+         sb_text(st, out, list_at(w, k - 1))
+      return 1
+   if same(name, "wordlist") != 0:
+      k = number(st, strip_text(st, x))
+      z = number(st, strip_text(st, arg(st, a, 1)))
+      w = words_of(st, arg(st, a, 2))
+      if k < 1:
+         bad(st, "$(wordlist) starts at 1")
+      count = 0
+      cyc (k <= z) & (k <= load64(w)):
+         count = sb_word(st, out, list_at(w, k - 1), count)
+         k = k + 1
+      return 1
+   return 0
+
+fun origin_name(o):
+   if o == 1:
+      return "default"
+   if o == 2:
+      return "environment"
+   if o == 3:
+      return "file"
+   if o == 4:
+      return "command line"
+   if o == 5:
+      return "override"
+   if o == 6:
+      return "automatic"
+   return "undefined"
+
+fun other_function(st, name, a, x, out):
+   if same(name, "shell") != 0:
+      sb_text(st, out, run_shell(st, x))
+      return 1
+   if same(name, "info") != 0:
+      syscall(64, 1, x, slen(x))
+      syscall(64, 1, "\n", 1)
+      return 1
+   if same(name, "warning") != 0:
+      at_line(st)
+      eput(x)
+      eput("\n")
+      return 1
+   if same(name, "error") != 0:
+      at_line(st)
+      eput("*** ")
+      eput(x)
+      eput(".  Stop.\n")
+      quit()
+      return 1
+   if same(name, "eval") != 0:
+      parse_text(st, x, load64(st + 32), load64(st + 40))
+      return 1
+   if (same(name, "value") != 0) | (same(name, "origin") != 0) | (same(name, "flavor") != 0):
+      v = find_var(st, x)
+      o = 0
+      if v != 0:
+         o = load64(v + 24)
+      if same(name, "origin") != 0:
+         sb_text(st, out, origin_name(o))
+         return 1
+      if same(name, "flavor") != 0:
+         kind = "undefined"
+         if o != 0:
+            kind = "recursive"
+            if load64(v + 16) != 0:
+               kind = "simple"
+         sb_text(st, out, kind)
+         return 1
+      if o != 0:
+         sb_text(st, out, load64(load64(v + 8)))
+      return 1
+   if same(name, "wildcard") != 0:
+      wildcard(st, x, out)
+      return 1
+   if (same(name, "abspath") != 0) | (same(name, "realpath") != 0):
+      real = same(name, "realpath")
+      w = words_of(st, x)
+      count = 0
+      i = 0
+      cyc i < load64(w):
+         r = absolute(st, list_at(w, i))
+         if (real == 0) | (exists(r) != 0):
+            count = sb_word(st, out, r, count)
+         i = i + 1
+      return 1
+   if same(name, "file") != 0:
+      file_function(st, a, x, out)
+      return 1
+   return 0
+
+# $(file < name) only: nothing here ever writes
+fun file_function(st, a, x, out):
+   s = strip_text(st, x)
+   if (load8(s) != 60) | (load64(a) > 1):
+      bad(st, "only $(file < name) is supported")
+   data = read_file(st, strip_text(st, s + 1))
+   if data != 0:
+      n = slen(data)
+      if n > 0:
+         if load8(data + n - 1) == 10:
+            n = n - 1
+      sb_mem(st, out, data, n)
+   return 0
+
+fun exists(path):
+   return syscall(48, 0 - 100, path, 0) >= 0
+
+fun absolute(st, p):
+   full = p
+   if load8(p) != 47:
+      full = join_text(st, join_text(st, load64(st + 72), "/"), p)
+   out = alloc(st, slen(full) + 2)
+   n = 0
+   i = 0
+   cyc load8(full + i) != 0:
+      cyc load8(full + i) == 47:
+         i = i + 1
+      a = i
+      cyc (load8(full + i) != 0) & (load8(full + i) != 47):
+         i = i + 1
+      len = i - a
+      drop = 0
+      if len == 0:
+         drop = 1
+      if len == 1:
+         if load8(full + a) == 46:
+            drop = 1
+      if len == 2:
+         if (load8(full + a) == 46) & (load8(full + a + 1) == 46):
+            drop = 1
+            more = 1
+            cyc more == 1:
+               more = 0
+               if n > 0:
+                  n = n - 1
+                  if load8(out + n) != 47:
+                     more = 1
+      if drop == 0:
+         store8(out + n, 47)
+         copy(out + n + 1, full + a, len)
+         n = n + 1 + len
+   if n == 0:
+      store8(out, 47)
+      n = 1
+   store8(out + n, 0)
+   return out
+
+# "*" and "?" are supported in the last part of a path
+fun glob_match(pattern, name):
+   c = load8(pattern)
+   if c == 0:
+      return load8(name) == 0
+   if c == 42:
+      i = 0
+      cyc 1 == 1:
+         if glob_match(pattern + 1, name + i) != 0:
+            return 1
+         if load8(name + i) == 0:
+            return 0
+         i = i + 1
+   if load8(name) == 0:
+      return 0
+   if (c != 63) & (c != load8(name)):
+      return 0
+   return glob_match(pattern + 1, name + 1)
+
+fun has_glob(s):
+   i = 0
+   cyc load8(s + i) != 0:
+      c = load8(s + i)
+      if (c == 42) | (c == 63) | (c == 91):
+         return 1
+      i = i + 1
+   return 0
+
+fun wildcard(st, x, out):
+   pats = words_of(st, x)
+   count = 0
+   i = 0
+   cyc i < load64(pats):
+      p = list_at(pats, i)
+      if has_glob(p) == 0:
+         if exists(p) != 0:
+            count = sb_word(st, out, p, count)
+      else:
+         found = glob_dir(st, p)
+         k = 0
+         cyc k < load64(found):
+            count = sb_word(st, out, list_at(found, k), count)
+            k = k + 1
+      i = i + 1
+   return 0
+
+fun glob_dir(st, p):
+   cut = last_part(p)
+   head = dup_n(st, p, cut)
+   if has_glob(head) != 0:
+      bad(st, join_text(st, "wildcard in a folder name is not supported: ", p))
+   where = "."
+   if cut > 0:
+      where = head
+   found = words_of(st, "")
+   fd = syscall(56, 0 - 100, where, 0, 0)
+   if fd < 0:
+      return found
+   buf = alloc(st, 8192)
+   r = 1
+   cyc r > 0:
+      r = syscall(61, fd, buf, 8192)
+      at = 0
+      cyc at < r:
+         entry = buf + at
+         size = load8(entry + 16) + 256 * load8(entry + 17)
+         name = entry + 19
+         if (load8(name) != 46) | (load8(p + cut) == 46):
+            if glob_match(p + cut, name) != 0:
+               list_add(st, found, join_text(st, head, name))
+         at = at + size
+   syscall(57, fd)
+   return sorted_words(st, found)
+
+# ---------------------------------------------------------------- outside
+# the whole file, or 0 when it cannot be opened
+fun read_file(st, path):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      return 0
+   b = sb_new(st)
+   chunk = alloc(st, 65536)
+   r = 1
+   cyc r > 0:
+      r = syscall(63, fd, chunk, 65536)
+      if r < 0:
+         die2("cannot read", path)
+      sb_mem(st, b, chunk, r)
+   syscall(57, fd)
+   return load64(b)
+
+# $(shell): trailing newlines cut, the others turned to spaces
+fun run_shell(st, cmd):
+   fds = alloc(st, 16)
+   if syscall(59, fds, 524288) < 0:
+      die2("cannot make a pipe for", cmd)
+   word = load64(fds)
+   rd = word & 4294967295
+   wr = word >> 32
+   sh = "/bin/sh"
+   if syscall(48, 0 - 100, sh, 1) < 0:
+      sh = "/system/bin/sh"
+   argv = alloc(st, 32)
+   store64(argv, sh)
+   store64(argv + 8, "-c")
+   store64(argv + 16, cmd)
+   store64(argv + 24, 0)
+   pid = syscall(220, 17, 0, 0, 0, 0)
+   if pid < 0:
+      die2("cannot start", cmd)
+   if pid == 0:
+      syscall(24, wr, 1, 0)
+      syscall(221, sh, argv, load64(st + 24))
+      syscall(94, 127)
+   syscall(57, wr)
+   out = drain(st, rd)
+   status = alloc(st, 16)
+   syscall(260, pid, status, 0, 0)
+   n = slen(out)
+   trimming = 1
+   cyc trimming == 1:
+      trimming = 0
+      if n > 0:
+         if load8(out + n - 1) == 10:
+            n = n - 1
+            trimming = 1
+   store8(out + n, 0)
+   i = 0
+   cyc i < n:
+      if load8(out + i) == 10:
+         store8(out + i, 32)
+      i = i + 1
+   return out
+
+fun drain(st, fd):
+   b = sb_new(st)
+   chunk = alloc(st, 16384)
+   r = 1
+   cyc r > 0:
+      r = syscall(63, fd, chunk, 16384)
+      if r > 0:
+         sb_mem(st, b, chunk, r)
+   syscall(57, fd)
+   return load64(b)
+
+# ---------------------------------------------------------------- reading
+# cursor: 0 position, 8 line number. The physical line at the cursor.
+fun next_line(st, text, cur):
+   a = load64(cur)
+   i = a
+   cyc (load8(text + i) != 0) & (load8(text + i) != 10):
+      i = i + 1
+   line = dup_n(st, text + a, i - a)
+   if load8(text + i) == 10:
+      i = i + 1
+   store64(cur, i)
+   store64(cur + 8, load64(cur + 8) + 1)
+   return line
+
+fun continued(line):
+   n = slen(line)
+   k = 0
+   more = 1
+   cyc more == 1:
+      more = 0
+      if n - k > 0:
+         if load8(line + n - k - 1) == 92:
+            k = k + 1
+            more = 1
+   return k - (k / 2) * 2
+
+# joins backslash-newlines into one space
+fun logical_line(st, first, text, cur):
+   if continued(first) == 0:
+      return first
+   b = sb_new(st)
+   line = first
+   join = 0
+   more = 1
+   cyc more == 1:
+      a = 0
+      if join != 0:
+         cyc (load8(line + a) == 32) | (load8(line + a) == 9):
+            a = a + 1
+         sb_char(st, b, 32)
+      n = slen(line)
+      more = continued(line)
+      if more != 0:
+         n = n - 1
+         going = 1
+         cyc going == 1:
+            going = 0
+            if n > a:
+               if (load8(line + n - 1) == 32) | (load8(line + n - 1) == 9):
+                  n = n - 1
+                  going = 1
+      if n > a:
+         sb_mem(st, b, line + a, n - a)
+      join = 1
+      if more != 0:
+         if load8(text + load64(cur)) == 0:
+            more = 0
+         else:
+            line = next_line(st, text, cur)
+   return load64(b)
+
+# cuts a comment off; a "#" inside $( ) is not one
+fun uncomment(st, s):
+   b = sb_new(st)
+   nest = 0
+   i = 0
+   cyc load8(s + i) != 0:
+      c = load8(s + i)
+      if c == 36:
+         d = load8(s + i + 1)
+         if (d == 40) | (d == 123):
+            nest = nest + 1
+            sb_char(st, b, c)
+            sb_char(st, b, d)
+            i = i + 2
+         else:
+            sb_char(st, b, c)
+            i = i + 1
+            if d == 36:
+               sb_char(st, b, d)
+               i = i + 1
+      else:
+         if nest > 0:
+            if (c == 40) | (c == 123):
+               nest = nest + 1
+            if (c == 41) | (c == 125):
+               nest = nest - 1
+         if (c == 92) & (load8(s + i + 1) == 35) & (nest == 0):
+            sb_char(st, b, 35)
+            i = i + 2
+         else:
+            if (c == 35) & (nest == 0):
+               return load64(b)
+            sb_char(st, b, c)
+            i = i + 1
+   return load64(b)
+
+# is the first word of p this one?
+fun word_is(p, w):
+   if starts(p, w) == 0:
+      return 0
+   c = load8(p + slen(w))
+   return (c == 0) | (c == 32) | (c == 9)
+
+fun skip_blanks(p):
+   cyc (load8(p) == 32) | (load8(p) == 9):
+      p = p + 1
+   return p
+
+# finds the operator of a line: 0 none, 1 rule, 2 assignment.
+# res: 0 where the name ends, 8 where the value starts, 16 op
+fun find_op(p, res):
+   nest = 0
+   i = 0
+   cyc load8(p + i) != 0:
+      c = load8(p + i)
+      if c == 36:
+         d = load8(p + i + 1)
+         if (d == 40) | (d == 123):
+            nest = nest + 1
+            i = i + 2
+         else:
+            i = i + 1
+            if d != 0:
+               i = i + 1
+      else:
+         if nest > 0:
+            if (c == 40) | (c == 123):
+               nest = nest + 1
+            if (c == 41) | (c == 125):
+               nest = nest - 1
+         else:
+            if c == 58:
+               k = i + 1
+               if load8(p + k) == 58:
+                  k = k + 1
+               if load8(p + k) != 61:
+                  return 1
+               store64(res, i)
+               store64(res + 8, k + 1)
+               store64(res + 16, 1)
+               return 2
+            if c == 61:
+               op = 0
+               end = i
+               if i > 0:
+                  b = load8(p + i - 1)
+                  if b == 43:
+                     op = 2
+                  if b == 63:
+                     op = 3
+                  if b == 33:
+                     op = 4
+                  if op != 0:
+                     end = i - 1
+               store64(res, end)
+               store64(res + 8, i + 1)
+               store64(res + 16, op)
+               return 2
+         i = i + 1
+   return 0
+
+# ---- conditionals: 24 bytes a level: 0 outer active, 8 active, 16 matched
+fun cond_entry(st, d):
+   return load64(st + 56) + d * 24
+
+fun active(st, base):
+   d = load64(st + 64)
+   if d == base:
+      return 1
+   return load64(cond_entry(st, d - 1) + 8)
+
+# the two sides of ifeq, compared
+fun equal_sides(st, rest):
+   left = 0
+   right = 0
+   if load8(rest) == 40:
+      n = slen(rest)
+      nest = 0
+      comma = 0 - 1
+      end = 0 - 1
+      i = 1
+      cyc (i < n) & (end < 0):
+         c = load8(rest + i)
+         if c == 40:
+            nest = nest + 1
+         if c == 41:
+            if nest == 0:
+               end = i
+            else:
+               nest = nest - 1
+         if (c == 44) & (nest == 0) & (comma < 0):
+            comma = i
+         i = i + 1
+      if (comma < 0) | (end < 0):
+         bad(st, "ifeq needs (a,b)")
+      a = comma - 1
+      going = 1
+      cyc going == 1:
+         going = 0
+         if a > 0:
+            if is_blank(load8(rest + a)) != 0:
+               a = a - 1
+               going = 1
+      left = dup_n(st, rest + 1, a)
+      k = comma + 1
+      cyc (k < end) & (is_blank(load8(rest + k))):
+         k = k + 1
+      right = dup_n(st, rest + k, end - k)
+   else:
+      cur = alloc(st, 16)
+      store64(cur, rest)
+      left = quoted_side(st, cur)
+      right = quoted_side(st, cur)
+   return same(expand_text(st, left), expand_text(st, right))
+
+fun quoted_side(st, cur):
+   p = skip_blanks(load64(cur))
+   q = load8(p)
+   if (q != 34) & (q != 39):
+      bad(st, "ifeq needs quotes or brackets")
+   i = 1
+   cyc (load8(p + i) != 0) & (load8(p + i) != q):
+      i = i + 1
+   if load8(p + i) == 0:
+      bad(st, "a quote is never closed")
+   store64(cur, p + i + 1)
+   return dup_n(st, p + 1, i - 1)
+
+fun test_condition(st, kind, rest):
+   r = 0
+   if kind < 2:
+      name = strip_text(st, expand_text(st, rest))
+      v = find_var(st, name)
+      if v != 0:
+         if load64(v + 24) != 0:
+            r = load64(load64(v + 8) + 8) > 0
+   else:
+      r = equal_sides(st, strip_text(st, rest))
+   if (kind == 1) | (kind == 3):
+      r = 1 - r
+   return r
+
+# 0 ifdef, 1 ifndef, 2 ifeq, 3 ifneq, -1 none
+fun cond_kind(p):
+   if word_is(p, "ifdef") != 0:
+      return 0
+   if word_is(p, "ifndef") != 0:
+      return 1
+   if (word_is(p, "ifeq") != 0) | (starts(p, "ifeq(") != 0):
+      return 2
+   if word_is(p, "ifneq") != 0:
+      return 3
+   return 0 - 1
+
+fun after_word(p):
+   cyc (load8(p) != 0) & (load8(p) != 32) & (load8(p) != 9) & (load8(p) != 40):
+      p = p + 1
+   return skip_blanks(p)
+
+# handles ifdef .. endif; returns 1 when the line was one of them
+fun conditional(st, p, base):
+   kind = cond_kind(p)
+   d = load64(st + 64)
+   if kind >= 0:
+      if d >= 200:
+         bad(st, "conditionals nested too deeply")
+      outer = active(st, base)
+      r = 0
+      if outer != 0:
+         r = test_condition(st, kind, after_word(p))
+      e = cond_entry(st, d)
+      store64(e, outer)
+      store64(e + 8, r)
+      store64(e + 16, r)
+      store64(st + 64, d + 1)
+      return 1
+   if word_is(p, "endif") != 0:
+      if d <= base:
+         bad(st, "endif without if")
+      store64(st + 64, d - 1)
+      return 1
+   if word_is(p, "else") != 0:
+      if d <= base:
+         bad(st, "else without if")
+      e = cond_entry(st, d - 1)
+      rest = after_word(p)
+      again = cond_kind(rest)
+      r = 0
+      if (load64(e) != 0) & (load64(e + 16) == 0):
+         r = 1
+         if again >= 0:
+            r = test_condition(st, again, after_word(rest))
+      store64(e + 8, r)
+      store64(e + 16, load64(e + 16) | r)
+      return 1
+   return 0
+
+# the lines of define .. endef; assigns them when this part is read
+fun read_define(st, head, text, cur, origin, on):
+   res = alloc(st, 24)
+   op = 0
+   name = head
+   if find_op(head, res) == 2:
+      op = load64(res + 16)
+      name = dup_n(st, head, load64(res))
+   body = sb_new(st)
+   nest = 0
+   lines = 0
+   done = 0
+   cyc done == 0:
+      if load8(text + load64(cur)) == 0:
+         bad(st, "define without endef")
+      line = next_line(st, text, cur)
+      # as in make: continuations are joined unless the line starts with a tab
+      if load8(line) != 9:
+         line = logical_line(st, line, text, cur)
+      else:
+         whole = sb_new(st)
+         sb_text(st, whole, line)
+         cyc (continued(line) != 0) & (load8(text + load64(cur)) != 0):
+            line = next_line(st, text, cur)
+            sb_char(st, whole, 10)
+            sb_text(st, whole, line)
+         line = load64(whole)
+      p = skip_blanks(line)
+      if word_is(p, "define") != 0:
+         nest = nest + 1
+      if (word_is(p, "endef") != 0) & (load8(line) != 9):
+         if nest == 0:
+            done = 1
+         else:
+            nest = nest - 1
+      if done == 0:
+         if lines > 0:
+            sb_char(st, body, 10)
+         sb_text(st, body, line)
+         lines = lines + 1
+   if on != 0:
+      clean = strip_text(st, expand_text(st, strip_text(st, name)))
+      assign(st, clean, load64(body), op, origin)
+   return 0
+
+fun include_files(st, rest, must):
+   w = words_of(st, expand_text(st, rest))
+   i = 0
+   cyc i < load64(w):
+      if has_glob(list_at(w, i)) != 0:
+         bad(st, "include with a wildcard is not supported")
+      read_makefile(st, list_at(w, i), must)
+      i = i + 1
+   return 0
+
+fun read_makefile(st, path, must):
+   data = read_file(st, path)
+   if data == 0:
+      if must != 0:
+         bad(st, join_text(st, "cannot read ", path))
+      return 0
+   list = get_var(st, "MAKEFILE_LIST")
+   sb_char(st, load64(list + 8), 32)
+   sb_text(st, load64(list + 8), path)
+   keep_name = load64(st + 32)
+   keep_line = load64(st + 40)
+   parse_text(st, data, path, 0)
+   store64(st + 32, keep_name)
+   store64(st + 40, keep_line)
+   return 0
+
+# one line that is read: an assignment, a directive or something to expand.
+# Returns 1 when recipe lines may follow.
+fun statement(st, p, text, cur, in_recipe):
+   origin = 3
+   prefixed = 1
+   exported = 0
+   cyc prefixed == 1:
+      prefixed = 0
+      if word_is(p, "override") != 0:
+         origin = 5
+         prefixed = 1
+      if (word_is(p, "export") != 0) | (word_is(p, "unexport") != 0):
+         exported = 1
+         prefixed = 1
+      if word_is(p, "private") != 0:
+         prefixed = 1
+      if prefixed == 1:
+         p = after_word(p)
+         prefixed = load8(p) != 0
+   if load8(p) == 0:
+      return in_recipe
+   if word_is(p, "define") != 0:
+      read_define(st, after_word(p), text, cur, origin, 1)
+      return 0
+   if word_is(p, "include") != 0:
+      include_files(st, after_word(p), 1)
+      return 0
+   if (word_is(p, "-include") != 0) | (word_is(p, "sinclude") != 0):
+      include_files(st, after_word(p), 0)
+      return 0
+   if (word_is(p, "vpath") != 0) | (word_is(p, "undefine") != 0):
+      bad(st, "directive not supported")
+   res = alloc(st, 24)
+   found = find_op(p, res)
+   if found == 2:
+      name = strip_text(st, expand_text(st, trimmed(st, p, load64(res))))
+      if load8(name) == 0:
+         bad(st, "a variable with no name")
+      assign(st, name, skip_blanks(p + load64(res + 8)), load64(res + 16), origin)
+      return 0
+   if found == 1:
+      expand_text(st, p)
+      return 1
+   if exported != 0:
+      return in_recipe
+   rest = strip_text(st, expand_text(st, p))
+   if load8(rest) == 0:
+      return in_recipe
+   if contains(rest, ":") != 0:
+      return 1
+   bad(st, join_text(st, "cannot make sense of: ", rest))
+   return 0
+
+fun parse_text(st, text, name, line0):
+   store64(st + 32, name)
+   store64(st + 40, line0)
+   base = load64(st + 64)
+   cur = alloc(st, 16)
+   store64(cur, 0)
+   store64(cur + 8, line0)
+   in_recipe = 0
+   cyc load8(text + load64(cur)) != 0:
+      line = next_line(st, text, cur)
+      store64(st + 40, load64(cur + 8))
+      if (load8(line) == 9) & (in_recipe != 0):
+         cyc (continued(line) != 0) & (load8(text + load64(cur)) != 0):
+            line = next_line(st, text, cur)
+      else:
+         line = uncomment(st, logical_line(st, line, text, cur))
+         p = skip_blanks(line)
+         if load8(p) != 0:
+            if conditional(st, p, base) == 0:
+               if active(st, base) != 0:
+                  in_recipe = statement(st, p, text, cur, in_recipe)
+               else:
+                  skip_define(st, p, text, cur)
+   if load64(st + 64) != base:
+      bad(st, "an if is never closed with endif")
+   return 0
+
+# in a part that is not read, a define still hides what is inside it
+fun skip_define(st, p, text, cur):
+   prefixed = 1
+   cyc prefixed == 1:
+      prefixed = 0
+      if (word_is(p, "override") != 0) | (word_is(p, "export") != 0):
+         p = after_word(p)
+         prefixed = 1
+   if word_is(p, "define") != 0:
+      read_define(st, after_word(p), text, cur, 3, 0)
+   return 0
+
+# ---------------------------------------------------------------- running
+# one run: the environment, the command line's variables, then the files
+fun evaluate(st, sets, files):
+   envp = load64(st + 24)
+   i = 0
+   cyc load64(envp + i * 8) != 0:
+      e = load64(envp + i * 8)
+      k = 0
+      cyc (load8(e + k) != 0) & (load8(e + k) != 61):
+         k = k + 1
+      if load8(e + k) == 61:
+         define_var(st, dup_n(st, e, k), e + k + 1, 2)
+      i = i + 1
+   define_var(st, "MAKE", "make", 1)
+   define_var(st, "MAKE_VERSION", "4.4", 1)
+   define_var(st, "MAKEFLAGS", "rR", 3)
+   define_var(st, "MAKELEVEL", "0", 2)
+   define_var(st, "CURDIR", load64(st + 72), 3)
+   define_var(st, "SHELL", "/bin/sh", 1)
+   define_var(st, "MAKEFILE_LIST", "", 3)
+   i = 0
+   cyc i < load64(sets):
+      s = list_at(sets, i)
+      k = 0
+      cyc load8(s + k) != 61:
+         k = k + 1
+      define_var(st, dup_n(st, s, k), s + k + 1, 4)
+      i = i + 1
+   i = 0
+   cyc i < load64(files):
+      store64(st + 32, "command line")
+      read_makefile(st, list_at(files, i), 1)
+      i = i + 1
+   return 0
+
+# forks one evaluation and returns what it printed
+fun folder_run(st, sets, files, folder):
+   fds = alloc(st, 16)
+   if syscall(59, fds, 524288) < 0:
+      die2("cannot make a pipe for", folder)
+   word = load64(fds)
+   rd = word & 4294967295
+   wr = word >> 32
+   pid = syscall(220, 17, 0, 0, 0, 0)
+   if pid < 0:
+      die2("cannot start a run for", folder)
+   if pid == 0:
+      syscall(24, wr, 1, 0)
+      list_add(st, sets, join_text(st, "D=", folder))
+      evaluate(st, sets, files)
+      syscall(94, 0)
+   syscall(57, wr)
+   out = drain(st, rd)
+   status = alloc(st, 16)
+   syscall(260, pid, status, 0, 0)
+   if (load64(status) & 65535) != 0:
+      die2("stopped in folder", folder)
+   return out
+
+# the folders named on the "subdir-ym:" line, queued once each
+fun queue_subdirs(st, out, queue):
+   i = 0
+   cyc load8(out + i) != 0:
+      a = i
+      cyc (load8(out + i) != 0) & (load8(out + i) != 10):
+         i = i + 1
+      if starts(out + a, "subdir-ym:") != 0:
+         w = words_of(st, dup_n(st, out + a + 10, i - a - 10))
+         k = 0
+         cyc k < load64(w):
+            d = list_at(w, k)
+            fresh = 1
+            j = 0
+            cyc j < load64(queue):
+               if same(list_at(queue, j), d) != 0:
+                  fresh = 0
+               j = j + 1
+            if fresh == 1:
+               list_add(st, queue, d)
+            k = k + 1
+      if load8(out + i) == 10:
+         i = i + 1
+   return 0
+
+fun walk(st, sets, files, outpath):
+   fd = syscall(56, 0 - 100, outpath, 577, 420)
+   if fd < 0:
+      die2("cannot write", outpath)
+   queue = words_of(st, ".")
+   done = 0
+   cyc done < load64(queue):
+      folder = list_at(queue, done)
+      out = folder_run(st, sets, files, folder)
+      queue_subdirs(st, out, queue)
+      block = join_text(st, join_text(st, "folder ", folder), "\n")
+      syscall(64, fd, block, slen(block))
+      syscall(64, fd, out, slen(out))
+      done = done + 1
+   syscall(57, fd)
+   eput("proar_pkbuild: ")
+   eput(num_text(st, done))
+   eput(" folders\n")
+   return 0
+
+fun usage():
+   eput("usage: proar_pkbuild [--walk OUTFILE] -f FILE [-f FILE ...] [NAME=value ...]\n")
+   syscall(94, 2)
+   return 0
+
+# the whole of a /proc list of NUL-ended texts, as an array ended by 0
+fun proc_list(st, path):
+   data = map_mem(2097152)
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      die2("cannot read", path)
+   n = 0
+   r = 1
+   cyc r > 0:
+      r = syscall(63, fd, data + n, 2097150 - n)
+      if r > 0:
+         n = n + r
+   syscall(57, fd)
+   list = alloc(st, 8 * 8192)
+   count = 0
+   i = 0
+   cyc i < n:
+      if count < 8190:
+         store64(list + count * 8, data + i)
+         count = count + 1
+      cyc load8(data + i) != 0:
+         i = i + 1
+      i = i + 1
+   store64(list + count * 8, 0)
+   return list
+
+fun main_entry():
+   st = map_mem(65536)
+   arena = map_mem(268435456)
+   store64(st, arena)
+   store64(st + 8, arena + 268435456)
+   store64(st + 16, map_mem(8192 * 8))
+   store64(st + 56, map_mem(8192))
+   store64(st + 32, "command line")
+   cwd = alloc(st, 4096)
+   if syscall(17, cwd, 4096) < 0:
+      die2("cannot find", "the working folder")
+   store64(st + 72, cwd)
+   store64(st + 24, proc_list(st, "/proc/self/environ"))
+   argv = proc_list(st, "/proc/self/cmdline")
+   sets = words_of(st, "")
+   files = words_of(st, "")
+   outpath = 0
+   i = 1
+   cyc load64(argv + i * 8) != 0:
+      a = load64(argv + i * 8)
+      next = load64(argv + i * 8 + 8)
+      known = 0
+      if same(a, "-f") != 0:
+         if next == 0:
+            usage()
+         list_add(st, files, next)
+         i = i + 1
+         known = 1
+      if (known == 0) & (same(a, "--walk") != 0):
+         if next == 0:
+            usage()
+         outpath = next
+         i = i + 1
+         known = 1
+      if (known == 0) & ((same(a, "-rR") != 0) | (same(a, "--no-print-directory") != 0)):
+         known = 1
+      if known == 0:
+         if load8(a) == 45:
+            usage()
+         # a goal is ignored: nothing is built
+         if contains(a, "=") != 0:
+            list_add(st, sets, a)
+      i = i + 1
+   if load64(files) == 0:
+      usage()
+   if outpath != 0:
+      walk(st, sets, files, outpath)
+   else:
+      evaluate(st, sets, files)
+   syscall(94, 0)
+   return 0
+
+main_entry()

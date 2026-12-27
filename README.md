@@ -95,6 +95,8 @@ Every `P` in these folder names stands for Phoenix.
 | :--- | :--- | :--- |
 | P Manifest Manager | `tools/proar_pmanifest.inq`, `pmanifest/Blueprint/*.bp` | reads one blueprint at a time, writes one Ninja file per module, then `build.ninja` |
 | P Kconfig | `tools/proar_pkparse.inq`, `tools/proar_pkconfig.inq` | kernel Kconfig to manifests, one file at a time, then `.config` from a defconfig (same bytes as the kernel's `conf` for arm64 `gki_defconfig`) |
+| P Kbuild | `tools/proar_pkbuild.inq`, `tools/proar_pkbuild_dir.mk` | reads the kernel's Makefiles folder by folder and lists what each one builds; CI compares every folder with GNU make |
+| P Gradle | `tools/proar_gradle.inq`, `tools/proar_gradle_export.gradle` | tells how a folder is built, and reads a Gradle app into one manifest per module; CI compares with what Gradle reports. It does not fetch libraries: Gradle does that and writes the class path with a SHA-256 per jar |
 | plinker | `tools/proar_plinker.inq`, `plinker/*.ld` | links by a linker script; CI compares it with GNU ld byte for byte |
 | psembly | `tools/proar_psembly.inq`, `psembly/*.s` | floating point routines that `proar_cc1` calls |
 

@@ -34,19 +34,20 @@ jobs:
           for k in checker lex parse driver; do mv "inq-arm64-$k" "inq_$k"; done
           mv inq-arm64-emit inq_arm64; chmod +x inq_*
 
-      - name: Emit all 57 P-Roar ARM64 ELF64 binaries
+      - name: Emit all 59 P-Roar ARM64 ELF64 binaries
         shell: bash
         run: |
           set -euo pipefail
           INQ="$PWD/inq_driver"
           chmod +x "$INQ"
           mkdir -p out
-          for tool in inq_imgbuild proar proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_gen_cpucaps proar_gen_sysreg proar_graph proar_hidl proar_iso proar_java proar_jvm proar_kpack proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_secsuite proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack p_loader p_whisper proar_rust2inq proar_cpp2inq proar_bootimg proar_unpack proar_ktc proar_ktgen proar_ktcheck proar_psembly proar_plinker proar_pmanifest proar_pkparse proar_pkconfig; do
+          for tool in inq_imgbuild proar proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_gen_cpucaps proar_gen_sysreg proar_graph proar_hidl proar_iso proar_java proar_jvm proar_kpack proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_secsuite proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack p_loader p_whisper proar_rust2inq proar_cpp2inq proar_bootimg proar_unpack proar_ktc proar_ktgen proar_ktcheck proar_psembly proar_plinker proar_pmanifest proar_pkparse proar_pkconfig proar_pkbuild proar_gradle; do
             echo "=== Emitting out/${tool}-arm64 ==="
             "$INQ" --emit-arm64 "tools/${tool}.inq" "out/${tool}-arm64"
             test -s "out/${tool}-arm64"
           done
           cp tools/android/android_public.tbl out/
+          cp tools/proar_pkbuild_dir.mk tools/proar_gradle_export.gradle out/
           # ---- floating point routines and linker scripts travel with the tools ----
           mkdir -p out/psembly out/plinker
           cp psembly/*.s out/psembly/
@@ -450,11 +451,11 @@ jobs:
           for k in checker lex parse driver; do cp "inq-arm64-$k" "../inq-new/inq_$k"; done
           cp inq-arm64-emit ../inq-new/inq_arm64
           chmod +x ../inq-new/inq_*
-      - name: Build proar_pkparse and proar_pkconfig
+      - name: Build the kernel tools
         run: |
           set -euo pipefail
           mkdir -p out/pk
-          for t in proar_pkparse proar_pkconfig; do
+          for t in proar_pkparse proar_pkconfig proar_pkbuild; do
             python3 tests/cc1/check_names.py "tools/$t.inq"
             python3 tests/check_precedence.py "tools/$t.inq"
             (cd inq-new && cp "../tools/$t.inq" in.inq && rm -f tok.tmp ir.tmp out.elf && ./inq_driver && cp out.elf "../out/pk/$t")
@@ -489,7 +490,7 @@ jobs:
           set -euo pipefail
           for mode in end start; do
             mkdir -p "out/pk-$mode"
-            for spec in proar_pkparse: proar_pkconfig:; do
+            for spec in proar_pkparse: proar_pkconfig: proar_pkbuild:; do
               t="${spec%:*}"; a="${spec#*:}"
               python3 tests/guard_pages.py "tools/$t.inq" "out/pk-$mode/$t.guard.inq" "$mode" $a
               (cd inq-new && cp "../out/pk-$mode/$t.guard.inq" in.inq && rm -f tok.tmp ir.tmp out.elf && ./inq_driver && cp out.elf "../out/pk-$mode/$t")
@@ -507,3 +508,96 @@ jobs:
           done
           cmp /tmp/end.config /tmp/start.config
           test "$(wc -l < /tmp/end.config)" -gt 8000
+      - name: Compare the Kbuild reader with GNU make on every folder (plain and guard-page builds)
+        run: |
+          set -euo pipefail
+          cd kernel
+          # the kernel configures itself, so both programs read what make would
+          make -s ARCH=arm64 LLVM=1 gki_defconfig
+          make -s ARCH=arm64 LLVM=1 syncconfig
+          export srctree=. objtree=. srcroot=. ARCH=arm64 SRCARCH=arm64 CONFIG_SHELL=sh CC=clang LD=ld.lld NM=llvm-nm AR=llvm-ar HOSTCC=clang HOSTCXX=clang++
+          export RUSTC=rustc BINDGEN=bindgen PAHOLE=pahole PAHOLE_VERSION=0 KERNELVERSION=6.18.0
+          export CLANG_FLAGS="--target=aarch64-linux-gnu -fintegrated-as"
+          export CC_VERSION_TEXT="$(clang --version | head -1)" RUSTC_VERSION_TEXT="$(rustc --version)"
+          for dir in pk pk-end pk-start; do
+            echo "== $dir"
+            python3 -I ../tests/kbuild/check_pkbuild.py . "../out/$dir/proar_pkbuild"
+          done
+
+  # proar_gradle reads a real multi-module app; the app's own Gradle says what the
+  # answer is, and fetches the libraries (kotlin-stdlib and the rest) for the class path.
+  evlc-gradle:
+    needs: build-arm64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout P-Roar
+        uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: P-Roar-arm64
+          path: proar-arm64
+
+      - name: Checkout EVLC
+        uses: actions/checkout@v4
+        with:
+          repository: Bl00mingR0se/Evlc-android
+          ref: 76607f8f288b204cda6de8814190a4743257f77f
+          path: evlc
+          persist-credentials: false
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Fetch the VLC sources and the Gradle wrapper the app's own way
+        working-directory: evlc
+        run: |
+          set -euo pipefail
+          export ANDROID_SDK="$ANDROID_HOME" ANDROID_NDK="$ANDROID_NDK_HOME"
+          yes | "$ANDROID_SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          git config --global user.name "P-Roar CI"
+          git config --global user.email ci@p-roar.invalid
+          ./buildsystem/compile.sh --init -vlc4
+
+      - name: What Gradle itself reports, with the libraries it fetched
+        working-directory: evlc
+        run: |
+          ./gradlew -I "$GITHUB_WORKSPACE/tools/proar_gradle_export.gradle" -Dproar.out="$RUNNER_TEMP/gradle" \
+            -Dproar.classpath=debugCompileClasspath -PforceVlc4=true --no-configuration-cache --console=plain proarExport
+
+      - name: proar_gradle reads the same app, and the two are compared
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q qemu-user-static
+          chmod +x proar-arm64/proar_gradle-arm64
+          status=0
+          ./proar-arm64/proar_gradle-arm64 read evlc -o "$RUNNER_TEMP/ours" -P forceVlc4=true || status=$?
+          python3 -I tests/gradle/compare.py "$RUNNER_TEMP/ours" "$RUNNER_TEMP/gradle"
+          test "$status" = 0
+
+      - name: Check the fetched kotlin-stdlib against the publisher's checksum
+        if: always()
+        run: |
+          set -euo pipefail
+          cat "$RUNNER_TEMP"/gradle/*.classpath.pgm | grep '/kotlin-stdlib-[0-9][^/]*\.jar ' | sort -u > stdlib.txt
+          test -s stdlib.txt
+          while read -r _ path sum; do
+            version=$(basename "$path" .jar)
+            version=${version#kotlin-stdlib-}
+            published=$(curl -fsSL "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/$version/kotlin-stdlib-$version.jar.sha256")
+            test "$published" = "$sum"
+            echo "kotlin-stdlib $version matches the published SHA-256"
+          done < stdlib.txt
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evlc-manifests
+          path: |
+            ${{ runner.temp }}/ours
+            ${{ runner.temp }}/gradle
