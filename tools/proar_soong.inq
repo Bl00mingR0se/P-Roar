@@ -1,1082 +1,2146 @@
 # Copyright 2026 Bl00mingR0se
 # SPDX-License-Identifier: Apache-2.0
-# Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
-# tools/proar_soong.inq v2.2 - Phoenix Soong (P-Soong)
-# Zero-GC JSON-like Android.bp -> build.ninja compiler driver (AArch64)
-# Flat 1 MiB mmap arena | Zero libc | Zero heap | Zero GC | Zero recursion
-# Features:
-#   - // and /* */ comments, unquoted keys, trailing commas, lists, nested maps
-#   - Top-level variables (var = [...] / +=) and + concat
-#   - *_defaults inheritance (srcs, cflags, deps, include dirs)
-#   - :filegroup expansion in srcs
-#   - arch: { arm64: { ... } } and target: { android: { ... } } override folding
-#   - Per-source compile edges (proar_cc) + edge-local cflags shadowing
-#   - Sibling library dep edges (| dep.img) for proar_ninja v4.1 Kahn DAG sort
-#   - genrule emission (cmd + out)
-#   - export_include_dirs / local_include_dirs -> -I flags
-#   - Supports 256 modules x 2048 B + 128 vars x 1024 B + 256 KiB Android.bp
-# Commands:
-#   proar_soong version
-#   proar_soong parse <Android.bp>
-#   proar_soong emit <Android.bp> <out.ninja>
+# tools/proar_soong.inq v3.0: reads Android.bp files and writes build.ninja,
+# in pure Inquisition. 64-bit ARM only.
+#
+# usage: proar_soong version | parse Android.bp | emit Android.bp out.ninja
+#
+# Anything it cannot build stops with the file, line, column and a hint, and
+# nothing is written. Builds C for cc_binary, cc_test (gtest: false),
+# cc_library(_static), cc_library_headers, genrule and filegroup, with
+# defaults, variables, globs, subdirs and the arm64/android variants.
+# Static libraries link all their objects (no .a member selection).
 
-fun c_strlen(p):
+# ---------------------------------------------------------------- basics
+
+fun n_len(s):
    n = 0
-   cyc load8(p + n) != 0:
+   cyc load8(s + n) != 0:
       n = n + 1
    return n
 
-fun str_eq(a, b):
+fun n_eq(a, b):
    i = 0
-   cyc 1 == 1:
-      ca = load8(a + i)
-      cb = load8(b + i)
-      if ca != cb:
-         return 0
-      if ca == 0:
+   cyc load8(a + i) == load8(b + i):
+      if load8(a + i) == 0:
          return 1
       i = i + 1
    return 0
 
-fun copy_cstr(dst, src, max_len):
-   i = 0
-   cyc i < max_len:
-      ch = load8(src + i)
-      store8(dst + i, ch)
-      if ch == 0:
-         return i
-      i = i + 1
-   store8(dst + max_len, 0)
-   return max_len
-
-fun append_raw(dst, max_len, src):
-   cur = c_strlen(dst)
-   i = 0
-   cyc load8(src + i) != 0 and cur < max_len:
-      store8(dst + cur, load8(src + i))
-      cur = cur + 1
-      i = i + 1
-   store8(dst + cur, 0)
-   return cur
-
-fun append_tok(dst, max_len, tok):
-   cur = c_strlen(dst)
-   if cur > 0 and cur < max_len:
-      store8(dst + cur, 32)
-      cur = cur + 1
-   i = 0
-   cyc load8(tok + i) != 0 and cur < max_len:
-      store8(dst + cur, load8(tok + i))
-      cur = cur + 1
-      i = i + 1
-   store8(dst + cur, 0)
-   return cur
-
-fun append_inc_flag(dst, max_len, dir):
-   cur = c_strlen(dst)
-   if cur > 0 and cur < max_len:
-      store8(dst + cur, 32)
-      cur = cur + 1
-   if cur + 2 < max_len:
-      store8(dst + cur, 45)
-      store8(dst + cur + 1, 73)
-      cur = cur + 2
-   i = 0
-   cyc load8(dir + i) != 0 and cur < max_len:
-      store8(dst + cur, load8(dir + i))
-      cur = cur + 1
-      i = i + 1
-   store8(dst + cur, 0)
-   return cur
-
-fun is_ws(c):
-   if c == 32 or c == 9 or c == 10 or c == 13:
-      return 1
+fun n_write(fd, p, n):
+   off = 0
+   cyc off < n:
+      w = syscall(64, fd, p + off, n - off)
+      if w <= 0:
+         return 1
+      off = off + w
    return 0
 
-fun is_ident_start(c):
-   if c >= 65 and c <= 90:
-      return 1
+fun n_out(s):
+   n_write(1, s, n_len(s))
+   return 0
+
+fun n_err(s):
+   n_write(2, s, n_len(s))
+   return 0
+
+fun n_die(msg, detail):
+   n_err("proar_ninja: error: ")
+   n_err(msg)
+   n_err(detail)
+   n_err("\n")
+   syscall(94, 1)
+   return 0
+
+fun n_map(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if p < 0:
+      n_die("out of memory", "")
+   return p
+
+# zeroed, 16-byte aligned; never freed
+fun n_alloc(st, n):
+   n = ((n + 15) >> 4) << 4
+   if load64(st) + n > load64(st + 8):
+      size = 16777216
+      if n + 65536 > size:
+         size = n + 65536
+      p = n_map(size)
+      store64(st, p)
+      store64(st + 8, p + size)
+   p = load64(st)
+   store64(st, p + n)
+   return p
+
+fun n_copy(dst, src, n):
+   i = 0
+   cyc i + 8 <= n:
+      store64(dst + i, load64(src + i))
+      i = i + 8
+   cyc i < n:
+      store8(dst + i, load8(src + i))
+      i = i + 1
+   return 0
+
+fun s_dup_n(st, p, n):
+   d = n_alloc(st, n + 1)
+   n_copy(d, p, n)
+   store8(d + n, 0)
+   return d
+
+fun s_dup(st, p):
+   return s_dup_n(st, p, n_len(p))
+
+# growable list: 0 data, 8 length, 16 capacity
+fun v_new(st):
+   v = n_alloc(st, 24)
+   store64(v, n_alloc(st, 32))
+   store64(v + 16, 4)
+   return v
+
+fun v_push(st, v, x):
+   n = load64(v + 8)
+   if n == load64(v + 16):
+      d = n_alloc(st, n * 16)
+      n_copy(d, load64(v), n * 8)
+      store64(v, d)
+      store64(v + 16, n * 2)
+   store64(load64(v) + n * 8, x)
+   store64(v + 8, n + 1)
+   return n
+
+fun v_len(v):
+   return load64(v + 8)
+
+fun v_at(v, i):
+   return load64(load64(v) + i * 8)
+
+fun v_set(v, i, x):
+   store64(load64(v) + i * 8, x)
+   return 0
+
+# growable string: 0 data, 8 length, 16 capacity, 24 raw (no shell quoting)
+fun sb_new(st):
+   sb = n_alloc(st, 32)
+   store64(sb, n_alloc(st, 128))
+   store64(sb + 16, 127)
+   return sb
+
+fun sb_byte(st, sb, c):
+   n = load64(sb + 8)
+   if n == load64(sb + 16):
+      d = n_alloc(st, (n + 1) * 2)
+      n_copy(d, load64(sb), n)
+      store64(sb, d)
+      store64(sb + 16, (n + 1) * 2 - 1)
+   store8(load64(sb) + n, c)
+   store8(load64(sb) + n + 1, 0)
+   store64(sb + 8, n + 1)
+   return 0
+
+fun sb_str(st, sb, s):
+   i = 0
+   cyc load8(s + i) != 0:
+      sb_byte(st, sb, load8(s + i))
+      i = i + 1
+   return 0
+
+fun sb_cstr(sb):
+   return load64(sb)
+
+fun sb_len(sb):
+   return load64(sb + 8)
+
+fun n_dec(st, v):
+   sb = sb_new(st)
+   if v < 0:
+      sb_byte(st, sb, 45)
+      v = 0 - v
+   d = 1
+   cyc v / d >= 10:
+      d = d * 10
+   cyc d > 0:
+      q = v / d
+      sb_byte(st, sb, 48 + q - (q / 10) * 10)
+      d = d / 10
+   return sb_cstr(sb)
+
+fun n_putnum(st, v):
+   n_out(n_dec(st, v))
+   return 0
+
+# decimal digits at s, or -1 if s does not start with one
+fun n_parse_num(s):
+   if load8(s) < 48:
+      return 0 - 1
+   if load8(s) > 57:
+      return 0 - 1
+   v = 0
+   i = 0
+   done = 0
+   cyc done == 0:
+      c = load8(s + i)
+      if c < 48:
+         done = 1
+      else:
+         if c > 57:
+            done = 1
+         else:
+            v = v * 10 + (c - 48)
+            i = i + 1
+   return v
+
+# ---------------------------------------------------------------- hash map
+# map: 0 buckets, 8 bucket count (power of two); entry: 0 next, 8 key, 16 value
+
+fun h_hash(s):
+   h = 2166136261
+   i = 0
+   cyc load8(s + i) != 0:
+      h = ((h ^ load8(s + i)) * 16777619) & 4294967295
+      i = i + 1
+   return h
+
+fun h_new(st, nb):
+   m = n_alloc(st, 16)
+   store64(m, n_alloc(st, nb * 8))
+   store64(m + 8, nb)
+   return m
+
+fun h_find(m, key):
+   b = h_hash(key) & (load64(m + 8) - 1)
+   e = load64(load64(m) + b * 8)
+   cyc e != 0:
+      if n_eq(load64(e + 8), key) == 1:
+         return e
+      e = load64(e)
+   return 0
+
+fun h_get(m, key):
+   e = h_find(m, key)
+   if e == 0:
+      return 0
+   return load64(e + 16)
+
+fun h_set(st, m, key, value):
+   e = h_find(m, key)
+   if e != 0:
+      store64(e + 16, value)
+      return 0
+   b = h_hash(key) & (load64(m + 8) - 1)
+   e = n_alloc(st, 24)
+   store64(e, load64(load64(m) + b * 8))
+   store64(e + 8, key)
+   store64(e + 16, value)
+   store64(load64(m) + b * 8, e)
+   return 0
+
+# ---------------------------------------------------------------- files
+
+# the whole file, NUL terminated; 0 if it cannot be opened. info gets length, mapping size
+fun read_file(path, info):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      return 0
+   cap = 65536
+   buf = n_map(cap)
+   total = 0
+   done = 0
+   cyc done == 0:
+      r = syscall(63, fd, buf + total, cap - total - 16)
+      if r < 0:
+         n_die("cannot read ", path)
+      if r == 0:
+         done = 1
+      else:
+         total = total + r
+         if total >= cap - 16:
+            bigger = n_map(cap * 2)
+            n_copy(bigger, buf, total)
+            syscall(215, buf, cap)
+            buf = bigger
+            cap = cap * 2
+   syscall(57, fd)
+   store64(info, total)
+   store64(info + 8, cap)
+   return buf
+
+fun write_file(path, text, n):
+   fd = syscall(56, 0 - 100, path, 577, 420)
+   if fd < 0:
+      n_die("cannot write ", path)
+   if n_write(fd, text, n) != 0:
+      n_die("cannot write ", path)
+   syscall(57, fd)
+   return 0
+
+# mtime in nanoseconds, or -1 when the file does not exist
+fun stat_ns(st, path):
+   sb = load64(st + 128)
+   r = syscall(79, 0 - 100, path, sb, 0)
+   if r < 0:
+      return 0 - 1
+   return load64(sb + 88) * 1000000000 + load64(sb + 96)
+
+# create the folders above path
+fun make_parents(st, path):
+   p = s_dup(st, path)
+   i = 1
+   cyc load8(p + i) != 0:
+      if load8(p + i) == 47:
+         store8(p + i, 0)
+         syscall(34, 0 - 100, p, 511)
+         store8(p + i, 47)
+      i = i + 1
+   return 0
+
+# Ninja's path canonical form: no "." parts, no "//", "x/.." folded away
+fun canon(st, path):
+   n = n_len(path)
+   if n == 0:
+      n_die("empty path", "")
+   out = n_alloc(st, n + 2)
+   marks = n_alloc(st, (n + 2) * 8)
+   texts = n_alloc(st, (n + 2) * 8)
+   nc = 0
+   o = 0
+   i = 0
+   if load8(path) == 47:
+      store8(out, 47)
+      o = 1
+      i = 1
+   cyc i < n:
+      j = i
+      cyc load8(path + j) != 47 and j < n:
+         j = j + 1
+      len = j - i
+      kind = 1
+      if len == 0:
+         kind = 0
+      if len == 1:
+         if load8(path + i) == 46:
+            kind = 0
+      if len == 2:
+         if load8(path + i) == 46 and load8(path + i + 1) == 46:
+            kind = 2
+      if kind == 2:
+         if nc > 0:
+            t = load64(texts + (nc - 1) * 8)
+            up = 0
+            if load8(out + t) == 46 and load8(out + t + 1) == 46:
+               if o - t == 2:
+                  up = 1
+            if up == 0:
+               o = load64(marks + (nc - 1) * 8)
+               nc = nc - 1
+               kind = 0
+      if kind != 0:
+         store64(marks + nc * 8, o)
+         if o > 0:
+            if load8(out + o - 1) != 47:
+               store8(out + o, 47)
+               o = o + 1
+         store64(texts + nc * 8, o)
+         k = 0
+         cyc k < len:
+            store8(out + o, load8(path + i + k))
+            o = o + 1
+            k = k + 1
+         nc = nc + 1
+      i = j + 1
+   if o == 0:
+      store8(out, 46)
+      o = 1
+   store8(out + o, 0)
+   return out
+
+
+# ---------------------------------------------------------------- strings
+
+fun n_cmp(a, b):
+   i = 0
+   cyc load8(a + i) == load8(b + i):
+      if load8(a + i) == 0:
+         return 0
+      i = i + 1
+   return load8(a + i) - load8(b + i)
+
+fun s_starts(s, pre):
+   i = 0
+   cyc load8(pre + i) != 0:
+      if load8(s + i) != load8(pre + i):
+         return 0
+      i = i + 1
+   return 1
+
+fun s_ends(s, suf):
+   n = n_len(s)
+   m = n_len(suf)
+   if m > n:
+      return 0
+   return n_eq(s + n - m, suf)
+
+fun s_has(s, c):
+   i = 0
+   cyc load8(s + i) != 0:
+      if load8(s + i) == c:
+         return 1
+      i = i + 1
+   return 0
+
+fun s_cat(st, a, b):
+   sb = sb_new(st)
+   sb_str(st, sb, a)
+   sb_str(st, sb, b)
+   return sb_cstr(sb)
+
+fun s_cat3(st, a, b, c):
+   return s_cat(st, s_cat(st, a, b), c)
+
+# is word one of the space separated words of list
+fun s_listed(list, word):
+   n = n_len(word)
+   i = 0
+   cyc load8(list + i) != 0:
+      j = 0
+      cyc j < n and load8(list + i + j) == load8(word + j):
+         j = j + 1
+      if j == n:
+         c = load8(list + i + j)
+         if c == 32 or c == 0:
+            return 1
+      cyc load8(list + i) != 32 and load8(list + i) != 0:
+         i = i + 1
+      if load8(list + i) == 32:
+         i = i + 1
+   return 0
+
+# dir is "" or ends in '/'
+fun join(st, dir, p):
+   return canon(st, s_cat(st, dir, p))
+
+fun dir_arg(st, dir):
+   return canon(st, s_cat(st, dir, "."))
+
+fun dir_of(st, path):
+   n = n_len(path)
+   cyc n > 0:
+      if load8(path + n - 1) == 47:
+         return s_dup_n(st, path, n)
+      n = n - 1
+   return ""
+
+# ---------------------------------------------------------------- errors
+# anything with a position has: 16 line, 24 column, 32 file (0 path, 8 text, 16 length)
+
+fun show_line(st, file, line, col):
+   text = load64(file + 8)
+   i = 0
+   n = 1
+   cyc n < line and load8(text + i) != 0:
+      if load8(text + i) == 10:
+         n = n + 1
+      i = i + 1
+   e = i
+   cyc load8(text + e) != 0 and load8(text + e) != 10:
+      e = e + 1
+   n_err("   ")
+   n_write(2, text + i, e - i)
+   n_err("\n   ")
+   k = 0
+   cyc k < col - 1:
+      if load8(text + i + k) == 9:
+         n_err("\t")
+      else:
+         n_err(" ")
+      k = k + 1
+   n_err("^\n")
+   return 0
+
+fun halt_at(st, at, msg, detail, hint):
+   file = load64(at + 32)
+   n_err("proar_soong halt! ")
+   n_err(load64(file))
+   n_err(":")
+   n_err(n_dec(st, load64(at + 16)))
+   n_err(":")
+   n_err(n_dec(st, load64(at + 24)))
+   n_err(" - ")
+   n_err(msg)
+   if load8(detail) != 0:
+      n_err(" '")
+      n_err(detail)
+      n_err("'")
+   n_err("\n")
+   show_line(st, file, load64(at + 16), load64(at + 24))
+   if load8(hint) != 0:
+      n_err("Hint: ")
+      n_err(hint)
+      n_err("\n")
+   n_err("nothing was written\n")
+   syscall(94, 1)
+   return 0
+
+fun halt_plain(msg, detail):
+   n_err("proar_soong halt! ")
+   n_err(msg)
+   if load8(detail) != 0:
+      n_err(" '")
+      n_err(detail)
+      n_err("'")
+   n_err("\nnothing was written\n")
+   syscall(94, 1)
+   return 0
+
+# ---------------------------------------------------------------- values
+# value: 0 kind (1 string 2 list 3 map 4 bool 5 int), 8 data, 16.. position
+# map data: vector of properties (0 key, 8 value, 16.. position)
+
+fun mkval(st, kind, data, at):
+   v = n_alloc(st, 40)
+   store64(v, kind)
+   store64(v + 8, data)
+   store64(v + 16, load64(at + 16))
+   store64(v + 24, load64(at + 24))
+   store64(v + 32, load64(at + 32))
+   return v
+
+fun mkprop(st, key, value, at):
+   p = mkval(st, 0, 0, at)
+   store64(p, key)
+   store64(p + 8, value)
+   return p
+
+fun map_index(m, key):
+   i = 0
+   cyc i < v_len(m):
+      if n_eq(load64(v_at(m, i)), key) == 1:
+         return i
+      i = i + 1
+   return 0 - 1
+
+fun map_get(m, key):
+   i = map_index(m, key)
+   if i < 0:
+      return 0
+   return load64(v_at(m, i) + 8)
+
+fun v_copy(st, v):
+   c = v_new(st)
+   i = 0
+   cyc i < v_len(v):
+      v_push(st, c, v_at(v, i))
+      i = i + 1
+   return c
+
+# remove key from the map and return its value, or 0
+fun map_take(st, m, key):
+   i = map_index(m, key)
+   if i < 0:
+      return 0
+   got = load64(v_at(m, i) + 8)
+   j = i + 1
+   cyc j < v_len(m):
+      v_set(m, j - 1, v_at(m, j))
+      j = j + 1
+   store64(m + 8, v_len(m) - 1)
+   return got
+
+fun kind_name(k):
+   if k == 1:
+      return "string"
+   if k == 2:
+      return "list"
+   if k == 3:
+      return "map"
+   if k == 4:
+      return "true/false"
+   return "number"
+
+# a + b, the way Blueprint joins values
+fun value_add(st, a, b, at):
+   k = load64(a)
+   if k != load64(b):
+      halt_at(st, at, "cannot add a value of a different kind", kind_name(load64(b)), "")
+   if k == 1:
+      return mkval(st, 1, s_cat(st, load64(a + 8), load64(b + 8)), a)
+   if k == 2:
+      c = v_copy(st, load64(a + 8))
+      r = load64(b + 8)
+      i = 0
+      cyc i < v_len(r):
+         v_push(st, c, v_at(r, i))
+         i = i + 1
+      return mkval(st, 2, c, a)
+   if k == 3:
+      c = v_copy(st, load64(a + 8))
+      merge_map(st, c, load64(b + 8))
+      return mkval(st, 3, c, a)
+   if k == 5:
+      return mkval(st, 5, load64(a + 8) + load64(b + 8), a)
+   halt_at(st, at, "true/false values cannot be added", "", "")
+   return 0
+
+# src over dst: lists are appended, maps merged, anything else replaced
+fun merge_map(st, dst, src):
+   i = 0
+   cyc i < v_len(src):
+      p = v_at(src, i)
+      k = map_index(dst, load64(p))
+      if k < 0:
+         v_push(st, dst, p)
+      else:
+         old = load64(v_at(dst, k) + 8)
+         new = load64(p + 8)
+         if load64(old) != load64(new):
+            halt_at(st, p, "property has a different kind than in its defaults", load64(p), "")
+         kind = load64(old)
+         if kind == 2 or kind == 3:
+            new = value_add(st, old, new, p)
+         v_set(dst, k, mkprop(st, load64(p), new, p))
+      i = i + 1
+   return 0
+
+# ---------------------------------------------------------------- lexer
+# st: 56 file, 64 position, 72 line, 80 line start, 88 token kind
+# (0 end, 1 name, 2 string, 3 number, 4 sign), 96 token text, 104 line,
+# 112 column, 120 nesting depth
+
+fun tok_pos(st):
+   at = n_alloc(st, 40)
+   store64(at + 16, load64(st + 104))
+   store64(at + 24, load64(st + 112))
+   store64(at + 32, load64(st + 56))
+   return at
+
+fun cur_byte(st, off):
+   text = load64(load64(st + 56) + 8)
+   return load8(text + load64(st + 64) + off)
+
+fun step_byte(st):
+   c = cur_byte(st, 0)
+   store64(st + 64, load64(st + 64) + 1)
+   if c == 10:
+      store64(st + 72, load64(st + 72) + 1)
+      store64(st + 80, load64(st + 64))
+   return c
+
+fun here_is_token(st):
+   store64(st + 104, load64(st + 72))
+   store64(st + 112, load64(st + 64) - load64(st + 80) + 1)
+   return 0
+
+fun skip_blank(st):
+   done = 0
+   cyc done == 0:
+      c = cur_byte(st, 0)
+      if c == 32 or c == 9 or c == 10 or c == 13:
+         step_byte(st)
+      else:
+         if c == 47 and cur_byte(st, 1) == 47:
+            cyc cur_byte(st, 0) != 10 and cur_byte(st, 0) != 0:
+               step_byte(st)
+         else:
+            if c == 47 and cur_byte(st, 1) == 42:
+               here_is_token(st)
+               step_byte(st)
+               step_byte(st)
+               closed = 0
+               cyc closed == 0:
+                  if cur_byte(st, 0) == 0:
+                     halt_at(st, tok_pos(st), "comment is never closed", "", "add */")
+                  if step_byte(st) == 42:
+                     if cur_byte(st, 0) == 47:
+                        step_byte(st)
+                        closed = 1
+            else:
+               done = 1
+   return 0
+
+fun name_byte(c):
    if c >= 97 and c <= 122:
       return 1
+   if c >= 65 and c <= 90:
+      return 1
+   if c >= 48 and c <= 57:
+      return 2
    if c == 95:
       return 1
    return 0
 
-fun is_ident_char(c):
-   if c >= 48 and c <= 57:
-      return 1
-   if c >= 65 and c <= 90:
-      return 1
-   if c >= 97 and c <= 122:
-      return 1
-   if c == 95 or c == 45:
-      return 1
-   return 0
-
-fun print_u64(buf, n):
-   if n == 0:
-      store8(buf, 48)
-      syscall(64, 1, buf, 1)
-      return 0
-   i = 0
-   v = n
-   cyc v > 0:
-      q = v / 10
-      r = v - q * 10
-      store8(buf + 31 - i, 48 + r)
-      v = q
-      i = i + 1
-   syscall(64, 1, buf + 32 - i, i)
-   return 0
-
-fun write_str(fd, s):
-   return syscall(64, fd, s, c_strlen(s))
-
-fun write_sanitized_obj(fd, mod_name, src, tmp):
-   copy_cstr(tmp, mod_name, 64)
-   append_raw(tmp, 250, "_")
-   cur = c_strlen(tmp)
-   i = 0
-   cyc load8(src + i) != 0 and cur < 240:
-      ch = load8(src + i)
-      if ch == 47 or ch == 46:
-         store8(tmp + cur, 95)
-      else:
-         store8(tmp + cur, ch)
-      cur = cur + 1
-      i = i + 1
-   store8(tmp + cur, 0)
-   append_raw(tmp, 250, ".bin")
-   return write_str(fd, tmp)
-
-fun set_proc_cmdline(p):
-   store8(p + 0, 47)
-   store8(p + 1, 112)
-   store8(p + 2, 114)
-   store8(p + 3, 111)
-   store8(p + 4, 99)
-   store8(p + 5, 47)
-   store8(p + 6, 115)
-   store8(p + 7, 101)
-   store8(p + 8, 108)
-   store8(p + 9, 102)
-   store8(p + 10, 47)
-   store8(p + 11, 99)
-   store8(p + 12, 109)
-   store8(p + 13, 100)
-   store8(p + 14, 108)
-   store8(p + 15, 105)
-   store8(p + 16, 110)
-   store8(p + 17, 101)
-   store8(p + 18, 0)
-   return 0
-
-fun set_cmd5(p, c0, c1, c2, c3, c4):
-   store8(p + 0, c0)
-   store8(p + 1, c1)
-   store8(p + 2, c2)
-   store8(p + 3, c3)
-   store8(p + 4, c4)
-   store8(p + 5, 0)
-   return 0
-
-fun is_cmd_version(cmd, p):
-   store8(p + 0, 118)
-   store8(p + 1, 101)
-   store8(p + 2, 114)
-   store8(p + 3, 115)
-   store8(p + 4, 105)
-   store8(p + 5, 111)
-   store8(p + 6, 110)
-   store8(p + 7, 0)
-   return str_eq(cmd, p)
-
-fun read_cmdline(cmdbuf, tbl):
-   path = cmdbuf + 4608
-   set_proc_cmdline(path)
-   fd = syscall(56, 0 - 100, path, 0, 0)
-   if fd < 0:
-      return 0
-   total = 0
+fun lex_string(st, quote):
+   step_byte(st)
+   sb = sb_new(st)
    done = 0
    cyc done == 0:
-      if total >= 4095:
+      c = cur_byte(st, 0)
+      if c == 0 or (c == 10 and quote == 34):
+         halt_at(st, tok_pos(st), "string is never closed", "", "")
+      step_byte(st)
+      if c == quote:
          done = 1
       else:
-         n = syscall(63, fd, cmdbuf + total, 4095 - total)
-         if n <= 0:
-            done = 1
-         else:
-            total = total + n
-   syscall(57, fd)
-   store8(cmdbuf + total, 0)
-   argc = 0
-   in_arg = 0
-   i = 0
-   cyc i < total:
-      ch = load8(cmdbuf + i)
-      if ch == 0:
-         in_arg = 0
-      else:
-         if in_arg == 0:
-            if argc < 8:
-               store64(tbl + argc * 8, cmdbuf + i)
-               argc = argc + 1
-            in_arg = 1
-      i = i + 1
-   return argc
-
-# Arena layout (1048576 B = 1 MiB flat mmap):
-#   0      .. 4095   : cmdbuf
-#   4096   .. 4735   : tbl (argv + /proc/self/cmdline at 4608)
-#   4736   .. 4863   : numbuf
-#   4864   .. 5119   : state (+0 mcnt, +8 vcnt, +16 src_len, +24 pos, +32 tok_type)
-#   5120   .. 9215   : scratch (tok[512], key[128], tmp[512], tmp2[512], nl/q)
-#   9216   .. 271359 : srcbuf (262144 B, reads Android.bp up to 256 KiB)
-#   271360 .. 402431 : vtab (128 vars x 1024 B: name[64], vals[960])
-#   402432 .. 926719 : mtab (256 modules x 2048 B)
-#   926720 .. 959487 : ttab (256 modules x 128 B genrule tools)
-#   959488 .. 963583 : subdirs scratch (sub_list, sub_path, root_dir)
-#     module layout (2048 B stride):
-#       +0    type[48]
-#       +48   name[80]
-#       +128  srcs[704]
-#       +832  cflags[320]
-#       +1152 defaults[192]
-#       +1344 deps[256]
-#       +1600 out_field[128] (for genrule)
-#       +1728 cmd[192] (for genrule)
-#       +1920 flags (8: bit0=defaults, bit1=cc_bin, bit2=cc_lib, bit3=filegroup, bit4=genrule)
-#       +1928 export_incs (120: exported -I flags propagated via deps)
-#       +1928 src_expanded[120] (reserved)
-
-fun var_find(vtab, vcnt, name):
-   i = 0
-   cyc i < vcnt:
-      vp = vtab + i * 1024
-      if str_eq(vp, name) == 1:
-         return vp + 64
-      i = i + 1
-   return 0
-
-fun var_get_or_add(vtab, state, name):
-   vcnt = load64(state + 8)
-   i = 0
-   cyc i < vcnt:
-      vp = vtab + i * 1024
-      if str_eq(vp, name) == 1:
-         return vp + 64
-      i = i + 1
-   if vcnt < 128:
-      vp = vtab + vcnt * 1024
-      copy_cstr(vp, name, 62)
-      store8(vp + 64, 0)
-      store64(state + 8, vcnt + 1)
-      return vp + 64
-   return 0
-
-fun mod_find(mtab, mcnt, name):
-   i = 0
-   cyc i < mcnt:
-      mp = mtab + i * 2048
-      if str_eq(mp + 48, name) == 1:
-         return mp
-      i = i + 1
-   return 0
-
-fun ends_with_defaults(s):
-   n = c_strlen(s)
-   if n < 8:
-      return 0
-   p = s + n - 8
-   if load8(p) == 100 and load8(p + 1) == 101 and load8(p + 2) == 102 and load8(p + 3) == 97:
-      if load8(p + 4) == 117 and load8(p + 5) == 108 and load8(p + 6) == 116 and load8(p + 7) == 115:
-         return 1
-   return 0
-
-fun classify_mod_type(t):
-   if ends_with_defaults(t) == 1:
-      return 1
-   if str_eq(t, "cc_binary") == 1 or str_eq(t, "cc_test") == 1:
-      return 2
-   if str_eq(t, "cc_library") == 1 or str_eq(t, "cc_library_static") == 1 or str_eq(t, "cc_library_shared") == 1:
-      return 4
-   if str_eq(t, "filegroup") == 1:
-      return 8
-   if str_eq(t, "genrule") == 1 or str_eq(t, "cc_genrule") == 1:
-      return 16
-   return 0
-
-fun bp_skip(src, slen, pos):
-   p = pos
-   done = 0
-   cyc done == 0 and p < slen:
-      c = load8(src + p)
-      if is_ws(c) == 1:
-         p = p + 1
-      else:
-         if c == 47 and p + 1 < slen and load8(src + p + 1) == 47:
-            p = p + 2
-            cyc p < slen and load8(src + p) != 10:
-               p = p + 1
-         else:
-            if c == 47 and p + 1 < slen and load8(src + p + 1) == 42:
-               p = p + 2
-               cd = 0
-               cyc cd == 0 and p + 1 < slen:
-                  if load8(src + p) == 42 and load8(src + p + 1) == 47:
-                     p = p + 2
-                     cd = 1
+         if c == 92 and quote == 34:
+            e = step_byte(st)
+            if e == 92 or e == 34 or e == 39:
+               sb_byte(st, sb, e)
+            else:
+               if e == 110:
+                  sb_byte(st, sb, 10)
+               else:
+                  if e == 116:
+                     sb_byte(st, sb, 9)
                   else:
-                     p = p + 1
-               if cd == 0:
-                  p = slen
-            else:
-               done = 1
-   return p
-
-fun bp_next_tok(src, slen, state, tok_out):
-   p = bp_skip(src, slen, load64(state + 24))
-   if p >= slen:
-      store64(state + 24, p)
-      store64(state + 32, 0)
-      store8(tok_out, 0)
-      return 0
-   c = load8(src + p)
-   if c == 34:
-      p = p + 1
-      ti = 0
-      sd = 0
-      cyc sd == 0 and p < slen:
-         ch = load8(src + p)
-         if ch == 92 and p + 1 < slen:
-            p = p + 1
-            if ti < 510:
-               store8(tok_out + ti, load8(src + p))
-               ti = ti + 1
-            p = p + 1
+                     if e == 114:
+                        sb_byte(st, sb, 13)
+                     else:
+                        halt_at(st, tok_pos(st), "string escape is not supported", "", "use \\\\ \\\" \\n \\t")
          else:
-            if ch == 34:
-               p = p + 1
-               sd = 1
-            else:
-               if ti < 510:
-                  store8(tok_out + ti, ch)
-                  ti = ti + 1
-               p = p + 1
-      store8(tok_out + ti, 0)
-      store64(state + 24, p)
-      store64(state + 32, 2)
-      return 2
-   if is_ident_start(c) == 1 or (c >= 48 and c <= 57):
-      ti = 0
-      cyc p < slen and is_ident_char(load8(src + p)) == 1:
-         if ti < 510:
-            store8(tok_out + ti, load8(src + p))
-            ti = ti + 1
-         p = p + 1
-      store8(tok_out + ti, 0)
-      store64(state + 24, p)
-      store64(state + 32, 1)
-      return 1
-   if c == 43 and p + 1 < slen and load8(src + p + 1) == 61:
-      store8(tok_out, 43)
-      store8(tok_out + 1, 61)
-      store8(tok_out + 2, 0)
-      store64(state + 24, p + 2)
-      store64(state + 32, 4)
-      return 4
-   store8(tok_out, c)
-   store8(tok_out + 1, 0)
-   store64(state + 24, p + 1)
-   store64(state + 32, 3)
-   return 3
+            sb_byte(st, sb, c)
+   store64(st + 88, 2)
+   store64(st + 96, sb_cstr(sb))
+   return 0
 
-fun bp_read_list_or_val(src, slen, state, vtab, dst_buf, max_len):
-   is_inc = load64(state + 40)
-   tok = state + 256
-   tt = bp_next_tok(src, slen, state, tok)
-   if tt == 3 and load8(tok) == 91:
-      done = 0
-      cyc done == 0:
-         tt2 = bp_next_tok(src, slen, state, tok)
-         if tt2 == 0 or (tt2 == 3 and load8(tok) == 93):
-            done = 1
-         else:
-            if tt2 == 2:
-               if is_inc == 1:
-                  append_inc_flag(dst_buf, max_len, tok)
-               else:
-                  append_tok(dst_buf, max_len, tok)
-            else:
-               if tt2 == 1:
-                  vp = var_find(vtab, load64(state + 8), tok)
-                  if vp != 0 and load8(vp) != 0:
-                     append_tok(dst_buf, max_len, vp)
+fun lx_next(st):
+   skip_blank(st)
+   here_is_token(st)
+   c = cur_byte(st, 0)
+   store64(st + 96, "")
+   if c == 0:
+      store64(st + 88, 0)
       return 0
-   if tt == 2:
-      if is_inc == 1:
-         append_inc_flag(dst_buf, max_len, tok)
+   if c == 34 or c == 96:
+      return lex_string(st, c)
+   if name_byte(c) == 1:
+      sb = sb_new(st)
+      cyc name_byte(cur_byte(st, 0)) != 0:
+         sb_byte(st, sb, step_byte(st))
+      store64(st + 88, 1)
+      store64(st + 96, sb_cstr(sb))
+      return 0
+   if name_byte(c) == 2 or (c == 45 and name_byte(cur_byte(st, 1)) == 2):
+      sb = sb_new(st)
+      sb_byte(st, sb, step_byte(st))
+      cyc name_byte(cur_byte(st, 0)) == 2:
+         sb_byte(st, sb, step_byte(st))
+      store64(st + 88, 3)
+      store64(st + 96, sb_cstr(sb))
+      return 0
+   sb = sb_new(st)
+   sb_byte(st, sb, step_byte(st))
+   if c == 43 and cur_byte(st, 0) == 61:
+      sb_byte(st, sb, step_byte(st))
+   store64(st + 88, 4)
+   store64(st + 96, sb_cstr(sb))
+   if s_listed("{ } [ ] ( ) : , = + +=", sb_cstr(sb)) == 0:
+      halt_at(st, tok_pos(st), "unexpected character", sb_cstr(sb), "")
+   return 0
+
+fun is_sign(st, s):
+   if load64(st + 88) != 4:
+      return 0
+   return n_eq(load64(st + 96), s)
+
+# ---------------------------------------------------------------- parser
+# scope: 0 parent, 8 map of name -> variable (0 value, 8 used)
+
+fun scope_make(st, parent):
+   sc = n_alloc(st, 16)
+   store64(sc, parent)
+   store64(sc + 8, h_new(st, 256))
+   return sc
+
+fun var_find(scope, name):
+   cyc scope != 0:
+      v = h_get(load64(scope + 8), name)
+      if v != 0:
+         return v
+      scope = load64(scope)
+   return 0
+
+fun parse_expr(st, scope):
+   v = parse_operand(st, scope)
+   cyc is_sign(st, "+") == 1:
+      at = tok_pos(st)
+      lx_next(st)
+      v = value_add(st, v, parse_operand(st, scope), at)
+   return v
+
+fun parse_list(st, scope, at):
+   lx_next(st)
+   items = v_new(st)
+   cyc is_sign(st, "]") == 0:
+      v_push(st, items, parse_expr(st, scope))
+      if is_sign(st, ",") == 1:
+         lx_next(st)
       else:
-         append_tok(dst_buf, max_len, tok)
-      return 0
-   if tt == 1:
-      vp = var_find(vtab, load64(state + 8), tok)
-      if vp != 0 and load8(vp) != 0:
-         append_tok(dst_buf, max_len, vp)
-      return 0
-   if tt == 3 and load8(tok) == 123:
-      depth = 1
-      cyc depth > 0:
-         t3 = bp_next_tok(src, slen, state, tok)
-         if t3 == 0:
-            depth = 0
-         else:
-            if t3 == 3 and load8(tok) == 123:
-               depth = depth + 1
-            else:
-               if t3 == 3 and load8(tok) == 125:
-                  depth = depth - 1
-      return 0
-   return 0
+         if is_sign(st, "]") == 0:
+            halt_at(st, tok_pos(st), "expected ',' or ']'", "", "")
+   lx_next(st)
+   return mkval(st, 2, items, at)
 
-fun bp_skip_value(src, slen, state, tok):
-   tt = bp_next_tok(src, slen, state, tok)
-   if tt == 3 and load8(tok) == 123:
-      depth = 1
-      cyc depth > 0:
-         t2 = bp_next_tok(src, slen, state, tok)
-         if t2 == 0:
-            depth = 0
-         else:
-            if t2 == 3 and load8(tok) == 123:
-               depth = depth + 1
-            else:
-               if t2 == 3 and load8(tok) == 125:
-                  depth = depth - 1
-      return 0
-   if tt == 3 and load8(tok) == 91:
-      depth = 1
-      cyc depth > 0:
-         t2 = bp_next_tok(src, slen, state, tok)
-         if t2 == 0:
-            depth = 0
-         else:
-            if t2 == 3 and load8(tok) == 91:
-               depth = depth + 1
-            else:
-               if t2 == 3 and load8(tok) == 93:
-                  depth = depth - 1
-      return 0
-   return 0
-
-fun bp_apply_field(src, slen, state, vtab, mp, key):
-   tok = state + 256
-   if str_eq(key, "name") == 1:
-      vt = bp_next_tok(src, slen, state, tok)
-      if vt == 2:
-         copy_cstr(mp + 48, tok, 78)
-      return 0
-   if str_eq(key, "srcs") == 1:
-      store64(state + 40, 0)
-      bp_read_list_or_val(src, slen, state, vtab, mp + 128, 702)
-      return 0
-   if str_eq(key, "cflags") == 1:
-      store64(state + 40, 0)
-      bp_read_list_or_val(src, slen, state, vtab, mp + 832, 318)
-      return 0
-   if str_eq(key, "export_include_dirs") == 1:
-      store64(state + 40, 1)
-      bp_read_list_or_val(src, slen, state, vtab, mp + 1928, 118)
-      if load8(mp + 1928) != 0:
-         append_tok(mp + 832, 318, mp + 1928)
-      return 0
-   if str_eq(key, "local_include_dirs") == 1:
-      store64(state + 40, 1)
-      bp_read_list_or_val(src, slen, state, vtab, mp + 832, 318)
-      return 0
-   if str_eq(key, "defaults") == 1:
-      store64(state + 40, 0)
-      bp_read_list_or_val(src, slen, state, vtab, mp + 1152, 190)
-      return 0
-   if str_eq(key, "shared_libs") == 1 or str_eq(key, "static_libs") == 1 or str_eq(key, "whole_static_libs") == 1:
-      store64(state + 40, 0)
-      bp_read_list_or_val(src, slen, state, vtab, mp + 1344, 254)
-      return 0
-   if str_eq(key, "out") == 1:
-      store64(state + 40, 0)
-      bp_read_list_or_val(src, slen, state, vtab, mp + 1600, 126)
-      return 0
-   if str_eq(key, "tools") == 1:
-      tp = load64(state + 48)
-      if tp != 0:
-         store64(state + 40, 0)
-         bp_read_list_or_val(src, slen, state, vtab, tp, 126)
+# the current token is '{'
+fun parse_props(st, scope, at):
+   lx_next(st)
+   m = v_new(st)
+   cyc is_sign(st, "}") == 0:
+      if load64(st + 88) != 1:
+         halt_at(st, tok_pos(st), "expected a property name", load64(st + 96), "")
+      key = load64(st + 96)
+      kat = tok_pos(st)
+      lx_next(st)
+      if is_sign(st, ":") == 0:
+         halt_at(st, tok_pos(st), "expected ':' after property", key, "write it as name: value")
+      lx_next(st)
+      if map_index(m, key) >= 0:
+         halt_at(st, kat, "property is set twice", key, "join the values with +")
+      v_push(st, m, mkprop(st, key, parse_expr(st, scope), kat))
+      if is_sign(st, ",") == 1:
+         lx_next(st)
       else:
-         bp_skip_value(src, slen, state, tok)
-      return 0
-   if str_eq(key, "cmd") == 1:
-      vt2 = bp_next_tok(src, slen, state, tok)
-      if vt2 == 2:
-         copy_cstr(mp + 1728, tok, 190)
-      return 0
-   bp_skip_value(src, slen, state, tok)
-   return 0
+         if is_sign(st, "}") == 0:
+            halt_at(st, tok_pos(st), "expected ',' or '}'", "", "a comma is missing after the line above")
+   lx_next(st)
+   return mkval(st, 3, m, at)
 
-fun bp_parse_filtered_submap(src, slen, state, vtab, mp, match_key):
-   tok = state + 256
-   key = state + 768
-   at = bp_next_tok(src, slen, state, tok)
-   if at != 3 or load8(tok) != 123:
-      return 0
-   ad = 0
-   cyc ad == 0:
-      ak = bp_next_tok(src, slen, state, tok)
-      if ak == 0 or (ak == 3 and load8(tok) == 125):
-         ad = 1
+fun parse_operand(st, scope):
+   at = tok_pos(st)
+   kind = load64(st + 88)
+   text = load64(st + 96)
+   if kind == 2:
+      lx_next(st)
+      return mkval(st, 1, text, at)
+   if kind == 3:
+      lx_next(st)
+      if load8(text) == 45:
+         return mkval(st, 5, 0 - n_parse_num(text + 1), at)
+      return mkval(st, 5, n_parse_num(text), at)
+   if kind == 1:
+      if n_eq(text, "true") == 1:
+         lx_next(st)
+         return mkval(st, 4, 1, at)
+      if n_eq(text, "false") == 1:
+         lx_next(st)
+         return mkval(st, 4, 0, at)
+      if n_eq(text, "select") == 1:
+         halt_at(st, at, "select() is not supported yet", "", "set the value directly")
+      var = var_find(scope, text)
+      if var == 0:
+         halt_at(st, at, "undefined variable", text, "define it above this line")
+      store64(var + 8, 1)
+      lx_next(st)
+      return load64(var)
+   store64(st + 120, load64(st + 120) + 1)
+   if load64(st + 120) > 500:
+      halt_at(st, at, "values are nested too deeply", "", "")
+   v = 0
+   if is_sign(st, "[") == 1:
+      v = parse_list(st, scope, at)
+   else:
+      if is_sign(st, "{") == 1:
+         v = parse_props(st, scope, at)
       else:
-         if ak == 1:
-            is_match = str_eq(tok, match_key)
-            ac = bp_next_tok(src, slen, state, tok)
-            if ac == 3 and load8(tok) == 58:
-               if is_match == 1:
-                  ob = bp_next_tok(src, slen, state, tok)
-                  if ob == 3 and load8(tok) == 123:
-                     md = 0
-                     cyc md == 0:
-                        fk = bp_next_tok(src, slen, state, tok)
-                        if fk == 0 or (fk == 3 and load8(tok) == 125):
-                           md = 1
-                        else:
-                           if fk == 1:
-                              copy_cstr(key, tok, 126)
-                              fc = bp_next_tok(src, slen, state, tok)
-                              if fc == 3 and load8(tok) == 58:
-                                 bp_apply_field(src, slen, state, vtab, mp, key)
-               else:
-                  bp_skip_value(src, slen, state, tok)
+         halt_at(st, at, "expected a value", text, "")
+   store64(st + 120, load64(st + 120) - 1)
+   return v
+
+fun parse_assign(st, scope, name, at):
+   plus = is_sign(st, "+=")
+   lx_next(st)
+   value = parse_expr(st, scope)
+   here = h_get(load64(scope + 8), name)
+   if plus == 1:
+      old = var_find(scope, name)
+      if old == 0:
+         halt_at(st, at, "+= on a variable that was never set", name, "use = first")
+      if load64(old + 8) == 1:
+         halt_at(st, at, "variable is changed after it was used", name, "add to it before using it")
+      value = value_add(st, load64(old), value, at)
+   else:
+      if here != 0:
+         halt_at(st, at, "variable is already set", name, "use += to add to it")
+   if here == 0:
+      here = n_alloc(st, 16)
+      h_set(st, load64(scope + 8), name, here)
+   store64(here, value)
    return 0
 
-fun bp_parse_props(src, slen, state, vtab, mp):
-   tok = state + 256
-   key = state + 768
-   done = 0
-   cyc done == 0:
-      tt = bp_next_tok(src, slen, state, tok)
-      if tt == 0 or (tt == 3 and load8(tok) == 125):
-         done = 1
-      else:
-         if tt == 1:
-            copy_cstr(key, tok, 126)
-            ct = bp_next_tok(src, slen, state, tok)
-            if ct == 3 and load8(tok) == 58:
-               if str_eq(key, "arch") == 1:
-                  bp_parse_filtered_submap(src, slen, state, vtab, mp, "arm64")
-               else:
-                  if str_eq(key, "target") == 1:
-                     bp_parse_filtered_submap(src, slen, state, vtab, mp, "android")
-                  else:
-                     bp_apply_field(src, slen, state, vtab, mp, key)
-   return 0
-
-# Resolve defaults inheritance + :filegroup expansion into srcs
-fun resolve_overrides(mtab, mcnt, tmp, tmp2):
-   # Pass 1: merge *_defaults into referencing modules
+# module: 0 type, 8 property map, 16.. position, 40 name, 48 folder, 56 state,
+# 64 final properties, 72 include flags, 80 header outputs, 88 objects,
+# 96 genrule outputs or cc compile edge, 104 link libraries or genrule edge,
+# 112 number, 120 enabled
+fun add_module(st, mtype, props, at, dir):
+   m = n_alloc(st, 128)
+   store64(m, mtype)
+   store64(m + 8, load64(props + 8))
+   store64(m + 16, load64(at + 16))
+   store64(m + 24, load64(at + 24))
+   store64(m + 32, load64(at + 32))
+   store64(m + 48, dir)
+   name = map_get(load64(m + 8), "name")
+   if name == 0:
+      if n_eq(mtype, "package") == 1 or n_eq(mtype, "soong_namespace") == 1:
+         return 0
+      halt_at(st, at, "module has no name", mtype, "add name: \"...\"")
+   if load64(name) != 1:
+      halt_at(st, name, "name must be a string", "", "")
+   text = load64(name + 8)
    i = 0
-   cyc i < mcnt:
-      mp = mtab + i * 2048
-      dlist = mp + 1152
-      p = 0
-      dd = 0
-      cyc dd == 0:
-         cyc load8(dlist + p) == 32:
-            p = p + 1
-         if load8(dlist + p) == 0:
-            dd = 1
+   cyc load8(text + i) != 0:
+      c = load8(text + i)
+      if name_byte(c) == 0 and s_has("-.+=@~,", c) == 0:
+         halt_at(st, name, "module name has a character that is not allowed", text, "use letters, digits and _ - . +")
+      i = i + 1
+   if i == 0:
+      halt_at(st, name, "module name is empty", "", "")
+   if h_get(load64(st + 48), text) != 0:
+      halt_at(st, name, "module name is used twice", text, "rename one of them")
+   store64(m + 40, text)
+   h_set(st, load64(st + 48), text, m)
+   store64(m + 112, v_len(load64(st + 40)))
+   v_push(st, load64(st + 40), m)
+   return 0
+
+fun parse_file(st, path, dir, scope):
+   info = n_alloc(st, 16)
+   buf = read_file(path, info)
+   if buf == 0:
+      halt_plain("cannot open", path)
+   if n_len(buf) != load64(info):
+      halt_plain("file holds a zero byte", path)
+   file = n_alloc(st, 24)
+   store64(file, path)
+   store64(file + 8, buf)
+   store64(file + 16, load64(info))
+   store64(st + 56, file)
+   store64(st + 64, 0)
+   store64(st + 72, 1)
+   store64(st + 80, 0)
+   lx_next(st)
+   cyc load64(st + 88) != 0:
+      if load64(st + 88) != 1:
+         halt_at(st, tok_pos(st), "expected a module or a variable name", load64(st + 96), "")
+      name = load64(st + 96)
+      at = tok_pos(st)
+      lx_next(st)
+      if is_sign(st, "=") == 1 or is_sign(st, "+=") == 1:
+         parse_assign(st, scope, name, at)
+      else:
+         if is_sign(st, "{") == 1:
+            add_module(st, name, parse_props(st, scope, at), at, dir)
          else:
-            ti = 0
-            cyc load8(dlist + p) != 0 and load8(dlist + p) != 32 and ti < 78:
-               store8(tmp + ti, load8(dlist + p))
-               ti = ti + 1
-               p = p + 1
-            store8(tmp + ti, 0)
-            dp = mod_find(mtab, mcnt, tmp)
-            if dp != 0:
-               if load8(dp + 128) != 0:
-                  append_tok(mp + 128, 702, dp + 128)
-               if load8(dp + 832) != 0:
-                  append_tok(mp + 832, 318, dp + 832)
-               if load8(dp + 1344) != 0:
-                  append_tok(mp + 1344, 254, dp + 1344)
-               if load8(dp + 1928) != 0:
-                  append_tok(mp + 1928, 118, dp + 1928)
-      i = i + 1
-   # Pass 2: expand :filegroup tokens inside srcs (skip for defaults)
-   i = 0
-   cyc i < mcnt:
-      mp = mtab + i * 2048
-      if load8(mp + 128) != 0:
-         store8(tmp2, 0)
-         p = 0
-         sd = 0
-         changed = 0
-         cyc sd == 0:
-            cyc load8(mp + 128 + p) == 32:
-               p = p + 1
-            if load8(mp + 128 + p) == 0:
-               sd = 1
-            else:
-               ti = 0
-               cyc load8(mp + 128 + p) != 0 and load8(mp + 128 + p) != 32 and ti < 78:
-                  store8(tmp + ti, load8(mp + 128 + p))
-                  ti = ti + 1
-                  p = p + 1
-               store8(tmp + ti, 0)
-               if load8(tmp) == 58:
-                  fp = mod_find(mtab, mcnt, tmp + 1)
-                  if fp != 0 and load8(fp + 128) != 0:
-                     append_tok(tmp2, 702, fp + 128)
-                     changed = 1
-                  else:
-                     append_tok(tmp2, 702, tmp)
-               else:
-                  append_tok(tmp2, 702, tmp)
-         if changed == 1:
-            copy_cstr(mp + 128, tmp2, 702)
-      i = i + 1
-   # Pass 3: propagate export_include_dirs (-I flags) from deps into module cflags
-   i = 0
-   cyc i < mcnt:
-      mp = mtab + i * 2048
-      dlist = mp + 1344
-      if load8(dlist) != 0:
-         p = 0
-         dd = 0
-         cyc dd == 0:
-            cyc load8(dlist + p) == 32:
-               p = p + 1
-            if load8(dlist + p) == 0:
-               dd = 1
-            else:
-               ti = 0
-               cyc load8(dlist + p) != 0 and load8(dlist + p) != 32 and ti < 78:
-                  store8(tmp + ti, load8(dlist + p))
-                  ti = ti + 1
-                  p = p + 1
-               store8(tmp + ti, 0)
-               dp = mod_find(mtab, mcnt, tmp)
-               if dp != 0 and load8(dp + 1928) != 0:
-                  append_tok(mp + 832, 318, dp + 1928)
-      i = i + 1
+            if is_sign(st, "(") == 1:
+               halt_at(st, at, "the old name(...) module form is not supported", name, "write name { key: value, }")
+            halt_at(st, tok_pos(st), "expected '{' or '=' after", name, "")
    return 0
 
-fun extract_dir(path, dst, max_len):
-   last_slash = 0 - 1
-   i = 0
-   cyc load8(path + i) != 0:
-      if load8(path + i) == 47:
-         last_slash = i
-      i = i + 1
-   if last_slash < 0:
-      store8(dst, 0)
-      return 0
-   j = 0
-   cyc j <= last_slash and j < max_len:
-      store8(dst + j, load8(path + j))
-      j = j + 1
-   store8(dst + j, 0)
-   return j
+# ---------------------------------------------------------------- folders
+# names matching one path pattern below base: '*' and '?' in a part, "**" for
+# any depth; hidden names and the output folder are never matched
 
-fun has_star(s):
+fun wild(pat, s):
+   p = 0
    i = 0
+   back_p = 0 - 1
+   back_i = 0
    cyc load8(s + i) != 0:
-      if load8(s + i) == 42:
-         return 1
+      c = load8(pat + p)
+      if c == 42:
+         back_p = p
+         back_i = i
+         p = p + 1
+      else:
+         if c == load8(s + i) or c == 63:
+            p = p + 1
+            i = i + 1
+         else:
+            if back_p < 0:
+               return 0
+            back_i = back_i + 1
+            i = back_i
+            p = back_p + 1
+   cyc load8(pat + p) == 42:
+      p = p + 1
+   return load8(pat + p) == 0
+
+# 1 folder, 2 file, 0 neither
+fun path_kind(st, path):
+   if stat_ns(st, path) < 0:
+      return 0
+   mode = load64(load64(st + 128) + 16) & 61440
+   if mode == 16384:
+      return 1
+   if mode == 32768:
+      return 2
+   return 0
+
+fun list_folder(st, path):
+   names = v_new(st)
+   fd = syscall(56, 0 - 100, path, 16384, 0)
+   if fd < 0:
+      return names
+   buf = n_alloc(st, 8192)
+   done = 0
+   cyc done == 0:
+      r = syscall(61, fd, buf, 8192)
+      if r < 0:
+         halt_plain("cannot list folder", path)
+      if r == 0:
+         done = 1
+      off = 0
+      cyc off < r:
+         ent = buf + off
+         name = ent + 19
+         if load8(name) != 46:
+            v_push(st, names, s_dup(st, name))
+         off = off + load8(ent + 16) + (load8(ent + 17) << 8)
+   syscall(57, fd)
+   sort_names(names)
+   return names
+
+fun sort_names(v):
+   n = v_len(v)
+   gap = n / 2
+   cyc gap > 0:
+      i = gap
+      cyc i < n:
+         x = v_at(v, i)
+         j = i
+         moving = 1
+         cyc moving == 1:
+            moving = 0
+            if j >= gap:
+               if n_cmp(v_at(v, j - gap), x) > 0:
+                  v_set(v, j, v_at(v, j - gap))
+                  j = j - gap
+                  moving = 1
+         v_set(v, j, x)
+         i = i + 1
+      gap = gap / 2
+   return 0
+
+# parts: vector of pattern parts; matches are added to found as paths under rel
+fun glob_walk(st, base, rel, parts, at, found):
+   part = v_at(parts, at)
+   last = v_len(parts) - 1
+   deep = n_eq(part, "**")
+   if deep == 1:
+      glob_walk(st, base, rel, parts, at + 1, found)
+   here = join(st, base, s_cat(st, rel, "."))
+   names = list_folder(st, here)
+   i = 0
+   cyc i < v_len(names):
+      name = v_at(names, i)
+      sub = s_cat(st, rel, name)
+      k = path_kind(st, join(st, base, sub))
+      if deep == 1:
+         if k == 1 and n_eq(name, "out_soong") == 0:
+            glob_walk(st, base, s_cat(st, sub, "/"), parts, at, found)
+      else:
+         if wild(part, name) == 1:
+            if at == last:
+               if k == 2:
+                  v_push(st, found, sub)
+            else:
+               if k == 1 and n_eq(name, "out_soong") == 0:
+                  glob_walk(st, base, s_cat(st, sub, "/"), parts, at + 1, found)
       i = i + 1
    return 0
 
-fun str_starts_at(s, pos, pat):
+fun glob(st, base, pattern, at):
+   if s_has(pattern, 91) == 1:
+      halt_at(st, at, "[...] in a file pattern is not supported", pattern, "")
+   parts = v_new(st)
    i = 0
-   cyc load8(pat + i) != 0:
-      if load8(s + pos + i) != load8(pat + i):
+   cyc load8(pattern + i) != 0:
+      j = i
+      cyc load8(pattern + j) != 47 and load8(pattern + j) != 0:
+         j = j + 1
+      if j > i:
+         v_push(st, parts, s_dup_n(st, pattern + i, j - i))
+      i = j
+      if load8(pattern + i) == 47:
+         i = i + 1
+   if n_eq(v_at(parts, v_len(parts) - 1), "**") == 1:
+      halt_at(st, at, "a file pattern cannot end in **", pattern, "add a file part such as **/*.c")
+   found = v_new(st)
+   glob_walk(st, base, "", parts, 0, found)
+   sort_names(found)
+   return found
+
+fun check_rel(st, p, at):
+   if load8(p) == 47:
+      halt_at(st, at, "path must be relative", p, "")
+   if load8(p) == 0:
+      halt_at(st, at, "path is empty", "", "")
+   i = 0
+   cyc load8(p + i) != 0:
+      c = load8(p + i)
+      if c <= 32 or c == 34 or c == 39 or c == 92:
+         halt_at(st, at, "spaces, quotes and backslashes in file paths are not supported yet", p, "rename the file")
+      if c == 46 and load8(p + i + 1) == 46:
+         edge = 0
+         if i == 0:
+            edge = 1
+         else:
+            if load8(p + i - 1) == 47:
+               edge = 1
+         if edge == 1 and (load8(p + i + 2) == 47 or load8(p + i + 2) == 0):
+            halt_at(st, at, "path may not leave its folder with ..", p, "")
+      i = i + 1
+   return 0
+
+# ---------------------------------------------------------------- properties
+
+fun prop(m, key):
+   return map_get(load64(m + 64), key)
+
+fun want(st, m, key, kind):
+   v = prop(m, key)
+   if v == 0:
+      return 0
+   if load64(v) != kind:
+      halt_at(st, v, "wrong kind of value for", key, s_cat(st, "expected a ", kind_name(kind)))
+   return v
+
+# the string values of a list property (empty when it is not set)
+fun strs(st, m, key):
+   v = want(st, m, key, 2)
+   if v == 0:
+      return v_new(st)
+   items = load64(v + 8)
+   i = 0
+   cyc i < v_len(items):
+      if load64(v_at(items, i)) != 1:
+         halt_at(st, v_at(items, i), "list must hold strings", key, "")
+      i = i + 1
+   return items
+
+fun flag(st, m, key, unset):
+   v = want(st, m, key, 4)
+   if v == 0:
+      return unset
+   return load64(v + 8)
+
+fun text_of(st, m, key, unset):
+   v = want(st, m, key, 1)
+   if v == 0:
+      return unset
+   return load64(v + 8)
+
+fun dep_module(st, v):
+   d = h_get(load64(st + 48), load64(v + 8))
+   if d == 0:
+      halt_at(st, v, "unknown module", load64(v + 8), "define it in an Android.bp that is read, or remove it")
+   return d
+
+# ---------------------------------------------------------------- defaults and variants
+
+fun is_cc_type(t):
+   return s_listed("cc_binary cc_test cc_library cc_library_static cc_library_headers", t)
+
+fun is_gen_type(t):
+   return s_listed("genrule cc_genrule", t)
+
+fun is_no_output(t):
+   return s_listed("package license license_kind soong_namespace", t)
+
+# defaults modules of m, each once, the ones they build on first
+fun collect_defaults(st, m, props, order, depth):
+   v = map_get(props, "defaults")
+   if v == 0:
+      return 0
+   if load64(v) != 2:
+      halt_at(st, v, "defaults must be a list", "", "")
+   items = load64(v + 8)
+   i = 0
+   cyc i < v_len(items):
+      name = v_at(items, i)
+      if load64(name) != 1:
+         halt_at(st, name, "list must hold strings", "defaults", "")
+      d = dep_module(st, name)
+      if s_ends(load64(d), "_defaults") == 0:
+         halt_at(st, name, "not a defaults module", load64(name + 8), "")
+      if load64(d + 56) == 1 or depth > 200:
+         halt_at(st, name, "defaults refer to each other in a circle", load64(name + 8), "")
+      seen = 0
+      j = 0
+      cyc j < v_len(order):
+         if v_at(order, j) == d:
+            seen = 1
+         j = j + 1
+      if seen == 0:
+         store64(d + 56, 1)
+         collect_defaults(st, d, load64(d + 8), order, depth + 1)
+         store64(d + 56, 0)
+         v_push(st, order, d)
+      i = i + 1
+   return 0
+
+fun merge_variant(st, final, holder, key):
+   v = map_get(holder, key)
+   if v == 0:
+      return 0
+   if load64(v) != 3:
+      halt_at(st, v, "expected a map { }", key, "")
+   merge_map(st, final, load64(v + 8))
+   return 0
+
+fun known_keys(st, holder, known):
+   i = 0
+   cyc i < v_len(holder):
+      p = v_at(holder, i)
+      if s_listed(known, load64(p)) == 0:
+         halt_at(st, p, "not a variant proar_soong knows", load64(p), "")
+      i = i + 1
+   return 0
+
+fun take_map(st, final, key):
+   v = map_take(st, final, key)
+   if v == 0:
+      return v_new(st)
+   if load64(v) != 3:
+      halt_at(st, v, "expected a map { }", key, "")
+   return load64(v + 8)
+
+# only what applies to a 64-bit ARM Android build: multilib, then arch, then target
+fun apply_variants(st, final):
+   multilib = take_map(st, final, "multilib")
+   arch = take_map(st, final, "arch")
+   target = take_map(st, final, "target")
+   known_keys(st, multilib, "lib32 lib64")
+   known_keys(st, arch, "arm arm64 x86 x86_64 riscv64")
+   known_keys(st, target, "not_windows bionic linux android android64 android_arm64 host windows darwin linux_glibc linux_musl musl glibc linux_bionic android_arm android_x86 android_x86_64 android_riscv64 android32")
+   merge_variant(st, final, multilib, "lib64")
+   merge_variant(st, final, arch, "arm64")
+   merge_variant(st, final, target, "not_windows")
+   merge_variant(st, final, target, "bionic")
+   merge_variant(st, final, target, "linux")
+   merge_variant(st, final, target, "android")
+   merge_variant(st, final, target, "android64")
+   merge_variant(st, final, target, "android_arm64")
+   return 0
+
+fun meta_props():
+   return "name defaults enabled visibility default_visibility licenses default_applicable_licenses license_kinds license_text owner host_supported vendor_available product_available recovery_available ramdisk_available apex_available"
+
+fun cc_props():
+   return "srcs exclude_srcs cflags conlyflags cppflags asflags ldflags include_dirs local_include_dirs export_include_dirs include_build_directory header_libs static_libs whole_static_libs shared_libs system_shared_libs export_header_lib_headers export_static_lib_headers export_generated_headers generated_headers generated_sources stl nocrt static_executable stem suffix c_std gnu_extensions compile_multilib gtest min_sdk_version sdk_version installable required runtime_libs relative_install_path"
+
+fun check_props(st, m, final):
+   t = load64(m)
+   i = 0
+   cyc i < v_len(final):
+      p = v_at(final, i)
+      key = load64(p)
+      ok = s_listed(meta_props(), key)
+      if is_cc_type(t) == 1:
+         if s_listed(cc_props(), key) == 1:
+            ok = 1
+      if is_gen_type(t) == 1:
+         if s_listed("srcs exclude_srcs out cmd tools tool_files export_include_dirs", key) == 1:
+            ok = 1
+      if n_eq(t, "filegroup") == 1:
+         if s_listed("srcs exclude_srcs path", key) == 1:
+            ok = 1
+      if ok == 0:
+         halt_at(st, p, "property is not supported for this module", key, "remove it, or tell P-Roar's author it is needed")
+      i = i + 1
+   return 0
+
+# the module's properties after defaults and variants
+fun finalize(st, m):
+   order = v_new(st)
+   collect_defaults(st, m, load64(m + 8), order, 0)
+   final = v_new(st)
+   i = 0
+   cyc i < v_len(order):
+      d = v_copy(st, load64(v_at(order, i) + 8))
+      map_take(st, d, "name")
+      map_take(st, d, "defaults")
+      map_take(st, d, "visibility")
+      merge_map(st, final, d)
+      i = i + 1
+   merge_map(st, final, load64(m + 8))
+   t = load64(m)
+   if n_eq(t, "cc_library") == 1 or n_eq(t, "cc_library_static") == 1:
+      own = map_take(st, final, "static")
+      if own != 0:
+         if load64(own) != 3:
+            halt_at(st, own, "expected a map { }", "static", "")
+         merge_map(st, final, load64(own + 8))
+      if n_eq(t, "cc_library") == 1:
+         map_take(st, final, "shared")
+   apply_variants(st, final)
+   store64(m + 64, final)
+   store64(m + 120, flag(st, m, "enabled", 1))
+   return 0
+
+# ---------------------------------------------------------------- sources
+# item: 0 path, 8 generating module (0 for a file in the tree)
+
+fun mkitem(st, path, gen):
+   it = n_alloc(st, 16)
+   store64(it, path)
+   store64(it + 8, gen)
+   return it
+
+# one entry of a file list. must: a file named outright has to exist
+fun expand_one(st, m, v, must, into, depth):
+   s = load64(v + 8)
+   dir = load64(m + 48)
+   if depth > 100:
+      halt_at(st, v, "file groups refer to each other in a circle", s, "")
+   if load8(s) == 58:
+      if s_has(s, 123) == 1:
+         halt_at(st, v, "output tags such as {.h} are not supported yet", s, "")
+      name = n_alloc(st, 40)
+      store64(name + 8, s + 1)
+      store64(name + 16, load64(v + 16))
+      store64(name + 24, load64(v + 24))
+      store64(name + 32, load64(v + 32))
+      d = dep_module(st, name)
+      if n_eq(load64(d), "filegroup") == 1:
+         if load64(d + 120) == 0:
+            halt_at(st, v, "refers to a disabled module", s + 1, "")
+         got = expand_list(st, d, strs(st, d, "srcs"), strs(st, d, "exclude_srcs"), must, depth + 1)
+         i = 0
+         cyc i < v_len(got):
+            v_push(st, into, v_at(got, i))
+            i = i + 1
+         return 0
+      if is_gen_type(load64(d)) == 1:
+         resolve(st, d, v)
+         outs = load64(d + 96)
+         i = 0
+         cyc i < v_len(outs):
+            v_push(st, into, mkitem(st, v_at(outs, i), d))
+            i = i + 1
+         return 0
+      halt_at(st, v, "':name' must point to a filegroup or genrule", s + 1, "")
+   check_rel(st, s, v)
+   if s_has(s, 42) == 1 or s_has(s, 63) == 1:
+      base = s_cat(st, dir, "")
+      got = glob(st, base, s, v)
+      i = 0
+      cyc i < v_len(got):
+         path = join(st, dir, v_at(got, i))
+         check_rel(st, path, v)
+         v_push(st, into, mkitem(st, path, 0))
+         i = i + 1
+      return 0
+   path = join(st, dir, s)
+   if must == 1:
+      if path_kind(st, path) != 2:
+         halt_at(st, v, "source file not found", path, "check the spelling and the folder")
+   v_push(st, into, mkitem(st, path, 0))
+   return 0
+
+fun expand_list(st, m, list, excludes, must, depth):
+   out_list = v_new(st)
+   i = 0
+   cyc i < v_len(list):
+      expand_one(st, m, v_at(list, i), must, out_list, depth)
+      i = i + 1
+   if v_len(excludes) == 0:
+      return out_list
+   gone = v_new(st)
+   i = 0
+   cyc i < v_len(excludes):
+      expand_one(st, m, v_at(excludes, i), 0, gone, depth)
+      i = i + 1
+   drop = h_new(st, 256)
+   i = 0
+   cyc i < v_len(gone):
+      h_set(st, drop, load64(v_at(gone, i)), 1)
+      i = i + 1
+   kept = v_new(st)
+   i = 0
+   cyc i < v_len(out_list):
+      if h_get(drop, load64(v_at(out_list, i))) == 0:
+         v_push(st, kept, v_at(out_list, i))
+      i = i + 1
+   return kept
+
+# ---------------------------------------------------------------- modules
+
+fun push_once(st, v, x):
+   i = 0
+   cyc i < v_len(v):
+      if n_eq(v_at(v, i), x) == 1:
          return 0
       i = i + 1
+   v_push(st, v, x)
    return 1
 
-fun write_genrule_cmd(fd, cmd, tools):
+fun push_all(st, v, more):
    i = 0
-   cyc load8(cmd + i) != 0:
-      if load8(cmd + i) == 36 and load8(cmd + i + 1) == 40:
-         if str_starts_at(cmd, i + 2, "in)") == 1:
-            syscall(64, fd, "$in", 3)
-            i = i + 5
-         else:
-            if str_starts_at(cmd, i + 2, "out)") == 1:
-               syscall(64, fd, "$out", 4)
-               i = i + 6
-            else:
-               if str_starts_at(cmd, i + 2, "location)") == 1:
-                  p = 0
-                  cyc load8(tools + p) == 32:
-                     p = p + 1
-                  n = 0
-                  cyc load8(tools + p + n) != 0 and load8(tools + p + n) != 32:
-                     n = n + 1
-                  if n > 0:
-                     syscall(64, fd, tools + p, n)
-                  i = i + 11
-               else:
-                  if str_starts_at(cmd, i + 2, "location ") == 1:
-                     k = i + 11
-                     cyc load8(cmd + k) == 32:
-                        k = k + 1
-                     start = k
-                     cyc load8(cmd + k) != 0 and load8(cmd + k) != 41:
-                        k = k + 1
-                     if k > start:
-                        syscall(64, fd, cmd + start, k - start)
-                     if load8(cmd + k) == 41:
-                        i = k + 1
-                     else:
-                        i = k
-                  else:
-                     syscall(64, fd, cmd + i, 1)
-                     i = i + 1
+   cyc i < v_len(more):
+      push_once(st, v, v_at(more, i))
+      i = i + 1
+   return 0
+
+# from: the reference that led here, for the error position
+fun resolve(st, m, from):
+   if load64(m + 120) == 0:
+      halt_at(st, from, "depends on a disabled module", load64(m + 40), "enable it or drop the dependency")
+   if load64(m + 56) == 2:
+      return 0
+   if load64(m + 56) == 1:
+      halt_at(st, from, "modules depend on each other in a circle", load64(m + 40), "")
+   store64(st + 176, load64(st + 176) + 1)
+   if load64(st + 176) > 600:
+      halt_at(st, from, "dependency chain is longer than 600 modules", load64(m + 40), "")
+   store64(m + 56, 1)
+   store64(m + 72, v_new(st))
+   store64(m + 80, v_new(st))
+   store64(m + 88, v_new(st))
+   store64(m + 96, v_new(st))
+   store64(m + 104, v_new(st))
+   if is_gen_type(load64(m)) == 1:
+      resolve_gen(st, m)
+   else:
+      resolve_cc(st, m)
+   store64(m + 56, 2)
+   store64(st + 176, load64(st + 176) - 1)
+   return 0
+
+fun gen_dir(st, m):
+   return s_cat3(st, "out_soong/gen/", load64(m + 40), "/")
+
+fun ninja_text(st, s, at):
+   sb = sb_new(st)
+   i = 0
+   cyc load8(s + i) != 0:
+      c = load8(s + i)
+      if c == 10 or c == 13:
+         halt_at(st, at, "line breaks are not allowed here", "", "")
+      if c == 36:
+         sb_byte(st, sb, 36)
+      sb_byte(st, sb, c)
+      i = i + 1
+   return sb_cstr(sb)
+
+# a path as written on a ninja build line
+fun ninja_path(st, s):
+   sb = sb_new(st)
+   i = 0
+   cyc load8(s + i) != 0:
+      c = load8(s + i)
+      if c == 36 or c == 58 or c == 32:
+         sb_byte(st, sb, 36)
+      sb_byte(st, sb, c)
+      i = i + 1
+   return sb_cstr(sb)
+
+fun words(st, sb, list):
+   i = 0
+   cyc i < v_len(list):
+      if i > 0:
+         sb_byte(st, sb, 32)
+      sb_str(st, sb, v_at(list, i))
+      i = i + 1
+   return 0
+
+# $(...) in a genrule command. info: 0 module, 8 inputs, 16 tool names,
+# 24 tool paths, 32 where the command is written
+fun gen_word(st, info, word, sb):
+   m = load64(info)
+   at = load64(info + 32)
+   if n_eq(word, "in") == 1:
+      return words(st, sb, load64(info + 8))
+   if n_eq(word, "out") == 1:
+      return words(st, sb, load64(m + 96))
+   if n_eq(word, "genDir") == 1:
+      return sb_str(st, sb, canon(st, gen_dir(st, m)))
+   names = load64(info + 16)
+   paths = load64(info + 24)
+   if n_eq(word, "location") == 1:
+      if v_len(paths) == 0:
+         halt_at(st, at, "$(location) needs tools or tool_files", "", "")
+      return sb_str(st, sb, v_at(paths, 0))
+   want_one = 0
+   label = 0
+   if s_starts(word, "location ") == 1:
+      want_one = 1
+      label = word + 9
+   else:
+      if s_starts(word, "locations ") == 1:
+         label = word + 10
       else:
-         syscall(64, fd, cmd + i, 1)
+         halt_at(st, at, "unknown $(...) in cmd", word, "use in, out, genDir or location")
+   found = v_new(st)
+   i = 0
+   cyc i < v_len(names):
+      if n_eq(v_at(names, i), label) == 1:
+         v_push(st, found, v_at(paths, i))
+      i = i + 1
+   if v_len(found) == 0:
+      halt_at(st, at, "$(location) names something not in tools or tool_files", label, "")
+   if want_one == 1 and v_len(found) > 1:
+      halt_at(st, at, "$(location) matches several files", label, "use $(locations ...)")
+   return words(st, sb, found)
+
+fun resolve_gen(st, m):
+   dir = load64(m + 48)
+   cmd = want(st, m, "cmd", 1)
+   if cmd == 0:
+      halt_at(st, m, "genrule has no cmd", load64(m + 40), "")
+   outs = strs(st, m, "out")
+   if v_len(outs) == 0:
+      halt_at(st, m, "genrule has no out", load64(m + 40), "list the files cmd writes")
+   i = 0
+   cyc i < v_len(outs):
+      o = load64(v_at(outs, i) + 8)
+      check_rel(st, o, v_at(outs, i))
+      if push_once(st, load64(m + 96), join(st, gen_dir(st, m), o)) == 0:
+         halt_at(st, v_at(outs, i), "output is listed twice", o, "")
+      i = i + 1
+   inputs = v_new(st)
+   items = expand_list(st, m, strs(st, m, "srcs"), strs(st, m, "exclude_srcs"), 1, 0)
+   i = 0
+   cyc i < v_len(items):
+      v_push(st, inputs, load64(v_at(items, i)))
+      i = i + 1
+   names = v_new(st)
+   paths = v_new(st)
+   tools = strs(st, m, "tools")
+   i = 0
+   cyc i < v_len(tools):
+      t = dep_module(st, v_at(tools, i))
+      if n_eq(load64(t), "cc_binary") == 0:
+         halt_at(st, v_at(tools, i), "tools must be cc_binary modules", load64(t + 40), "")
+      resolve(st, t, v_at(tools, i))
+      v_push(st, names, load64(t + 40))
+      v_push(st, paths, output_name(st, t))
+      i = i + 1
+   files = strs(st, m, "tool_files")
+   i = 0
+   cyc i < v_len(files):
+      one = v_new(st)
+      expand_one(st, m, v_at(files, i), 1, one, 0)
+      j = 0
+      cyc j < v_len(one):
+         v_push(st, names, load64(v_at(files, i) + 8))
+         v_push(st, paths, load64(v_at(one, j)))
+         j = j + 1
+      i = i + 1
+   info = n_alloc(st, 40)
+   store64(info, m)
+   store64(info + 8, inputs)
+   store64(info + 16, names)
+   store64(info + 24, paths)
+   store64(info + 32, cmd)
+   text = load64(cmd + 8)
+   sb = sb_new(st)
+   i = 0
+   cyc load8(text + i) != 0:
+      c = load8(text + i)
+      if c == 36:
+         d = load8(text + i + 1)
+         if d == 36:
+            sb_byte(st, sb, 36)
+            i = i + 2
+         else:
+            if d != 40:
+               halt_at(st, cmd, "a $ in cmd must be $( or $$", "", "write $$ for a shell $")
+            j = i + 2
+            cyc load8(text + j) != 41 and load8(text + j) != 0:
+               j = j + 1
+            if load8(text + j) == 0:
+               halt_at(st, cmd, "$( is never closed in cmd", "", "")
+            gen_word(st, info, s_dup_n(st, text + i + 2, j - i - 2), sb)
+            i = j + 1
+      else:
+         sb_byte(st, sb, c)
          i = i + 1
-   return 0
-
-fun parse_one_bp(path, arena):
-   state = arena + 4864
-   src = arena + 9216
-   vtab = arena + 271360
-   mtab = arena + 402432
-   ttab = arena + 926720
-   tok = state + 256
-   tmp = state + 896
-   store64(state + 16, 0)
-   store64(state + 24, 0)
-   fd = syscall(56, 0 - 100, path, 0, 0)
-   if fd < 0:
-      return 2
-   total = 0
-   rd = 0
-   cyc rd == 0:
-      if total >= 262140:
-         rd = 1
-      else:
-         n = syscall(63, fd, src + total, 262140 - total)
-         if n <= 0:
-            rd = 1
-         else:
-            total = total + n
-   syscall(57, fd)
-   store8(src + total, 0)
-   store64(state + 16, total)
-   done = 0
-   cyc done == 0:
-      tt = bp_next_tok(src, total, state, tok)
-      if tt == 0:
-         done = 1
-      else:
-         if tt == 1:
-            copy_cstr(tmp, tok, 62)
-            nt = bp_next_tok(src, total, state, tok)
-            if nt == 3 and load8(tok) == 123:
-               mcnt = load64(state + 0)
-               if mcnt < 256:
-                  mp = mtab + mcnt * 2048
-                  tp = ttab + mcnt * 128
-                  store8(tp, 0)
-                  store64(state + 48, tp)
-                  copy_cstr(mp + 0, tmp, 46)
-                  store8(mp + 48, 0)
-                  store8(mp + 128, 0)
-                  store8(mp + 832, 0)
-                  store8(mp + 1152, 0)
-                  store8(mp + 1344, 0)
-                  store8(mp + 1600, 0)
-                  store8(mp + 1728, 0)
-                  store8(mp + 1928, 0)
-                  store64(mp + 1920, classify_mod_type(tmp))
-                  bp_parse_props(src, total, state, vtab, mp)
-                  store64(state + 0, mcnt + 1)
-               else:
-                  store64(state + 48, 0)
-                  bp_skip_value(src, total, state, tok)
-            else:
-               if (nt == 3 and load8(tok) == 61) or nt == 4:
-                  vp = var_get_or_add(vtab, state, tmp)
-                  if vp != 0:
-                     if nt == 3:
-                        store8(vp, 0)
-                     store64(state + 40, 0)
-                     bp_read_list_or_val(src, total, state, vtab, vp, 958)
-   return 0
-
-fun parse_bp_file(path, arena):
-   state = arena + 4864
-   vtab = arena + 271360
-   mtab = arena + 402432
-   tmp = state + 896
-   tmp2 = state + 1408
-   sub_list = arena + 959488
-   sub_path = arena + 960512
-   root_dir = arena + 961536
-   store64(state + 0, 0)
-   store64(state + 8, 0)
-   store64(state + 48, 0)
-   rc = parse_one_bp(path, arena)
-   if rc != 0:
-      say("proar_soong: open failed")
-      return rc
-   extract_dir(path, root_dir, 500)
-   sv = var_find(vtab, load64(state + 8), "subdirs")
-   if sv != 0 and load8(sv) != 0:
-      copy_cstr(sub_list, sv, 958)
-      p = 0
-      sd = 0
-      cyc sd == 0:
-         cyc load8(sub_list + p) == 32:
-            p = p + 1
-         if load8(sub_list + p) == 0:
-            sd = 1
-         else:
-            ti = 0
-            cyc load8(sub_list + p) != 0 and load8(sub_list + p) != 32 and ti < 240:
-               store8(tmp + ti, load8(sub_list + p))
-               ti = ti + 1
-               p = p + 1
-            store8(tmp + ti, 0)
-            if has_star(tmp) == 0:
-               copy_cstr(sub_path, root_dir, 500)
-               append_raw(sub_path, 900, tmp)
-               append_raw(sub_path, 900, "/Android.bp")
-               parse_one_bp(sub_path, arena)
-   resolve_overrides(mtab, load64(state + 0), tmp, tmp2)
-   return 0
-
-fun emit_ninja_out(out_path, arena):
-   state = arena + 4864
-   mtab = arena + 402432
-   tmp = state + 896
-   tmp2 = state + 1408
-   mcnt = load64(state + 0)
-   fd = syscall(56, 0 - 100, out_path, 577, 420)
-   if fd < 0:
-      say("proar_soong: cannot write output ninja file")
-      return 2
-   nl = arena + 5000
-   qt = arena + 5001
-   store8(nl, 10)
-   store8(qt, 34)
-   write_str(fd, "# Generated by Phoenix Soong (P-Soong v2.2) -> proar_ninja v4.1")
-   syscall(64, fd, nl, 1)
-   write_str(fd, "cflags =")
-   syscall(64, fd, nl, 1)
-   write_str(fd, "rule proar_cc")
-   syscall(64, fd, nl, 1)
-   write_str(fd, "  command = /system/bin/sh -c ")
-   syscall(64, fd, qt, 1)
-   write_str(fd, "proar_c_pp $cflags $in > $out.i && proar_c_cc $out.i $out")
-   syscall(64, fd, qt, 1)
-   syscall(64, fd, nl, 1)
-   write_str(fd, "rule proar_link")
-   syscall(64, fd, nl, 1)
-   write_str(fd, "  command = inq_imgbuild pack $out $in")
-   syscall(64, fd, nl, 1)
+   # the edge: rule text, then what it reads
+   edge = v_new(st)
+   v_push(st, edge, ninja_text(st, sb_cstr(sb), cmd))
+   v_push(st, edge, inputs)
+   v_push(st, edge, paths)
+   store64(m + 104, edge)
+   push_all(st, load64(m + 80), load64(m + 96))
+   ex = strs(st, m, "export_include_dirs")
+   if v_len(ex) == 0:
+      push_once(st, load64(m + 72), canon(st, gen_dir(st, m)))
    i = 0
-   emitted_objs = 0
-   emitted_links = 0
-   emitted_gens = 0
-   cyc i < mcnt:
-      mp = mtab + i * 2048
-      flags = load64(mp + 1920)
-      if flags == 2 or flags == 4:
-         if load8(mp + 48) != 0 and load8(mp + 128) != 0:
-            # 1. Per-source compile edges
-            p = 0
-            sd = 0
-            cyc sd == 0:
-               cyc load8(mp + 128 + p) == 32:
-                  p = p + 1
-               if load8(mp + 128 + p) == 0:
-                  sd = 1
-               else:
-                  ti = 0
-                  cyc load8(mp + 128 + p) != 0 and load8(mp + 128 + p) != 32 and ti < 120:
-                     store8(tmp + ti, load8(mp + 128 + p))
-                     ti = ti + 1
-                     p = p + 1
-                  store8(tmp + ti, 0)
-                  write_str(fd, "build ")
-                  write_sanitized_obj(fd, mp + 48, tmp, tmp2)
-                  write_str(fd, ": proar_cc ")
-                  write_str(fd, tmp)
-                  syscall(64, fd, nl, 1)
-                  if load8(mp + 832) != 0:
-                     write_str(fd, "  cflags = ")
-                     write_str(fd, mp + 832)
-                     syscall(64, fd, nl, 1)
-                  emitted_objs = emitted_objs + 1
-            # 2. Final link/pack edge with implicit sibling library deps (| dep.img)
-            write_str(fd, "build ")
-            write_str(fd, mp + 48)
-            write_str(fd, ".img: proar_link")
-            p = 0
-            sd2 = 0
-            cyc sd2 == 0:
-               cyc load8(mp + 128 + p) == 32:
-                  p = p + 1
-               if load8(mp + 128 + p) == 0:
-                  sd2 = 1
-               else:
-                  ti = 0
-                  cyc load8(mp + 128 + p) != 0 and load8(mp + 128 + p) != 32 and ti < 120:
-                     store8(tmp + ti, load8(mp + 128 + p))
-                     ti = ti + 1
-                     p = p + 1
-                  store8(tmp + ti, 0)
-                  syscall(64, fd, " ", 1)
-                  write_sanitized_obj(fd, mp + 48, tmp, tmp2)
-            # Implicit sibling deps
-            dp = mp + 1344
-            if load8(dp) != 0:
-               q = 0
-               wrote_pipe = 0
-               dd2 = 0
-               cyc dd2 == 0:
-                  cyc load8(dp + q) == 32:
-                     q = q + 1
-                  if load8(dp + q) == 0:
-                     dd2 = 1
-                  else:
-                     ti = 0
-                     cyc load8(dp + q) != 0 and load8(dp + q) != 32 and ti < 78:
-                        store8(tmp + ti, load8(dp + q))
-                        ti = ti + 1
-                        q = q + 1
-                     store8(tmp + ti, 0)
-                     if mod_find(mtab, mcnt, tmp) != 0:
-                        if wrote_pipe == 0:
-                           write_str(fd, " |")
-                           wrote_pipe = 1
-                        syscall(64, fd, " ", 1)
-                        write_str(fd, tmp)
-                        write_str(fd, ".img")
-            syscall(64, fd, nl, 1)
-            emitted_links = emitted_links + 1
-      else:
-         if flags == 16 and load8(mp + 48) != 0 and load8(mp + 1600) != 0 and load8(mp + 1728) != 0:
-            write_str(fd, "rule gen_")
-            write_str(fd, mp + 48)
-            syscall(64, fd, nl, 1)
-            write_str(fd, "  command = ")
-            write_genrule_cmd(fd, mp + 1728, arena + 926720 + i * 128)
-            syscall(64, fd, nl, 1)
-            write_str(fd, "build ")
-            write_str(fd, mp + 1600)
-            write_str(fd, ": gen_")
-            write_str(fd, mp + 48)
-            if load8(mp + 128) != 0:
-               syscall(64, fd, " ", 1)
-               write_str(fd, mp + 128)
-            syscall(64, fd, nl, 1)
-            emitted_gens = emitted_gens + 1
+   cyc i < v_len(ex):
+      push_once(st, load64(m + 72), join(st, gen_dir(st, m), load64(v_at(ex, i) + 8)))
       i = i + 1
-   syscall(57, fd)
-   say("P-SOONG EMIT OK")
-   syscall(64, 1, "modules=", 8)
-   print_u64(arena + 4736, mcnt)
-   syscall(64, 1, " vars=", 6)
-   print_u64(arena + 4736, load64(state + 8))
-   syscall(64, 1, " objs=", 6)
-   print_u64(arena + 4736, emitted_objs)
-   syscall(64, 1, " links=", 7)
-   print_u64(arena + 4736, emitted_links)
-   syscall(64, 1, " gens=", 6)
-   print_u64(arena + 4736, emitted_gens)
-   say("")
    return 0
 
-arena = syscall(222, 0, 1048576, 3, 34, 0 - 1, 0)
-if arena <= 0:
-   return 1
-
-cmdbuf = arena
-tbl = arena + 4096
-numbuf = arena + 4736
-state = arena + 4864
-mtab = arena + 402432
-
-argc = read_cmdline(cmdbuf, tbl)
-if argc < 2:
-   say("usage: proar_soong <version|parse|emit> ...")
-   syscall(215, arena, 1048576)
-   return 1
-
-cmd = load64(tbl + 8)
-sp = arena + 5040
-
-if is_cmd_version(cmd, sp) == 1:
-   say("Phoenix Soong (P-Soong) 0.2.2 (Apache-2.0, zero-GC AArch64)")
-   syscall(215, arena, 1048576)
-   return 0
-
-if set_cmd5(sp, 112, 97, 114, 115, 101) == 0 and str_eq(cmd, sp) == 1:
-   if argc < 3:
-      say("usage: proar_soong parse <Android.bp>")
-      syscall(215, arena, 1048576)
-      return 1
-   rc = parse_bp_file(load64(tbl + 16), arena)
-   if rc != 0:
-      syscall(215, arena, 1048576)
-      return rc
-   mcnt = load64(state + 0)
+# libraries named by a property; each is resolved first
+fun cc_libs(st, m, key, allowed):
+   names = strs(st, m, key)
+   got = v_new(st)
    i = 0
-   cyc i < mcnt:
-      mp = mtab + i * 2048
-      write_str(1, mp + 0)
-      syscall(64, 1, " ", 1)
-      write_str(1, mp + 48)
-      if load8(mp + 128) != 0:
-         syscall(64, 1, " srcs=[", 7)
-         write_str(1, mp + 128)
-         syscall(64, 1, "]", 1)
-      if load8(mp + 832) != 0:
-         syscall(64, 1, " cflags=[", 9)
-         write_str(1, mp + 832)
-         syscall(64, 1, "]", 1)
-      if load8(mp + 1344) != 0:
-         syscall(64, 1, " deps=[", 7)
-         write_str(1, mp + 1344)
-         syscall(64, 1, "]", 1)
-      say("")
+   cyc i < v_len(names):
+      d = dep_module(st, v_at(names, i))
+      if s_listed(allowed, load64(d)) == 0:
+         halt_at(st, v_at(names, i), "this kind of module cannot be used here", load64(d), "")
+      resolve(st, d, v_at(names, i))
+      v_push(st, got, d)
       i = i + 1
-   say("P-SOONG PARSE OK")
-   syscall(64, 1, "modules=", 8)
-   print_u64(numbuf, mcnt)
-   syscall(64, 1, " vars=", 6)
-   print_u64(numbuf, load64(state + 8))
-   say("")
-   syscall(215, arena, 1048576)
+   return got
+
+fun has_module(v, d):
+   i = 0
+   cyc i < v_len(v):
+      if v_at(v, i) == d:
+         return 1
+      i = i + 1
    return 0
 
-if set_cmd5(sp, 101, 109, 105, 116, 0) == 0 and str_eq(cmd, sp) == 1:
-   if argc < 4:
-      say("usage: proar_soong emit <Android.bp> <out.ninja>")
-      syscall(215, arena, 1048576)
-      return 1
-   rc = parse_bp_file(load64(tbl + 16), arena)
-   if rc != 0:
-      syscall(215, arena, 1048576)
-      return rc
-   rc = emit_ninja_out(load64(tbl + 24), arena)
-   syscall(215, arena, 1048576)
-   return rc
+fun add_dirs(st, m, key, base, into):
+   list = strs(st, m, key)
+   i = 0
+   cyc i < v_len(list):
+      d = load64(v_at(list, i) + 8)
+      check_rel(st, d, v_at(list, i))
+      path = join(st, base, d)
+      if path_kind(st, path) != 1:
+         halt_at(st, v_at(list, i), "include folder not found", path, "")
+      push_once(st, into, path)
+      i = i + 1
+   return 0
 
-say("proar_soong: unknown command")
-syscall(215, arena, 1048576)
-return 1
+fun gen_modules(st, m, key):
+   names = strs(st, m, key)
+   got = v_new(st)
+   i = 0
+   cyc i < v_len(names):
+      d = dep_module(st, v_at(names, i))
+      if is_gen_type(load64(d)) == 0:
+         halt_at(st, v_at(names, i), "must be a genrule", load64(d + 40), "")
+      resolve(st, d, v_at(names, i))
+      v_push(st, got, d)
+      i = i + 1
+   return got
+
+# re-exports must also be dependencies
+fun reexport(st, m, key, have):
+   names = strs(st, m, key)
+   i = 0
+   cyc i < v_len(names):
+      d = dep_module(st, v_at(names, i))
+      if has_module(have, d) == 0:
+         halt_at(st, v_at(names, i), "exported here but not a dependency", load64(d + 40), "add it to static_libs or header_libs")
+      push_all(st, load64(m + 72), load64(d + 72))
+      push_all(st, load64(m + 80), load64(d + 80))
+      i = i + 1
+   return 0
+
+fun check_flags(st, m, key, into):
+   list = strs(st, m, key)
+   i = 0
+   cyc i < v_len(list):
+      f = load64(v_at(list, i) + 8)
+      if load8(f) != 45:
+         halt_at(st, v_at(list, i), "a flag must start with '-'", f, "")
+      if s_starts(f, "-I") == 1:
+         halt_at(st, v_at(list, i), "-I is not allowed in flags", f, "use local_include_dirs or include_dirs")
+      v_push(st, into, ninja_text(st, f, v_at(list, i)))
+      i = i + 1
+   return 0
+
+fun none_of(st, m, key, why):
+   list = strs(st, m, key)
+   if v_len(list) > 0:
+      halt_at(st, v_at(list, 0), why, key, "")
+   return 0
+
+fun has_link_objects(t):
+   return s_listed("cc_binary cc_test", t)
+
+fun resolve_cc(st, m):
+   t = load64(m)
+   dir = load64(m + 48)
+   name = load64(m + 40)
+   none_of(st, m, "shared_libs", "shared libraries cannot be linked yet")
+   none_of(st, m, "system_shared_libs", "shared libraries cannot be linked yet")
+   none_of(st, m, "ldflags", "linker flags are not supported yet")
+   if n_eq(text_of(st, m, "compile_multilib", "64"), "32") == 1:
+      halt_at(st, prop(m, "compile_multilib"), "32-bit builds are not supported, by design", "", "use 64")
+   if n_eq(t, "cc_test") == 1:
+      if flag(st, m, "gtest", 1) == 1:
+         halt_at(st, m, "gtest tests need C++, which is not supported yet", name, "set gtest: false for a plain C test")
+   libs = cc_libs(st, m, "static_libs", "cc_library cc_library_static")
+   whole = cc_libs(st, m, "whole_static_libs", "cc_library cc_library_static")
+   headers = cc_libs(st, m, "header_libs", "cc_library cc_library_static cc_library_headers")
+   gen_h = gen_modules(st, m, "generated_headers")
+   gen_s = gen_modules(st, m, "generated_sources")
+   # what dependents see
+   add_dirs(st, m, "export_include_dirs", dir, load64(m + 72))
+   have = v_new(st)
+   i = 0
+   cyc i < v_len(libs):
+      v_push(st, have, v_at(libs, i))
+      i = i + 1
+   i = 0
+   cyc i < v_len(whole):
+      v_push(st, have, v_at(whole, i))
+      i = i + 1
+   i = 0
+   cyc i < v_len(headers):
+      v_push(st, have, v_at(headers, i))
+      i = i + 1
+   reexport(st, m, "export_static_lib_headers", have)
+   reexport(st, m, "export_header_lib_headers", have)
+   exp_gen = strs(st, m, "export_generated_headers")
+   i = 0
+   cyc i < v_len(exp_gen):
+      d = dep_module(st, v_at(exp_gen, i))
+      if has_module(gen_h, d) == 0:
+         halt_at(st, v_at(exp_gen, i), "exported but not in generated_headers", load64(d + 40), "")
+      push_all(st, load64(m + 72), load64(d + 72))
+      push_all(st, load64(m + 80), load64(d + 80))
+      i = i + 1
+   # what this module compiles with
+   incs = v_new(st)
+   order = v_new(st)
+   if flag(st, m, "include_build_directory", 1) == 1:
+      push_once(st, incs, dir_arg(st, dir))
+   add_dirs(st, m, "local_include_dirs", dir, incs)
+   add_dirs(st, m, "include_dirs", load64(st + 136), incs)
+   add_dirs(st, m, "export_include_dirs", dir, incs)
+   i = 0
+   cyc i < v_len(have):
+      push_all(st, incs, load64(v_at(have, i) + 72))
+      push_all(st, order, load64(v_at(have, i) + 80))
+      i = i + 1
+   i = 0
+   cyc i < v_len(gen_h):
+      push_all(st, incs, load64(v_at(gen_h, i) + 72))
+      push_all(st, order, load64(v_at(gen_h, i) + 80))
+      i = i + 1
+   flags = v_new(st)
+   i = 0
+   cyc i < v_len(incs):
+      v_push(st, flags, s_cat(st, "-I", v_at(incs, i)))
+      i = i + 1
+   check_flags(st, m, "cflags", flags)
+   check_flags(st, m, "conlyflags", flags)
+   # sources
+   items = expand_list(st, m, strs(st, m, "srcs"), strs(st, m, "exclude_srcs"), 1, 0)
+   i = 0
+   cyc i < v_len(gen_s):
+      outs = load64(v_at(gen_s, i) + 96)
+      j = 0
+      cyc j < v_len(outs):
+         v_push(st, items, mkitem(st, v_at(outs, j), v_at(gen_s, i)))
+         j = j + 1
+      i = i + 1
+   compiles = v_new(st)
+   i = 0
+   cyc i < v_len(items):
+      path = load64(v_at(items, i))
+      gen = load64(v_at(items, i) + 8)
+      if gen != 0:
+         push_once(st, order, path)
+      if s_ends(path, ".c") == 1:
+         rel = path
+         if gen != 0:
+            rel = path + 10
+         obj = s_cat(st, s_cat3(st, "out_soong/obj/", name, "/"), s_cat(st, rel, ".o"))
+         if push_once(st, load64(m + 88), obj) == 0:
+            halt_at(st, m, "source file is listed twice", path, "")
+         c = n_alloc(st, 16)
+         store64(c, obj)
+         store64(c + 8, path)
+         v_push(st, compiles, c)
+      else:
+         if s_ends(path, ".h") == 0:
+            halt_at(st, m, "this kind of source is not supported yet", path, "only C (.c) sources compile for now")
+      i = i + 1
+   edge = v_new(st)
+   v_push(st, edge, compiles)
+   v_push(st, edge, flags)
+   v_push(st, edge, order)
+   # libraries to link: direct ones and everything they need
+   closure = load64(m + 104)
+   i = 0
+   cyc i < v_len(have):
+      d = v_at(have, i)
+      if n_eq(load64(d), "cc_library_headers") == 0:
+         if i < v_len(libs) + v_len(whole):
+            if has_module(closure, d) == 0:
+               v_push(st, closure, d)
+            sub = load64(d + 104)
+            j = 0
+            cyc j < v_len(sub):
+               if has_module(closure, v_at(sub, j)) == 0:
+                  v_push(st, closure, v_at(sub, j))
+               j = j + 1
+      i = i + 1
+   store64(m + 96, edge)
+   return 0
+
+fun output_name(st, m):
+   stem = text_of(st, m, "stem", load64(m + 40))
+   stem = s_cat(st, stem, text_of(st, m, "suffix", ""))
+   if s_has(stem, 47) == 1 or load8(stem) == 0:
+      halt_at(st, m, "stem and suffix must make a plain file name", stem, "")
+   check_rel(st, stem, m)
+   return s_cat(st, "out_soong/bin/", stem)
+
+# ---------------------------------------------------------------- output
+
+fun line2(st, sb, a, b):
+   sb_str(st, sb, a)
+   sb_str(st, sb, b)
+   sb_byte(st, sb, 10)
+   return 0
+
+fun paths_after(st, sb, lead, list):
+   if v_len(list) == 0:
+      return 0
+   sb_str(st, sb, lead)
+   i = 0
+   cyc i < v_len(list):
+      sb_byte(st, sb, 32)
+      sb_str(st, sb, ninja_path(st, v_at(list, i)))
+      i = i + 1
+   return 0
+
+# the target named after the module, unless a file here has that name (ninja
+# would take the file for it); returns what 'default' should list
+fun name_target(st, sb, m, made):
+   name = load64(m + 40)
+   if path_kind(st, name) == 2:
+      n_out("note: ")
+      n_out(name)
+      n_out(" is also a file here, so it has no target of its own name\n")
+      return made
+   sb_str(st, sb, "build ")
+   sb_str(st, sb, ninja_path(st, name))
+   sb_str(st, sb, ": phony")
+   paths_after(st, sb, "", made)
+   sb_byte(st, sb, 10)
+   v = v_new(st)
+   v_push(st, v, name)
+   return v
+
+fun emit_gen(st, sb, m):
+   edge = load64(m + 104)
+   rule = s_cat(st, "gen_", n_dec(st, load64(m + 112)))
+   line2(st, sb, "\n# genrule ", load64(m + 40))
+   line2(st, sb, "rule ", rule)
+   line2(st, sb, "  command = ", v_at(edge, 0))
+   line2(st, sb, "  description = GEN ", ninja_text(st, load64(m + 40), m))
+   sb_str(st, sb, "build")
+   paths_after(st, sb, "", load64(m + 96))
+   sb_str(st, sb, ": ")
+   sb_str(st, sb, rule)
+   paths_after(st, sb, "", v_at(edge, 1))
+   paths_after(st, sb, " |", v_at(edge, 2))
+   sb_byte(st, sb, 10)
+   return name_target(st, sb, m, load64(m + 96))
+
+fun emit_cc(st, sb, m):
+   edge = load64(m + 96)
+   compiles = v_at(edge, 0)
+   flags = v_at(edge, 1)
+   order = v_at(edge, 2)
+   line2(st, sb, s_cat3(st, "\n# ", load64(m), " "), load64(m + 40))
+   all_flags = sb_new(st)
+   words(st, all_flags, flags)
+   i = 0
+   cyc i < v_len(compiles):
+      c = v_at(compiles, i)
+      sb_str(st, sb, "build ")
+      sb_str(st, sb, ninja_path(st, load64(c)))
+      sb_str(st, sb, ": cc ")
+      sb_str(st, sb, ninja_path(st, load64(c + 8)))
+      paths_after(st, sb, " ||", order)
+      sb_byte(st, sb, 10)
+      line2(st, sb, "  cflags = ", sb_cstr(all_flags))
+      i = i + 1
+   made = load64(m + 88)
+   if has_link_objects(load64(m)) == 1:
+      objs = v_copy(st, made)
+      libs = load64(m + 104)
+      i = 0
+      cyc i < v_len(libs):
+         push_all(st, objs, load64(v_at(libs, i) + 88))
+         i = i + 1
+      if v_len(objs) == 0:
+         halt_at(st, m, "nothing to link", load64(m + 40), "add srcs or static_libs")
+      target = output_name(st, m)
+      if h_get(load64(st + 160), target) != 0:
+         halt_at(st, m, "two modules write the same file", target, "give one a different stem")
+      h_set(st, load64(st + 160), target, m)
+      sb_str(st, sb, "build ")
+      sb_str(st, sb, ninja_path(st, target))
+      sb_str(st, sb, ": link")
+      paths_after(st, sb, "", objs)
+      sb_byte(st, sb, 10)
+      made = v_new(st)
+      v_push(st, made, target)
+   if v_len(made) == 0:
+      made = order
+   return name_target(st, sb, m, made)
+
+# the folder this program is in
+fun own_folder(st):
+   dir = env_get(st, "PROAR_MODULES")
+   if dir != 0:
+      if load8(dir) != 0:
+         return s_cat(st, dir, "/")
+   buf = n_alloc(st, 4096)
+   r = syscall(78, 0 - 100, "/proc/self/exe", buf, 4095)
+   if r <= 0:
+      halt_plain("cannot find my own folder; set PROAR_MODULES", "")
+   store8(buf + r, 0)
+   return dir_of(st, buf)
+
+fun find_compiler(st):
+   dir = own_folder(st)
+   path = s_cat(st, dir, "proar_cc1")
+   if path_kind(st, path) != 2:
+      path = s_cat(st, dir, "proar_cc1-arm64")
+      if path_kind(st, path) != 2:
+         halt_plain("proar_cc1 not found next to proar_soong or in PROAR_MODULES", dir)
+   if s_has(path, 32) == 1 or s_has(path, 39) == 1 or s_has(path, 36) == 1:
+      halt_plain("the compiler's path may not hold spaces, quotes or $", path)
+   return path
+
+fun env_get(st, name):
+   info = n_alloc(st, 16)
+   buf = read_file("/proc/self/environ", info)
+   if buf == 0:
+      return 0
+   n = n_len(name)
+   i = 0
+   cyc i < load64(info):
+      if s_starts(buf + i, name) == 1:
+         if load8(buf + i + n) == 61:
+            return s_dup(st, buf + i + n + 1)
+      i = i + n_len(buf + i) + 1
+   return 0
+
+# ---------------------------------------------------------------- reading the tree
+
+# files named by subdirs, optional_subdirs and build in one Android.bp
+fun queue_more(st, queue, scope, dir):
+   i = 0
+   cyc i < 3:
+      key = "subdirs"
+      if i == 1:
+         key = "optional_subdirs"
+      if i == 2:
+         key = "build"
+      var = h_get(load64(scope + 8), key)
+      if var != 0:
+         v = load64(var)
+         if load64(v) != 2:
+            halt_at(st, v, "must be a list", key, "")
+         items = load64(v + 8)
+         j = 0
+         cyc j < v_len(items):
+            queue_one(st, queue, scope, dir, v_at(items, j), i)
+            j = j + 1
+      i = i + 1
+   return 0
+
+fun queue_add(st, queue, path, scope):
+   if h_get(load64(st + 168), path) != 0:
+      return 0
+   h_set(st, load64(st + 168), path, 1)
+   q = n_alloc(st, 24)
+   store64(q, path)
+   store64(q + 8, dir_of(st, path))
+   store64(q + 16, scope)
+   v_push(st, queue, q)
+   return 0
+
+fun queue_one(st, queue, scope, dir, v, how):
+   if load64(v) != 1:
+      halt_at(st, v, "list must hold strings", "subdirs", "")
+   s = load64(v + 8)
+   check_rel(st, s, v)
+   if how != 2:
+      s = s_cat(st, s, "/Android.bp")
+   if s_has(s, 42) == 1:
+      got = glob(st, dir, s, v)
+      i = 0
+      cyc i < v_len(got):
+         queue_add(st, queue, join(st, dir, v_at(got, i)), scope)
+         i = i + 1
+      return 0
+   path = join(st, dir, s)
+   if path_kind(st, path) != 2:
+      if how == 1:
+         return 0
+      halt_at(st, v, "Android.bp file not found", path, "")
+   return queue_add(st, queue, path, scope)
+
+fun load_tree(st, first):
+   if path_kind(st, first) != 2:
+      halt_plain("cannot open", first)
+   root = dir_of(st, first)
+   store64(st + 136, root)
+   queue = v_new(st)
+   queue_add(st, queue, first, scope_make(st, 0))
+   i = 0
+   cyc i < v_len(queue):
+      q = v_at(queue, i)
+      scope = load64(q + 16)
+      if i > 0:
+         scope = scope_make(st, scope)
+      parse_file(st, load64(q), load64(q + 8), scope)
+      queue_more(st, queue, scope, load64(q + 8))
+      i = i + 1
+   return 0
+
+# defaults, variants and property checks for every module, then dependencies
+fun check_all(st):
+   mods = load64(st + 40)
+   i = 0
+   cyc i < v_len(mods):
+      m = v_at(mods, i)
+      t = load64(m)
+      known = is_cc_type(t) == 1 or is_gen_type(t) == 1 or n_eq(t, "filegroup") == 1
+      if known == 0:
+         if s_ends(t, "_defaults") == 0 and is_no_output(t) == 0:
+            if n_eq(t, "cc_library_shared") == 1:
+               halt_at(st, m, "shared libraries are not supported yet", load64(m + 40), "use cc_library_static")
+            halt_at(st, m, "module type is not supported yet", t, "")
+      store64(m + 120, 1)
+      if known == 1:
+         finalize(st, m)
+         if load64(m + 120) == 1:
+            check_props(st, m, load64(m + 64))
+      i = i + 1
+   i = 0
+   cyc i < v_len(mods):
+      m = v_at(mods, i)
+      t = load64(m)
+      if is_cc_type(t) == 1 or is_gen_type(t) == 1:
+         if load64(m + 120) == 1:
+            resolve(st, m, m)
+      if n_eq(t, "filegroup") == 1 and load64(m + 120) == 1:
+         expand_list(st, m, strs(st, m, "srcs"), strs(st, m, "exclude_srcs"), 1, 0)
+      i = i + 1
+   return 0
+
+fun build_text(st):
+   cc = find_compiler(st)
+   sb = sb_new(st)
+   line2(st, sb, "# written by proar_soong; static libraries link all their objects", "")
+   line2(st, sb, "proar_cc1 = ", cc)
+   line2(st, sb, "rule cc", "")
+   line2(st, sb, "  command = $proar_cc1 -c -MD -MF $out.d $cflags -o $out $in", "")
+   line2(st, sb, "  depfile = $out.d", "")
+   line2(st, sb, "  deps = gcc", "")
+   line2(st, sb, "  description = CC $out", "")
+   line2(st, sb, "rule link", "")
+   line2(st, sb, "  command = $proar_cc1 -o $out @$out.rsp", "")
+   line2(st, sb, "  rspfile = $out.rsp", "")
+   line2(st, sb, "  rspfile_content = $in", "")
+   line2(st, sb, "  description = LINK $out", "")
+   mods = load64(st + 40)
+   defaults = v_new(st)
+   i = 0
+   cyc i < v_len(mods):
+      m = v_at(mods, i)
+      t = load64(m)
+      if load64(m + 120) == 1:
+         if is_gen_type(t) == 1:
+            push_all(st, defaults, emit_gen(st, sb, m))
+         if is_cc_type(t) == 1:
+            got = emit_cc(st, sb, m)
+            if n_eq(t, "cc_library_headers") == 0:
+               if v_len(load64(m + 88)) > 0:
+                  push_all(st, defaults, got)
+      i = i + 1
+   if v_len(defaults) > 0:
+      sb_str(st, sb, "\ndefault")
+      paths_after(st, sb, "", defaults)
+      sb_byte(st, sb, 10)
+   return sb
+
+fun usage():
+   n_err("usage: proar_soong version\n")
+   n_err("       proar_soong parse Android.bp\n")
+   n_err("       proar_soong emit Android.bp out.ninja\n")
+   return 2
+
+fun arg(st, i):
+   return load64(load64(st + 24) + i * 8)
+
+fun run(st, argc):
+   if argc < 2:
+      return usage()
+   cmd = arg(st, 1)
+   if n_eq(cmd, "version") == 1 or n_eq(cmd, "--version") == 1:
+      n_out("proar_soong 3.0 (Apache-2.0)\n")
+      return 0
+   emit = n_eq(cmd, "emit")
+   if emit == 0 and n_eq(cmd, "parse") == 0:
+      return usage()
+   if argc != 3 + emit:
+      return usage()
+   if emit == 1:
+      target = arg(st, 3)
+      if s_ends(target, ".bp") == 1 or n_eq(target, arg(st, 2)) == 1:
+         halt_plain("refusing to write over a blueprint file", target)
+   load_tree(st, arg(st, 2))
+   check_all(st)
+   mods = load64(st + 40)
+   i = 0
+   cyc i < v_len(mods):
+      m = v_at(mods, i)
+      t = load64(m)
+      if n_eq(t, "cc_library") == 1 and load64(m + 120) == 1:
+         n_out("note: cc_library ")
+         n_out(load64(m + 40))
+         n_out(": only the static library is built\n")
+      if emit == 0 and is_no_output(t) == 0:
+         n_out(t)
+         n_out(" ")
+         n_out(load64(m + 40))
+         if load64(m + 120) == 0:
+            n_out(" (disabled)")
+         n_out("\n")
+      i = i + 1
+   if emit == 0:
+      n_out("modules=")
+      n_putnum(st, v_len(mods))
+      n_out("\n")
+      return 0
+   sb = build_text(st)
+   target = arg(st, 3)
+   part = s_cat(st, target, ".part")
+   make_parents(st, target)
+   if write_file(part, sb_cstr(sb), sb_len(sb)) != 0:
+      halt_plain("cannot write", part)
+   if syscall(38, 0 - 100, part, 0 - 100, target) != 0:
+      halt_plain("cannot rename into place", target)
+   n_out("wrote ")
+   n_out(target)
+   n_out("\n")
+   return 0
+
+fun main_entry():
+   st = n_map(4096)
+   store64(st + 128, n_alloc(st, 256))
+   store64(st + 40, v_new(st))
+   store64(st + 48, h_new(st, 4096))
+   store64(st + 160, h_new(st, 256))
+   store64(st + 168, h_new(st, 256))
+   info = n_alloc(st, 16)
+   buf = read_file("/proc/self/cmdline", info)
+   if buf == 0:
+      halt_plain("cannot read my command line", "")
+   argv = v_new(st)
+   i = 0
+   cyc i < load64(info):
+      v_push(st, argv, s_dup(st, buf + i))
+      i = i + n_len(buf + i) + 1
+   store64(st + 24, load64(argv))
+   syscall(94, run(st, v_len(argv)))
+   return 0
+
+main_entry()
+return 0
