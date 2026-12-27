@@ -1,0 +1,1011 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
+# proar_unpack: checks and unpacks source archives, in pure Inquisition.
+#
+#   proar_unpack sha256 FILE        prints "HASH  FILE"
+#   proar_unpack extract FILE DIR   unpacks a .zip, .tar.gz or .tar into the
+#                                   new folder DIR
+#
+# Nothing outside DIR is written: a path with .. or a leading / stops the run,
+# and links are written as plain files. Every CRC and length is checked.
+
+fun slen(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
+
+fun same(a, b):
+   i = 0
+   cyc load8(a + i) == load8(b + i):
+      if load8(a + i) == 0:
+         return 1
+      i = i + 1
+   return 0
+
+fun err(s):
+   syscall(64, 2, s, slen(s))
+   return 0
+
+fun halt(why, detail):
+   err("proar_unpack halt! ")
+   err(why)
+   err(detail)
+   err("\n")
+   syscall(94, 1)
+   return 0
+
+fun alloc(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if p < 0:
+      halt("out of memory", "")
+   return p
+
+fun mcopy(d, s, n):
+   i = 0
+   cyc i + 8 <= n:
+      store64(d + i, load64(s + i))
+      i = i + 8
+   cyc i < n:
+      store8(d + i, load8(s + i))
+      i = i + 1
+   return 0
+
+fun cat(a, b, c):
+   na = slen(a)
+   nb = slen(b)
+   nc = slen(c)
+   if na + nb + nc > 8000:
+      halt("a path is too long", "")
+   out = alloc(8192)
+   mcopy(out, a, na)
+   mcopy(out + na, b, nb)
+   mcopy(out + na + nb, c, nc)
+   return out
+
+fun u16(p):
+   return load8(p) | (load8(p + 1) << 8)
+
+fun u32(p):
+   return u16(p) | (u16(p + 2) << 16)
+
+fun write_all(fd, p, n):
+   done = 0
+   cyc done < n:
+      r = syscall(64, fd, p + done, n - done)
+      if r <= 0:
+         halt("cannot write; check free space", "")
+      done = done + r
+   return 0
+
+# the whole file mapped read-only; its size goes to sizep
+fun map_file(path, sizep):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      halt("cannot open ", path)
+   size = syscall(62, fd, 0, 2)
+   if size < 0:
+      halt("cannot read the size of ", path)
+   store64(sizep, size)
+   if size == 0:
+      syscall(57, fd)
+      return alloc(4096)
+   p = syscall(222, 0, size, 1, 2, fd, 0)
+   if p < 0:
+      halt("cannot map ", path)
+   syscall(57, fd)
+   return p
+
+# ---------------------------------------------------------------- SHA-256
+# s: 0..56 state, 64 bytes buffered at 160, 128 fill, 136 total, 256 schedule, 768 constants
+fun sha_constants(k):
+   store64(k + 0, 1116352408)
+   store64(k + 8, 1899447441)
+   store64(k + 16, 3049323471)
+   store64(k + 24, 3921009573)
+   store64(k + 32, 961987163)
+   store64(k + 40, 1508970993)
+   store64(k + 48, 2453635748)
+   store64(k + 56, 2870763221)
+   store64(k + 64, 3624381080)
+   store64(k + 72, 310598401)
+   store64(k + 80, 607225278)
+   store64(k + 88, 1426881987)
+   store64(k + 96, 1925078388)
+   store64(k + 104, 2162078206)
+   store64(k + 112, 2614888103)
+   store64(k + 120, 3248222580)
+   store64(k + 128, 3835390401)
+   store64(k + 136, 4022224774)
+   store64(k + 144, 264347078)
+   store64(k + 152, 604807628)
+   store64(k + 160, 770255983)
+   store64(k + 168, 1249150122)
+   store64(k + 176, 1555081692)
+   store64(k + 184, 1996064986)
+   store64(k + 192, 2554220882)
+   store64(k + 200, 2821834349)
+   store64(k + 208, 2952996808)
+   store64(k + 216, 3210313671)
+   store64(k + 224, 3336571891)
+   store64(k + 232, 3584528711)
+   store64(k + 240, 113926993)
+   store64(k + 248, 338241895)
+   store64(k + 256, 666307205)
+   store64(k + 264, 773529912)
+   store64(k + 272, 1294757372)
+   store64(k + 280, 1396182291)
+   store64(k + 288, 1695183700)
+   store64(k + 296, 1986661051)
+   store64(k + 304, 2177026350)
+   store64(k + 312, 2456956037)
+   store64(k + 320, 2730485921)
+   store64(k + 328, 2820302411)
+   store64(k + 336, 3259730800)
+   store64(k + 344, 3345764771)
+   store64(k + 352, 3516065817)
+   store64(k + 360, 3600352804)
+   store64(k + 368, 4094571909)
+   store64(k + 376, 275423344)
+   store64(k + 384, 430227734)
+   store64(k + 392, 506948616)
+   store64(k + 400, 659060556)
+   store64(k + 408, 883997877)
+   store64(k + 416, 958139571)
+   store64(k + 424, 1322822218)
+   store64(k + 432, 1537002063)
+   store64(k + 440, 1747873779)
+   store64(k + 448, 1955562222)
+   store64(k + 456, 2024104815)
+   store64(k + 464, 2227730452)
+   store64(k + 472, 2361852424)
+   store64(k + 480, 2428436474)
+   store64(k + 488, 2756734187)
+   store64(k + 496, 3204031479)
+   store64(k + 504, 3329325298)
+   return 0
+
+fun sha_init(s):
+   store64(s, 1779033703)
+   store64(s + 8, 3144134277)
+   store64(s + 16, 1013904242)
+   store64(s + 24, 2773480762)
+   store64(s + 32, 1359893119)
+   store64(s + 40, 2600822924)
+   store64(s + 48, 528734635)
+   store64(s + 56, 1541459225)
+   store64(s + 128, 0)
+   store64(s + 136, 0)
+   sha_constants(s + 768)
+   return 0
+
+fun sha_block(s, p):
+   w = s + 256
+   i = 0
+   cyc i < 16:
+      q = p + i * 4
+      store64(w + i * 8, (load8(q) << 24) | (load8(q + 1) << 16) | (load8(q + 2) << 8) | load8(q + 3))
+      i = i + 1
+   cyc i < 64:
+      x = load64(w + (i - 15) * 8)
+      y = load64(w + (i - 2) * 8)
+      u = x | (x << 32)
+      v = y | (y << 32)
+      t = load64(w + (i - 16) * 8) + ((u >> 7) ^ (u >> 18) ^ (x >> 3))
+      t = t + load64(w + (i - 7) * 8) + ((v >> 17) ^ (v >> 19) ^ (y >> 10))
+      store64(w + i * 8, t & 4294967295)
+      i = i + 1
+   a = load64(s)
+   b = load64(s + 8)
+   c = load64(s + 16)
+   d = load64(s + 24)
+   e = load64(s + 32)
+   f = load64(s + 40)
+   g = load64(s + 48)
+   h = load64(s + 56)
+   i = 0
+   cyc i < 64:
+      x = e | (e << 32)
+      t1 = h + ((x >> 6) ^ (x >> 11) ^ (x >> 25)) + (g ^ (e & (f ^ g))) + load64(s + 768 + i * 8) + load64(w + i * 8)
+      y = a | (a << 32)
+      t2 = ((y >> 2) ^ (y >> 13) ^ (y >> 22)) + ((a & b) ^ (c & (a ^ b)))
+      h = g
+      g = f
+      f = e
+      e = (d + t1) & 4294967295
+      d = c
+      c = b
+      b = a
+      a = (t1 + t2) & 4294967295
+      i = i + 1
+   store64(s, (load64(s) + a) & 4294967295)
+   store64(s + 8, (load64(s + 8) + b) & 4294967295)
+   store64(s + 16, (load64(s + 16) + c) & 4294967295)
+   store64(s + 24, (load64(s + 24) + d) & 4294967295)
+   store64(s + 32, (load64(s + 32) + e) & 4294967295)
+   store64(s + 40, (load64(s + 40) + f) & 4294967295)
+   store64(s + 48, (load64(s + 48) + g) & 4294967295)
+   store64(s + 56, (load64(s + 56) + h) & 4294967295)
+   return 0
+
+# hex SHA-256 of n bytes at p, 64 characters and a NUL at out
+fun sha_hex(p, n, out):
+   s = alloc(4096)
+   sha_init(s)
+   done = 0
+   cyc done + 64 <= n:
+      sha_block(s, p + done)
+      done = done + 64
+   tail = alloc(4096)
+   rest = n - done
+   mcopy(tail, p + done, rest)
+   store8(tail + rest, 128)
+   end = 64
+   if rest >= 56:
+      end = 128
+   bits = n * 8
+   i = 0
+   cyc i < 8:
+      store8(tail + end - 8 + i, (bits >> (56 - 8 * i)) & 255)
+      i = i + 1
+   sha_block(s, tail)
+   if end == 128:
+      sha_block(s, tail + 64)
+   hex = "0123456789abcdef"
+   i = 0
+   cyc i < 32:
+      v = load64(s + (i / 4) * 8)
+      byte = (v >> (24 - 8 * (i & 3))) & 255
+      store8(out + i * 2, load8(hex + (byte >> 4)))
+      store8(out + i * 2 + 1, load8(hex + (byte & 15)))
+      i = i + 1
+   store8(out + 64, 0)
+   return 0
+
+# ---------------------------------------------------------------- inflate
+# z: 0 input, 8 input size, 16 input position, 24 bit buffer, 32 bit count,
+# 40 window, 48 window fill, 56 written up to, 64 total out, 72 output file,
+# 80 crc, 88 crc table, 96 code tables
+fun z_new():
+   z = alloc(4096)
+   store64(z + 40, alloc(131072))
+   t = alloc(4096)
+   i = 0
+   cyc i < 256:
+      c = i
+      k = 0
+      cyc k < 8:
+         if (c & 1) == 1:
+            c = (c >> 1) ^ 3988292384
+         else:
+            c = c >> 1
+         k = k + 1
+      store64(t + i * 8, c)
+      i = i + 1
+   store64(z + 88, t)
+   # length and distance bases and extra bits
+   h = alloc(65536)
+   base = 3
+   i = 0
+   cyc i < 29:
+      extra = 0
+      if i >= 8 and i < 28:
+         extra = i / 4 - 1
+      if i == 28:
+         base = 258
+      store64(h + i * 8, base)
+      store64(h + 256 + i * 8, extra)
+      base = base + (1 << extra)
+      i = i + 1
+   base = 1
+   i = 0
+   cyc i < 30:
+      extra = 0
+      if i >= 4:
+         extra = i / 2 - 1
+      store64(h + 512 + i * 8, base)
+      store64(h + 768 + i * 8, extra)
+      base = base + (1 << extra)
+      i = i + 1
+   store64(z + 96, h)
+   return z
+
+fun bits(z, n):
+   buf = load64(z + 24)
+   cnt = load64(z + 32)
+   cyc cnt < n:
+      at = load64(z + 16)
+      if at >= load64(z + 8):
+         halt("the compressed data ends too early", "")
+      buf = buf | (load8(load64(z) + at) << cnt)
+      store64(z + 16, at + 1)
+      cnt = cnt + 8
+   v = buf & ((1 << n) - 1)
+   store64(z + 24, buf >> n)
+   store64(z + 32, cnt - n)
+   return v
+
+fun flush(z, keep):
+   w = load64(z + 40)
+   from = load64(z + 56)
+   to = load64(z + 48)
+   n = to - from
+   if n > 0:
+      write_all(load64(z + 72), w + from, n)
+      c = load64(z + 80)
+      t = load64(z + 88)
+      i = from
+      cyc i < to:
+         c = load64(t + ((c ^ load8(w + i)) & 255) * 8) ^ (c >> 8)
+         i = i + 1
+      store64(z + 80, c)
+   store64(z + 56, to)
+   if keep == 1 and to > 32768:
+      mcopy(w, w + to - 32768, 32768)
+      store64(z + 48, 32768)
+      store64(z + 56, 32768)
+   return 0
+
+fun put(z, b):
+   at = load64(z + 48)
+   store8(load64(z + 40) + at, b)
+   store64(z + 48, at + 1)
+   total = load64(z + 64) + 1
+   store64(z + 64, total)
+   if total > 4294967295:
+      halt("the unpacked data is over 4 GB", "")
+   if at + 1 >= 98304:
+      flush(z, 1)
+   return 0
+
+# a canonical Huffman table: counts per length at t, symbols from t+128
+fun huff_build(t, lengths, n):
+   i = 0
+   cyc i < 16:
+      store64(t + i * 8, 0)
+      i = i + 1
+   i = 0
+   cyc i < n:
+      l = load8(lengths + i)
+      store64(t + l * 8, load64(t + l * 8) + 1)
+      i = i + 1
+   left = 1
+   l = 1
+   cyc l < 16:
+      left = left * 2 - load64(t + l * 8)
+      if left < 0:
+         halt("bad compressed data (code lengths)", "")
+      l = l + 1
+   offs = alloc(4096)
+   l = 1
+   cyc l < 15:
+      store64(offs + (l + 1) * 8, load64(offs + l * 8) + load64(t + l * 8))
+      l = l + 1
+   i = 0
+   cyc i < n:
+      l = load8(lengths + i)
+      if l != 0:
+         at = load64(offs + l * 8)
+         store64(t + 128 + at * 8, i)
+         store64(offs + l * 8, at + 1)
+      i = i + 1
+   syscall(215, offs, 4096)
+   return 0
+
+fun huff_decode(z, t):
+   code = 0
+   first = 0
+   index = 0
+   l = 1
+   cyc l < 16:
+      code = code | bits(z, 1)
+      count = load64(t + l * 8)
+      if code - first < count:
+         return load64(t + 128 + (index + code - first) * 8)
+      index = index + count
+      first = (first + count) * 2
+      code = code * 2
+      l = l + 1
+   halt("bad compressed data (code)", "")
+   return 0
+
+fun codes(z, lit, dist):
+   h = load64(z + 96)
+   more = 1
+   cyc more == 1:
+      s = huff_decode(z, lit)
+      if s < 256:
+         put(z, s)
+      if s == 256:
+         more = 0
+      if s > 256:
+         s = s - 257
+         if s >= 29:
+            halt("bad compressed data (length)", "")
+         length = load64(h + s * 8) + bits(z, load64(h + 256 + s * 8))
+         d = huff_decode(z, dist)
+         if d >= 30:
+            halt("bad compressed data (distance)", "")
+         back = load64(h + 512 + d * 8) + bits(z, load64(h + 768 + d * 8))
+         if back > load64(z + 64):
+            halt("bad compressed data (distance too far)", "")
+         cyc length > 0:
+            put(z, load8(load64(z + 40) + load64(z + 48) - back))
+            length = length - 1
+   return 0
+
+# the order the code lengths of a dynamic block come in (RFC 1951)
+fun order(i):
+   if i == 0:
+      return 16
+   if i == 1:
+      return 17
+   if i == 2:
+      return 18
+   if i == 3:
+      return 0
+   if i == 4:
+      return 8
+   if i == 5:
+      return 7
+   if i == 6:
+      return 9
+   if i == 7:
+      return 6
+   if i == 8:
+      return 10
+   if i == 9:
+      return 5
+   if i == 10:
+      return 11
+   if i == 11:
+      return 4
+   if i == 12:
+      return 12
+   if i == 13:
+      return 3
+   if i == 14:
+      return 13
+   if i == 15:
+      return 2
+   if i == 16:
+      return 14
+   if i == 17:
+      return 1
+   return 15
+
+fun fixed_block(z, lit, dist, lengths):
+   i = 0
+   cyc i < 288:
+      l = 8
+      if i >= 144 and i < 256:
+         l = 9
+      if i >= 256 and i < 280:
+         l = 7
+      store8(lengths + i, l)
+      i = i + 1
+   huff_build(lit, lengths, 288)
+   i = 0
+   cyc i < 30:
+      store8(lengths + i, 5)
+      i = i + 1
+   huff_build(dist, lengths, 30)
+   codes(z, lit, dist)
+   return 0
+
+fun dynamic_block(z, lit, dist, lengths):
+   nlit = bits(z, 5) + 257
+   ndist = bits(z, 5) + 1
+   ncode = bits(z, 4) + 4
+   if nlit > 286 or ndist > 30:
+      halt("bad compressed data (table sizes)", "")
+   i = 0
+   cyc i < 19:
+      store8(lengths + i, 0)
+      i = i + 1
+   i = 0
+   cyc i < ncode:
+      store8(lengths + order(i), bits(z, 3))
+      i = i + 1
+   huff_build(lit, lengths, 19)
+   total = nlit + ndist
+   i = 0
+   cyc i < total:
+      s = huff_decode(z, lit)
+      if s < 16:
+         store8(lengths + i, s)
+         i = i + 1
+      else:
+         value = 0
+         times = 0
+         if s == 16:
+            if i == 0:
+               halt("bad compressed data (repeat)", "")
+            value = load8(lengths + i - 1)
+            times = 3 + bits(z, 2)
+         if s == 17:
+            times = 3 + bits(z, 3)
+         if s == 18:
+            times = 11 + bits(z, 7)
+         if i + times > total:
+            halt("bad compressed data (too many lengths)", "")
+         cyc times > 0:
+            store8(lengths + i, value)
+            i = i + 1
+            times = times - 1
+   if load8(lengths + 256) == 0:
+      halt("bad compressed data (no end code)", "")
+   huff_build(dist, lengths + nlit, ndist)
+   huff_build(lit, lengths, nlit)
+   codes(z, lit, dist)
+   return 0
+
+# inflate size bytes at p into fd; returns the input bytes used and leaves
+# the CRC at z+80 and the output length at z+64
+fun inflate(z, p, size, fd):
+   store64(z, p)
+   store64(z + 8, size)
+   store64(z + 16, 0)
+   store64(z + 24, 0)
+   store64(z + 32, 0)
+   store64(z + 48, 0)
+   store64(z + 56, 0)
+   store64(z + 64, 0)
+   store64(z + 72, fd)
+   store64(z + 80, 4294967295)
+   lit = alloc(8192)
+   dist = alloc(8192)
+   lengths = alloc(4096)
+   last = 0
+   cyc last == 0:
+      last = bits(z, 1)
+      kind = bits(z, 2)
+      if kind == 3:
+         halt("bad compressed data (block type)", "")
+      if kind == 0:
+         store64(z + 24, 0)
+         store64(z + 32, 0)
+         n = bits(z, 16)
+         if (n ^ 65535) != bits(z, 16):
+            halt("bad compressed data (stored length)", "")
+         cyc n > 0:
+            put(z, bits(z, 8))
+            n = n - 1
+      if kind == 1:
+         fixed_block(z, lit, dist, lengths)
+      if kind == 2:
+         dynamic_block(z, lit, dist, lengths)
+   flush(z, 0)
+   store64(z + 80, load64(z + 80) ^ 4294967295)
+   syscall(215, lit, 8192)
+   syscall(215, dist, 8192)
+   syscall(215, lengths, 4096)
+   return load64(z + 16)
+
+# ---------------------------------------------------------------- writing
+# stop unless name stays inside the folder
+fun check_name(name):
+   n = slen(name)
+   if n == 0 or n > 4000:
+      halt("a path in the archive is empty or too long", "")
+   if load8(name) == 47:
+      halt("a path in the archive starts with /: ", name)
+   i = 0
+   cyc i < n:
+      if load8(name + i) == 92:
+         halt("a path in the archive holds a backslash: ", name)
+      start = 0
+      if i == 0:
+         start = 1
+      else:
+         if load8(name + i - 1) == 47:
+            start = 1
+      if start == 1:
+         if load8(name + i) == 46:
+            if load8(name + i + 1) == 46:
+               if load8(name + i + 2) == 47 or load8(name + i + 2) == 0:
+                  halt("a path in the archive leaves its folder: ", name)
+      i = i + 1
+   return 0
+
+# make every folder above dir/name (and dir/name itself when whole is 1)
+fun make_dirs(dir, name, whole):
+   path = cat(dir, "/", name)
+   i = slen(dir) + 1
+   n = slen(path)
+   cyc i < n:
+      if load8(path + i) == 47:
+         store8(path + i, 0)
+         syscall(34, 0 - 100, path, 493)
+         store8(path + i, 47)
+      i = i + 1
+   if whole == 1:
+      syscall(34, 0 - 100, path, 493)
+   return path
+
+fun create_in(dir, name, mode):
+   path = make_dirs(dir, name, 0)
+   fd = syscall(56, 0 - 100, path, 193, mode)
+   syscall(215, path, 8192)
+   if fd < 0:
+      halt("cannot create (the archive may name it twice): ", name)
+   return fd
+
+# ---------------------------------------------------------------- zip
+fun unzip(p, size, dir):
+   z = z_new()
+   e = 0 - 1
+   i = size - 22
+   cyc i >= 0 and e < 0:
+      if u32(p + i) == 101010256:
+         if i + 22 + u16(p + i + 20) == size:
+            e = i
+      i = i - 1
+      if size - i > 65600:
+         i = 0 - 1
+   if e < 0:
+      halt("not a zip file (no central directory)", "")
+   count = u16(p + e + 10)
+   q = u32(p + e + 16)
+   if count == 65535 or q == 4294967295:
+      halt("zip64 archives are not supported yet", "")
+   k = 0
+   cyc k < count:
+      if q + 46 > size:
+         halt("the zip central directory is damaged", "")
+      if u32(p + q) != 33639248:
+         halt("the zip central directory is damaged", "")
+      made = u16(p + q + 4)
+      flags = u16(p + q + 8)
+      method = u16(p + q + 10)
+      crc = u32(p + q + 16)
+      csize = u32(p + q + 20)
+      usize = u32(p + q + 24)
+      nlen = u16(p + q + 28)
+      attrs = u32(p + q + 38)
+      local = u32(p + q + 42)
+      if (flags & 1) == 1:
+         halt("the zip is encrypted", "")
+      if local + 30 > size:
+         halt("the zip has a damaged entry", "")
+      if u32(p + local) != 67324752:
+         halt("the zip has a damaged entry", "")
+      data = local + 30 + u16(p + local + 26) + u16(p + local + 28)
+      if data + csize > size or q + 46 + nlen > size:
+         halt("the zip is shorter than it says", "")
+      name = alloc(8192)
+      if nlen > 4000:
+         halt("a path in the archive is too long", "")
+      mcopy(name, p + q + 46, nlen)
+      check_name(name)
+      unix = 0
+      if (made >> 8) == 3:
+         unix = attrs >> 16
+      if load8(name + nlen - 1) == 47:
+         syscall(215, make_dirs(dir, name, 1), 8192)
+      else:
+         perm = 420
+         if (unix & 73) != 0 and (unix & 61440) != 40960:
+            perm = 493
+         fd = create_in(dir, name, perm)
+         if method == 0:
+            if csize != usize:
+               halt("a stored entry has the wrong size: ", name)
+            write_all(fd, p + data, csize)
+            c = 4294967295
+            t = load64(z + 88)
+            j = 0
+            cyc j < csize:
+               c = load64(t + ((c ^ load8(p + data + j)) & 255) * 8) ^ (c >> 8)
+               j = j + 1
+            if (c ^ 4294967295) != crc:
+               halt("checksum mismatch in ", name)
+         else:
+            if method != 8:
+               halt("unsupported compression in the zip: ", name)
+            inflate(z, p + data, csize, fd)
+            if load64(z + 80) != crc or load64(z + 64) != usize:
+               halt("checksum mismatch in ", name)
+         syscall(57, fd)
+      syscall(215, name, 8192)
+      q = q + 46 + nlen + u16(p + q + 30) + u16(p + q + 32)
+      k = k + 1
+   return count
+
+# ---------------------------------------------------------------- tar
+fun octal(p, n):
+   if (load8(p) & 128) != 0:
+      halt("tar entries over 8 GB are not supported", "")
+   v = 0
+   i = 0
+   cyc i < n:
+      c = load8(p + i)
+      if c >= 48 and c <= 55:
+         v = v * 8 + c - 48
+      i = i + 1
+   return v
+
+fun field(p, n):
+   out = alloc(8192)
+   i = 0
+   more = 1
+   cyc more == 1:
+      more = 0
+      if i < n:
+         if load8(p + i) != 0:
+            store8(out + i, load8(p + i))
+            i = i + 1
+            more = 1
+   return out
+
+fun digit_at(p, i, n):
+   if i >= n:
+      return 0
+   c = load8(p + i)
+   if c < 48 or c > 57:
+      return 0
+   return 1
+
+# 1 when the bytes at p+i, below p+n, are key followed by =
+fun key_at(p, i, n, key):
+   k = 0
+   cyc load8(key + k) != 0:
+      if i + k >= n:
+         return 0
+      if load8(p + i + k) != load8(key + k):
+         return 0
+      k = k + 1
+   if i + k >= n:
+      return 0
+   if load8(p + i + k) != 61:
+      return 0
+   return 1
+
+# the value of key in the pax records at p, or 0
+fun pax_value(p, n, key):
+   at = 0
+   cyc at < n:
+      len = 0
+      i = at
+      cyc digit_at(p, i, n) == 1:
+         len = len * 10 + load8(p + i) - 48
+         if len > n:
+            halt("the tar has a damaged extended header", "")
+         i = i + 1
+      if len <= 0 or at + len > n:
+         halt("the tar has a damaged extended header", "")
+      i = i + 1
+      if key_at(p, i, at + len, key) == 1:
+         v = i + slen(key) + 1
+         m = at + len - 1 - v
+         if m < 0 or m > 4000:
+            halt("a path in the archive is too long", "")
+         out = alloc(8192)
+         mcopy(out, p + v, m)
+         return out
+      at = at + len
+   return 0
+
+fun untar(p, size, dir):
+   pos = 0
+   done = 0
+   longname = 0
+   longlink = 0
+   files = 0
+   cyc done == 0:
+      if pos + 512 > size:
+         halt("the tar ends too early", "")
+      h = p + pos
+      sum = 0
+      zeros = 1
+      i = 0
+      cyc i < 512:
+         c = load8(h + i)
+         if c != 0:
+            zeros = 0
+         if i >= 148 and i < 156:
+            c = 32
+         sum = sum + c
+         i = i + 1
+      if zeros == 1:
+         done = 1
+      else:
+         if sum != octal(h + 148, 8):
+            halt("a tar header is damaged", "")
+         kind = load8(h + 156)
+         n = octal(h + 124, 12)
+         data = pos + 512
+         if data + n > size:
+            halt("the tar ends too early", "")
+         pos = data + ((n + 511) / 512) * 512
+         entry = 1
+         # pax extended header
+         if kind == 120:
+            v = pax_value(p + data, n, "path")
+            if v != 0:
+               longname = v
+            v = pax_value(p + data, n, "linkpath")
+            if v != 0:
+               longlink = v
+            if pax_value(p + data, n, "size") != 0:
+               halt("tar entries over 8 GB are not supported", "")
+            entry = 0
+         # pax global header (git archive writes the commit id there)
+         if kind == 103:
+            entry = 0
+         # GNU long name and long link
+         if kind == 76:
+            if n > 4000:
+               halt("a path in the archive is too long", "")
+            longname = field(p + data, n)
+            entry = 0
+         if kind == 75:
+            if n > 4000:
+               halt("a path in the archive is too long", "")
+            longlink = field(p + data, n)
+            entry = 0
+         if entry == 1:
+            name = longname
+            if name == 0:
+               name = field(h, 100)
+               if load8(h + 257) == 117 and load8(h + 345) != 0:
+                  prefix = field(h + 345, 155)
+                  full = cat(prefix, "/", name)
+                  syscall(215, name, 8192)
+                  syscall(215, prefix, 8192)
+                  name = full
+            check_name(name)
+            mode = octal(h + 100, 8)
+            if kind == 53:
+               syscall(215, make_dirs(dir, name, 1), 8192)
+            else:
+               if kind == 48 or kind == 0 or kind == 55:
+                  perm = 420
+                  if (mode & 73) != 0:
+                     perm = 493
+                  fd = create_in(dir, name, perm)
+                  write_all(fd, p + data, n)
+                  syscall(57, fd)
+                  files = files + 1
+               else:
+                  if kind == 50:
+                     target = longlink
+                     if target == 0:
+                        target = field(h + 157, 100)
+                     fd = create_in(dir, name, 420)
+                     write_all(fd, target, slen(target))
+                     syscall(57, fd)
+                     if longlink == 0:
+                        syscall(215, target, 8192)
+                     files = files + 1
+                  else:
+                     halt("the tar holds an entry that is not a file, folder or symbolic link: ", name)
+            syscall(215, name, 8192)
+            if longlink != 0:
+               syscall(215, longlink, 8192)
+            longname = 0
+            longlink = 0
+   return files
+
+# ---------------------------------------------------------------- gzip
+fun skip_text(p, at, size):
+   more = 1
+   cyc more == 1:
+      if at >= size:
+         halt("the gzip data ends too early", "")
+      if load8(p + at) == 0:
+         more = 0
+      at = at + 1
+   return at
+
+# unpack every gzip member of p into the file tar
+fun gunzip(p, size, tar):
+   z = z_new()
+   fd = syscall(56, 0 - 100, tar, 193, 384)
+   if fd < 0:
+      halt("cannot create ", tar)
+   at = 0
+   more = 1
+   cyc more == 1:
+      if at + 18 > size:
+         halt("the gzip data ends too early", "")
+      if load8(p + at) != 31 or load8(p + at + 1) != 139 or load8(p + at + 2) != 8:
+         halt("not a gzip stream", "")
+      flags = load8(p + at + 3)
+      q = at + 10
+      if (flags & 4) != 0:
+         q = q + 2 + u16(p + q)
+         if q >= size:
+            halt("the gzip data ends too early", "")
+      if (flags & 8) != 0:
+         q = skip_text(p, q, size)
+      if (flags & 16) != 0:
+         q = skip_text(p, q, size)
+      if (flags & 2) != 0:
+         q = q + 2
+      if q >= size:
+         halt("the gzip data ends too early", "")
+      q = q + inflate(z, p + q, size - q, fd)
+      if q + 8 > size:
+         halt("the gzip data ends too early", "")
+      if u32(p + q) != load64(z + 80) or u32(p + q + 4) != (load64(z + 64) & 4294967295):
+         halt("gzip checksum mismatch", "")
+      at = q + 8
+      more = 0
+      if at + 2 <= size:
+         if load8(p + at) == 31 and load8(p + at + 1) == 139:
+            more = 1
+   cyc at < size:
+      if load8(p + at) != 0:
+         halt("unexpected data after the gzip stream", "")
+      at = at + 1
+   syscall(57, fd)
+   return 0
+
+fun extract(file, dir):
+   sizep = alloc(4096)
+   p = map_file(file, sizep)
+   size = load64(sizep)
+   if size < 22:
+      halt("too small to be an archive: ", file)
+   if syscall(34, 0 - 100, dir, 493) < 0:
+      halt("the folder must be new: ", dir)
+   if load8(p) == 80 and load8(p + 1) == 75:
+      unzip(p, size, dir)
+      return 0
+   if load8(p) == 31 and load8(p + 1) == 139:
+      tar = cat(dir, ".tar.tmp", "")
+      syscall(35, 0 - 100, tar, 0)
+      gunzip(p, size, tar)
+      t = map_file(tar, sizep)
+      untar(t, load64(sizep), dir)
+      syscall(35, 0 - 100, tar, 0)
+      return 0
+   if size >= 512 and load8(p + 257) == 117 and load8(p + 258) == 115:
+      untar(p, size, dir)
+      return 0
+   halt("not a .zip, .tar.gz or .tar archive: ", file)
+   return 0
+
+fun run(argc, argv):
+   if argc == 3:
+      if same(load64(argv + 8), "sha256") == 1:
+         file = load64(argv + 16)
+         sizep = alloc(4096)
+         p = map_file(file, sizep)
+         out = alloc(4096)
+         sha_hex(p, load64(sizep), out)
+         write_all(1, out, 64)
+         write_all(1, "  ", 2)
+         write_all(1, file, slen(file))
+         write_all(1, "\n", 1)
+         return 0
+   if argc == 4:
+      if same(load64(argv + 8), "extract") == 1:
+         extract(load64(argv + 16), load64(argv + 24))
+         return 0
+   err("usage: proar_unpack sha256 FILE\n       proar_unpack extract ARCHIVE NEWDIR\n")
+   return 2
+
+fun main_entry():
+   buf = alloc(65536)
+   fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
+   got = 0
+   if fd >= 0:
+      got = syscall(63, fd, buf, 65000)
+   argv = alloc(4096)
+   argc = 0
+   i = 0
+   cyc i < got:
+      if argc < 16:
+         store64(argv + argc * 8, buf + i)
+      argc = argc + 1
+      i = i + slen(buf + i) + 1
+   if argc < 3 or argc > 16:
+      argc = 1
+   code = run(argc, argv)
+   syscall(94, code)
+   return 0
+
+main_entry()
+return 0

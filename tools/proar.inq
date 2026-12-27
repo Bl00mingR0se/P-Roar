@@ -404,6 +404,8 @@ fun p_modules(st, i):
       return "--rust proar_rust2inq 1"
    if i == 11:
       return "--bootimg proar_bootimg 1"
+   if i == 12:
+      return "--unpack proar_unpack 1"
    return 0
 
 # word k (0..2) of a module row
@@ -469,9 +471,14 @@ fun p_item(list, i):
          cyc c < n and c < 4000:
             store8(w + c, load8(s + c))
             c = c + 1
-         cyc c > 0 and load8(w + c - 1) == 32:
-            c = c - 1
-            store8(w + c, 0)
+         more = 1
+         cyc more == 1:
+            more = 0
+            if c > 0:
+               if load8(w + c - 1) == 32:
+                  c = c - 1
+                  store8(w + c, 0)
+                  more = 1
          return w
       s = s + n
       k = k + 1
@@ -1106,7 +1113,8 @@ fun p_usage():
    p_out("P-Roar\n")
    p_out("  proar -apk -comp -module:\"NAME, NAME\" -source:FOLDER_OR_URL -out:FOLDER -name:NAME\n")
    p_out("    only -source: is needed; -aosp builds an Android.bp tree instead of an app\n")
-   p_out("    an https -source: also needs -hash:FULL_COMMIT_HASH, which is verified\n")
+   p_out("    -source: takes a folder, an https repository, or a .zip .tar.gz .tgz .tar\n")
+   p_out("    an address needs -hash: (commit, SHA-256, or a SHA file), which is verified\n")
    p_out("    also -release, -android-jar:JAR, -ks:FILE\n")
    p_out("  proar --apk APPDIR [-o OUT.apk] [--release] [--ks FILE] [--key PEM --cert PEM]\n")
    p_out("        [--android-jar JAR] [--kotlin-stdlib JAR] [--min-sdk N] [--target-sdk N]\n")
@@ -1515,6 +1523,245 @@ fun p_aosp_short(st, src, out):
       p_out("/out_soong/\n")
    return 0
 
+# ---- sources that need checking: archives, addresses and SHA files
+fun p_is_archive(s):
+   if p_ends(s, ".zip") == 1 or p_ends(s, ".tar.gz") == 1 or p_ends(s, ".tgz") == 1 or p_ends(s, ".tar") == 1:
+      return 1
+   return 0
+
+# an address without its ?query and #fragment
+fun p_url_path(url):
+   path = p_cat(url, "", "")
+   i = 0
+   cyc load8(path + i) != 0:
+      c = load8(path + i)
+      if c == 63 or c == 35:
+         store8(path + i, 0)
+      else:
+         i = i + 1
+   return path
+
+fun p_base_name(path):
+   at = 0
+   i = 0
+   cyc load8(path + i) != 0:
+      if load8(path + i) == 47:
+         at = i + 1
+      i = i + 1
+   return path + at
+
+fun p_line_end(c):
+   if c == 0 or c == 10:
+      return 1
+   return 0
+
+fun p_blank(c):
+   if c == 32 or c == 9 or c == 13:
+      return 1
+   return 0
+
+# the hash a SHA file gives for name, or 0. Its lines are "HASH  NAME" or
+# "HASH *NAME"; a file that holds one bare hash gives that hash.
+fun p_sha_lookup(text, name):
+   found = 0
+   bare = 0
+   lines = 0
+   at = 0
+   cyc load8(text + at) != 0:
+      end = at
+      cyc p_line_end(load8(text + end)) == 0:
+         end = end + 1
+      after = end
+      if load8(text + end) == 10:
+         after = end + 1
+      more = 1
+      cyc more == 1:
+         more = 0
+         if end > at:
+            if p_blank(load8(text + end - 1)) == 1:
+               end = end - 1
+               more = 1
+      store8(text + end, 0)
+      cyc p_blank(load8(text + at)) == 1:
+         at = at + 1
+      if load8(text + at) != 0 and load8(text + at) != 35:
+         lines = lines + 1
+         i = at
+         cyc load8(text + i) != 0 and p_blank(load8(text + i)) == 0:
+            i = i + 1
+         rest = i
+         cyc p_blank(load8(text + rest)) == 1:
+            rest = rest + 1
+         if load8(text + rest) == 42:
+            rest = rest + 1
+         store8(text + i, 0)
+         h = p_commit(text + at)
+         if h != 0:
+            if i == end:
+               bare = h
+            else:
+               if p_eq(p_base_name(text + rest), name) == 1:
+                  if found != 0:
+                     if p_eq(found, h) == 0:
+                        p_halt("the SHA file gives two hashes for ", name, "remove the wrong line")
+                  found = h
+      at = after
+   if found != 0:
+      return found
+   if lines == 1:
+      return bare
+   return 0
+
+# https only, on every redirect too; curl's own settings file is not read
+fun p_download(st, url, dest, label):
+   av = p_args(p_tool(st, "curl", "pkg install curl"))
+   p_add(av, "-q")
+   p_add(av, "-fsSL")
+   p_add2(av, "--proto", "=https")
+   p_add2(av, "--proto-redir", "=https")
+   p_add2(av, "-o", dest)
+   p_add(av, "--")
+   p_add(av, url)
+   p_step(st, label, av)
+   return 0
+
+# -hash: is the hash itself, or a SHA file (a path or an https address)
+fun p_hash_value(st, arg, name, work):
+   h = p_commit(arg)
+   if h != 0:
+      return h
+   if p_starts(arg, "http://") == 1:
+      p_halt("only https addresses are fetched: ", arg, "use https://")
+   file = arg
+   if p_starts(arg, "https://") == 1:
+      file = p_cat(work, "/sha-file.txt", "")
+      p_download(st, arg, file, "fetching the SHA file")
+   else:
+      if p_exists(arg) == 0 or p_isdir(arg) == 1:
+         p_halt("-hash: is not a full hash or a SHA file: ", arg, "40 or 64 hex digits, or a file such as SHA256SUMS.txt")
+   h = p_sha_lookup(p_read(file, 1048575, 0), name)
+   if h == 0:
+      p_halt("the SHA file has no hash for ", name, "its lines look like: HASH  NAME")
+   return h
+
+# without -hash:, a local archive is checked against NAME.sha256, SHA256SUMS.txt
+# or SHA256SUMS in its own folder; 0 when none of them lists it
+fun p_beside(file, name):
+   side = p_cat(file, ".sha256", "")
+   if p_exists(side) == 1:
+      h = p_sha_lookup(p_read(side, 1048575, 0), name)
+      if h == 0:
+         p_halt("the SHA file beside it has no hash for ", name, side)
+      return h
+   dir = p_cat(file, "", "")
+   store8(dir + p_len(dir) - p_len(p_base_name(file)), 0)
+   i = 0
+   cyc i < 2:
+      side = p_cat(dir, "SHA256SUMS.txt", "")
+      if i == 1:
+         side = p_cat(dir, "SHA256SUMS", "")
+      if p_exists(side) == 1:
+         h = p_sha_lookup(p_read(side, 1048575, 0), name)
+         if h != 0:
+            return h
+      i = i + 1
+   return 0
+
+fun p_sha256_of(st, file, work):
+   got = p_cat(work, "/sha.txt", "")
+   av = p_args(p_module(st, "proar_unpack"))
+   p_add2(av, "sha256", file)
+   if p_run(st, av, got) != 0:
+      p_halt("cannot hash ", file, "the message above says why")
+   text = p_read(got, 16000, 0)
+   store8(text + 64, 0)
+   syscall(35, 0 - 100, got, 0)
+   return text
+
+# the folder inside dir when that is all dir holds, as in archives of a repository
+fun p_only_folder(dir):
+   fd = syscall(56, 0 - 100, dir, 16384, 0)
+   if fd < 0:
+      return dir
+   buf = p_alloc(65536)
+   count = 0
+   one = 0
+   more = 1
+   cyc more == 1:
+      r = syscall(61, fd, buf, 65536)
+      if r <= 0:
+         more = 0
+      at = 0
+      cyc at < r:
+         d = buf + at
+         if p_eq(d + 19, ".") == 0 and p_eq(d + 19, "..") == 0:
+            count = count + 1
+            if load8(d + 18) == 4:
+               one = p_cat(dir, "/", d + 19)
+         at = at + load8(d + 16) + load8(d + 17) * 256
+   syscall(57, fd)
+   syscall(215, buf, 65536)
+   if count == 1:
+      if one != 0:
+         return one
+   return dir
+
+# check an archive's SHA-256, then unpack it under OUT/.proar-src
+fun p_archive(st, source, path, out, hash):
+   remote = p_starts(source, "https://")
+   name = p_base_name(path)
+   stored = name
+   if p_safe(name, p_len(name)) == 0:
+      stored = "archive"
+   work = p_cat(out, "/.proar-src", "")
+   p_mkdir(work, 493)
+   dest = p_cat(work, "/", p_cat(stored, ".d", ""))
+   mark = p_cat(work, "/", p_cat(stored, ".proar-made", ""))
+   file = source
+   if remote == 1:
+      file = p_cat(work, "/", stored)
+   if p_exists(mark) == 0:
+      if p_exists(dest) == 1:
+         p_halt("this folder was not made by P-Roar: ", dest, "move it away, then build again")
+      if remote == 1 and p_exists(file) == 1:
+         p_halt("this file was not made by P-Roar: ", file, "move it away, then build again")
+   else:
+      if p_exists(dest) == 1:
+         p_rmtree(dest, 0)
+      if remote == 1:
+         syscall(35, 0 - 100, file, 0)
+   syscall(57, p_create(mark, 420))
+   want = 0
+   if hash != 0:
+      want = p_hash_value(st, hash, name, work)
+   else:
+      want = p_beside(source, name)
+   if want != 0:
+      if p_len(want) != 64:
+         p_halt("an archive is checked with its SHA-256: ", want, "64 hex digits")
+   if remote == 1:
+      p_download(st, source, file, "fetching the source")
+   if want == 0:
+      p_out("proar: note: not verified (no -hash: and no SHA file beside it): ")
+      p_out(source)
+      p_out("\n")
+   else:
+      got = p_sha256_of(st, file, work)
+      if p_eq(got, want) == 0:
+         if remote == 1:
+            syscall(35, 0 - 100, file, 0)
+         p_halt("the archive does not match its SHA-256. Got ", got, "download it again and check the hash")
+      p_out("proar: source verified, SHA-256 ")
+      p_out(got)
+      p_out("\n")
+   av = p_args(p_module(st, "proar_unpack"))
+   p_add(av, "extract")
+   p_add2(av, file, dest)
+   p_step(st, "unpacking the source", av)
+   if p_app_dir(dest) == 0 and p_exists(p_cat(dest, "/Android.bp", "")) == 0:
+      return p_only_folder(dest)
+   return dest
+
 fun p_short(st, argc, args):
    opts = p_alloc(4096)
    p_read_short(st, argc, args, opts)
@@ -1535,29 +1782,37 @@ fun p_short(st, argc, args):
       p_halt("only https addresses are fetched: ", source, "use https://")
    hash = load64(opts + 40)
    remote = p_starts(source, "https://")
+   path = source
+   if remote == 1:
+      path = p_url_path(source)
+   archive = p_is_archive(path)
    if remote == 1:
       if hash == 0:
-         p_halt("an address is only fetched with -hash: ", source, "add -hash: and the full commit hash you trust")
-      hash = p_commit(hash)
-      if hash == 0:
-         p_halt("-hash: must be a full commit hash: ", load64(opts + 40), "40 or 64 hex digits, not shortened")
+         p_halt("an address is only fetched with -hash: ", source, "add -hash: and the commit, the SHA-256, or a SHA file")
    else:
-      if hash != 0:
-         p_halt("-hash: is for https sources", "", "leave it out for a folder")
+      if p_isdir(source) == 1:
+         archive = 0
+         if hash != 0:
+            p_halt("-hash: is for an address or an archive: ", source, "leave it out for a folder")
+      else:
+         if p_exists(source) == 0:
+            p_halt("no such folder: ", source, "check -source:")
+         if archive == 0:
+            p_halt("-source: is not a folder, an address or an archive: ", source, "archives end in .zip .tar.gz .tgz .tar")
    if out != 0:
       p_mkdirs(out)
-   if remote == 1:
+   if remote == 1 or archive == 1:
       if out == 0:
          here = p_alloc(8192)
          if syscall(17, here, 8000) < 0:
             p_halt("cannot tell which folder this is", "", "give -out:FOLDER")
          out = here
-      src = p_fetch(st, source, out, hash)
-   else:
-      if p_isdir(src) == 0:
-         if p_exists(src) == 1:
-            p_halt("-source: must be a folder or an https address: ", src, "archives are not read yet; unpack it first")
-         p_halt("no such folder: ", src, "check -source:")
+      if archive == 1:
+         src = p_archive(st, source, path, out, hash)
+      else:
+         work = p_cat(out, "/.proar-src", "")
+         p_mkdir(work, 493)
+         src = p_fetch(st, source, out, p_hash_value(st, hash, p_repo_name(source), work))
    app = p_app_dir(src)
    bp = p_exists(p_cat(src, "/Android.bp", ""))
    if bp == 0 and p_exists(p_cat(src, "/arch/arm64/configs", "")) == 1:

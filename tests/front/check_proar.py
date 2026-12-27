@@ -8,6 +8,8 @@ android_public.tbl. Needs aapt2, javac 21+, apksigner, keytool and ANDROID_JAR
 the real ones run in CI. A platform older than API 30 gets a stand-in core
 library jar. env PROAR_EMU runs ARM64 binaries (wrappers are made).
 """
+import tarfile
+import hashlib
 import glob, os, re, shutil, struct, subprocess, sys, tempfile, zipfile
 
 EMU = os.environ.get("PROAR_EMU", "").split()
@@ -36,7 +38,7 @@ def stand_in_platform(jar, out):
                 if n.startswith("classes/") and m not in seen and (m.startswith(("java/lang/invoke/", "java/lang/runtime/")) or m == "java/lang/Record.class"):
                     z.writestr(m, src.read(n))
     return os.path.join(out, "android.jar")
-MODULES = ["proar_aapt", "proar_zip", "proar_sign", "proar_kotlin"]
+MODULES = ["proar_aapt", "proar_zip", "proar_sign", "proar_kotlin", "proar_unpack"]
 bad = 0
 
 
@@ -96,6 +98,18 @@ elif a[0] == "checkout":
 elif a[0] == "rev-parse":
     print(os.environ.get("FAKE_HEAD") or open(os.path.join(cwd, ".fetched")).read())
 '''
+FAKE_CURL = '''#!/usr/bin/env python3
+# stand-in for curl: checks the arguments and "downloads" from $FAKE_WEB
+import os, shutil, sys
+a = sys.argv[1:]
+open(sys.argv[0] + ".log", "a").write(" ".join(a) + "\\n")
+assert a[:6] == ["-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https"], a
+assert a[6] == "-o" and a[8] == "--" and a[9].startswith("https://") and len(a) == 10, a
+src = os.path.join(os.environ["FAKE_WEB"], a[9].split("?")[0].rsplit("/", 1)[1])
+if not os.path.exists(src):
+    sys.exit("curl: (22) The requested URL returned error: 404")
+shutil.copy(src, a[7])
+'''
 M = '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.proar.%s">\n  <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="36"/>\n  <application android:hasCode="%s"%s>\n%s  </application>\n</manifest>\n'
 ACT = '    <activity android:name="%s" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>\n'
 
@@ -120,6 +134,7 @@ with tempfile.TemporaryDirectory() as t:
     script(os.path.join(tools, "d8"), FAKE_D8)
     script(os.path.join(tools, "kotlinc"), FAKE_KOTLINC)
     script(os.path.join(tools, "git"), FAKE_GIT)
+    script(os.path.join(tools, "curl"), FAKE_CURL)
     with zipfile.ZipFile(os.path.join(t, "sdk/lib/kotlin-stdlib.jar"), "w") as z:
         z.writestr("kotlin/stdlib.txt", b"x")
     real_jar = JAR
@@ -394,12 +409,13 @@ public class Main extends Activity {
                    ("a;b", "a b", "x+y", "a*b", "a|b", "a&b", "$(id)", "`id`", "a>b", "a=b", "../x", "a/b", "-x", ".x", "a%b", "~x", "a!b")]
     short_halts += [
         ([url], "only fetched with -hash:"),
-        ([url, "-hash:abc123"], "full commit hash"),
-        ([url, "-hash:" + "g" * 40], "full commit hash"),
-        (["-source:native", commit], "-hash: is for https sources"),
+        ([url, "-hash:abc123"], "not a full hash or a SHA file"),
+        ([url, "-hash:" + "g" * 40], "not a full hash or a SHA file"),
+        ([url, "-hash:http://example.invalid/SHA256SUMS.txt"], "only https"),
+        (["-source:native", commit], "-hash: is for an address or an archive"),
         (["-source:http://example.invalid/x"], "only https"),
         (["-source:nothing-here"], "no such folder"),
-        (["-source:native/assets/a.txt"], "archives are not read yet"),
+        (["-source:native/assets/a.txt"], "not a folder, an address or an archive"),
         (["-apk"], "no -source: given"),
         (["-apk", "native"], "not a setting"),
         (["-source:native", "-colour:red"], "unknown setting"),
@@ -414,6 +430,71 @@ public class Main extends Activity {
     r = run(url, commit, "-out:res/apks", extra=dict(fake, FAKE_HEAD="0" * 40))
     if r.returncode != 1 or "does not match -hash:" not in r.stderr or os.path.exists(os.path.join(t, "res/apks/.proar-src/demo")):
         fail("wrong commit " + r.stderr[-300:])
+    # archives: a folder inside, as repository archives have, checked by SHA-256
+    web = os.path.join(t, "web")
+    os.makedirs(web)
+    packed = os.path.join(web, "demo-3.1.zip")
+    with zipfile.ZipFile(packed, "w", zipfile.ZIP_DEFLATED) as z:
+        for d, _, names in os.walk(repo):
+            for n in names:
+                z.write(os.path.join(d, n), "demo-3.1/" + os.path.relpath(os.path.join(d, n), repo))
+    tgz = os.path.join(web, "demo.tar.gz")
+    with tarfile.open(tgz, "w:gz") as tf:
+        tf.add(repo, "demo-9")
+    sha = hashlib.sha256(open(packed, "rb").read()).hexdigest()
+    sha_tgz = hashlib.sha256(open(tgz, "rb").read()).hexdigest()
+    sums = "# release files\n%s  other.bin\n%s *demo.tar.gz\r\n%s  ./dist/demo-3.1.zip\n" % ("0" * 64, sha_tgz, sha)
+    write(web, "SHA256SUMS.txt", sums)
+    web_env = {"FAKE_WEB": web}
+    address = "-source:https://example.invalid/rel/demo-3.1.zip?raw=true"
+
+    def built(label, r, folder, text):
+        apk = os.path.join(t, folder, "org.proar.g-3.1-debug.apk")
+        if r.returncode or not os.path.exists(apk) or text not in r.stdout:
+            fail("%s: rc=%d %s %s" % (label, r.returncode, r.stdout[-400:], r.stderr[-300:]))
+        else:
+            apk_ok(apk, want)
+            os.remove(apk)
+
+    built("address with a hash", run(address, "-hash:" + sha.upper(), "-out:from-web", extra=web_env), "from-web", "source verified, SHA-256 " + sha)
+    built("again, with a local SHA file", run(address, "-hash:web/SHA256SUMS.txt", "-out:from-web", extra=web_env), "from-web", "source verified, SHA-256 " + sha)
+    built("with a SHA file address", run(address, "-hash:https://example.invalid/rel/SHA256SUMS.txt", "-out:from-web2", extra=web_env), "from-web2", "source verified")
+    built("local zip, SHA file beside it", run("-source:web/demo-3.1.zip", "-out:local1"), "local1", "source verified, SHA-256 " + sha)
+    built("local tar.gz, * and CRLF", run("-source:web/demo.tar.gz", "-out:local2"), "local2", "source verified, SHA-256 " + sha_tgz)
+    write(web, "demo.tar.gz.sha256", sha_tgz + "\n")
+    built("a bare hash in NAME.sha256", run("-source:web/demo.tar.gz", "-out:local3"), "local3", "source verified, SHA-256 " + sha_tgz)
+    os.makedirs(os.path.join(t, "plain dir"))
+    shutil.copy(packed, os.path.join(t, "plain dir/My App (1).zip"))
+    built("no hash anywhere", run("-source:plain dir/My App (1).zip", "-out:local4"), "local4", "note: not verified")
+
+    def must_halt(label, r, msg, gone):
+        if r.returncode != 1 or msg not in r.stderr or "unpacking the source" in r.stdout:
+            fail("%s: rc=%d %r" % (label, r.returncode, r.stderr[-300:]))
+        for g in gone:
+            if os.path.exists(os.path.join(t, g)):
+                fail(label + ": left " + g)
+
+    wrong = "-hash:" + "1" * 64
+    must_halt("wrong hash for an address", run(address, wrong, "-out:w1", extra=web_env), "does not match its SHA-256", ["w1/.proar-src/demo-3.1.zip", "w1/.proar-src/demo-3.1.zip.d"])
+    must_halt("wrong hash for a file", run("-source:web/demo-3.1.zip", wrong, "-out:w2"), "does not match its SHA-256", ["w2/.proar-src/demo-3.1.zip.d"])
+    if not os.path.exists(packed):
+        fail("a local archive was removed")
+    must_halt("a commit hash for an archive", run(address, commit, "-out:w3", extra=web_env), "checked with its SHA-256", ["w3/.proar-src/demo-3.1.zip"])
+    write(web, "other.sums", "%s  somebody-else.zip\n%s  another.zip\n" % (sha, sha))
+    must_halt("SHA file without the name", run(address, "-hash:web/other.sums", "-out:w4", extra=web_env), "no hash for demo-3.1.zip", ["w4/.proar-src/demo-3.1.zip"])
+    write(web, "two.sums", "%s  demo-3.1.zip\n%s  demo-3.1.zip\n" % (sha, "2" * 64))
+    must_halt("SHA file with two hashes", run(address, "-hash:web/two.sums", "-out:w5", extra=web_env), "two hashes", ["w5/.proar-src/demo-3.1.zip"])
+    write(web, "empty.sums", "\n   \n# nothing\n")
+    must_halt("empty SHA file", run(address, "-hash:web/empty.sums", "-out:w6", extra=web_env), "no hash for", [])
+    must_halt("download fails", run("-source:https://example.invalid/rel/nothing.zip", "-hash:" + sha, "-out:w7", extra=web_env), "step failed", [])
+    os.makedirs(os.path.join(t, "w8/.proar-src"))
+    write(t, "w8/.proar-src/demo-3.1.zip", "mine")
+    must_halt("somebody else's file", run(address, "-hash:" + sha, "-out:w8", extra=web_env), "not made by P-Roar", [])
+    if open(os.path.join(t, "w8/.proar-src/demo-3.1.zip")).read() != "mine":
+        fail("a file P-Roar did not make was changed")
+    # a git repository may take its commit from a SHA file too
+    write(t, "commits.txt", "# pinned\n%s  demo\n" % ("ab12" * 10))
+    built("git with a SHA file", run(url, "-hash:commits.txt", "-out:from-git", extra=fake), "from-git", "source verified, commit " + "ab12" * 10)
     # module pass-through
     r = run("--zip", "pack", "z.apk", "AndroidManifest.xml=native/AndroidManifest.xml")
     if r.returncode or not os.path.exists(os.path.join(t, "z.apk")):
@@ -421,6 +502,6 @@ public class Main extends Activity {
     r = run("--manifest", "native/AndroidManifest.xml", "m.bin")
     if r.returncode or open(os.path.join(t, "m.bin"), "rb").read(2) != b"\x03\x00":
         fail("--manifest pass-through " + r.stderr)
-print("PROAR %s bad=%d (%d halt cases; d8 and kotlinc are stand-ins here%s)" % ("OK" if bad == 0 else "FAIL", bad, len(halts) + len(module_halts) + len(short_halts) + 2,
+print("PROAR %s bad=%d (%d halt cases; curl, git, d8 and kotlinc are stand-ins here%s)" % ("OK" if bad == 0 else "FAIL", bad, len(halts) + len(module_halts) + len(short_halts) + 10,
       "; so is the core library jar" if stand_in else ""))
 sys.exit(1 if bad else 0)

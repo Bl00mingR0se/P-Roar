@@ -33,7 +33,7 @@ jobs:
           INQ="$PWD/inq_driver"
           chmod +x "$INQ"
           mkdir -p out
-          for tool in inq_imgbuild proar proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_gen_cpucaps proar_gen_sysreg proar_graph proar_hidl proar_iso proar_java proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack p_loader p_whisper proar_rust2inq proar_bootimg; do
+          for tool in inq_imgbuild proar proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_gen_cpucaps proar_gen_sysreg proar_graph proar_hidl proar_iso proar_java proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack p_loader p_whisper proar_rust2inq proar_bootimg proar_unpack; do
             echo "=== Emitting out/${tool}-arm64 ==="
             "$INQ" --emit-arm64 "tools/${tool}.inq" "out/${tool}-arm64"
             test -s "out/${tool}-arm64"
@@ -64,10 +64,33 @@ jobs:
           for f in out/*-arm64; do n=$(basename "$f" -arm64); cp "$f" "bin-test/$n"; chmod +x "bin-test/$n"; done
           cp out/android_public.tbl bin-test/
           python3 tests/check_precedence.py tools/proar.inq tools/proar_zip.inq tools/proar_sign.inq tools/proar_kotlin.inq
+          python3 tests/check_precedence.py tools/proar_unpack.inq
+          python3 tests/unpack/check_unpack.py bin-test
           python3 tests/zip/check_zip.py bin-test/proar_zip
           python3 tests/sign/check_sign.py bin-test/proar_sign bin-test/proar_zip
           python3 tests/kt/check_kt.py bin-test/proar_kotlin
           ANDROID_JAR=/usr/lib/android-sdk/platforms/android-23/android.jar python3 tests/front/check_proar.py bin-test
+
+      # Real GitHub archives, fetched over https and checked by SHA-256, must
+      # unpack to the same files that unzip and tar give.
+      - name: Fetch, verify and unpack real archives
+        run: |
+          set -euo pipefail
+          root="$PWD"; mkdir -p /tmp/real && cd /tmp/real
+          for kind in zip tar.gz; do
+            url="https://github.com/$GITHUB_REPOSITORY/archive/$GITHUB_SHA.$kind"
+            curl -fsSL -o "real.$kind" "$url"
+            sha=$(sha256sum "real.$kind" | cut -d' ' -f1)
+            mkdir -p "ref-$kind" "out-$kind"
+            if [ "$kind" = zip ]; then unzip -q "real.$kind" -d "ref-$kind"; else tar xzf "real.$kind" -C "ref-$kind"; fi
+            # the repository is not an app, so proar stops after verifying and unpacking
+            rc=0; "$root/bin-test/proar" -source:"$url" -hash:"$sha" -out:"out-$kind" > log 2>&1 || rc=$?
+            cat log
+            test "$rc" = 1
+            grep -q "source verified, SHA-256 $sha" log
+            grep -q "P-Roar cannot build this yet" log
+            diff -r "ref-$kind" out-$kind/.proar-src/*.d
+          done
 
       # ---- Ninja executor: differential test against the real ninja ----
       - name: Test proar_ninja against ninja
