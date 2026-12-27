@@ -498,7 +498,8 @@ fun scan_te(arena, path):
    fd = syscall(56, 0 - 100, path, 0, 0)
    if fd < 0:
       p = arena + 4608
-      return write_all(2, p, set_err_open(p))
+      write_all(2, p, set_err_open(p))
+      return 2
    ibuf = arena + 8192
    line = arena + 5120
    kw = arena + 4608
@@ -509,38 +510,68 @@ fun scan_te(arena, path):
    c_perm = 0
    done = 0
    lp = 0
+   unread = 0
+   comment = 0
+   # a statement ends at ';'. A line also ends one, unless it began as a rule,
+   # which then runs on to its ';'
    cyc done == 0:
       n = syscall(63, fd, ibuf, 8192)
+      if n < 0:
+         unread = 1
+      if n == 0 and lp > 0:
+         store8(ibuf, 59)
+         store8(ibuf + 1, 10)
+         n = 2
       if n <= 0:
          done = 1
       else:
          i = 0
          cyc i < n:
             ch = load8(ibuf + i)
+            ends = 0
+            keep = 1
+            if ch == 35:
+               comment = 1
             if ch == 10:
+               comment = 0
                store8(line + lp, 0)
-               if lp > 0:
-                  if load8(line) != 35:
-                     set_kw_allow(kw)
-                     if str_starts_with(line, kw) == 1:
-                        c_allow = c_allow + 1
-                        set_kw_wild(kw)
-                        if line_contains(line, kw) == 1:
-                           c_wild = c_wild + 1
-                     set_kw_never(kw)
-                     if str_starts_with(line, kw) == 1:
-                        c_never = c_never + 1
-                     set_kw_dont(kw)
-                     if str_starts_with(line, kw) == 1:
-                        c_dont = c_dont + 1
-                     set_kw_perm(kw)
-                     if str_starts_with(line, kw) == 1:
-                        c_perm = c_perm + 1
-               lp = 0
+               ch = 32
+               ends = 1
+               if str_starts_with(line, "allow ") == 1 or str_starts_with(line, "neverallow ") == 1:
+                  ends = 0
+               if str_starts_with(line, "dontaudit ") == 1 or str_starts_with(line, "permissive ") == 1:
+                  ends = 0
+            if comment == 1:
+               keep = 0
             else:
+               if ch == 59:
+                  ends = 1
+            if ch == 9 or ch == 13:
+               ch = 32
+            if lp == 0 and ch == 32:
+               keep = 0
+            if keep == 1:
                if lp < 510:
                   store8(line + lp, ch)
                   lp = lp + 1
+               else:
+                  unread = 1
+            if ends == 1:
+               store8(line + lp, 0)
+               if lp > 0:
+                  if str_starts_with(line, "allow ") == 1:
+                     c_allow = c_allow + 1
+                  if str_starts_with(line, "neverallow ") == 1:
+                     c_never = c_never + 1
+                  if str_starts_with(line, "dontaudit ") == 1:
+                     c_dont = c_dont + 1
+                  # also inside a macro's arguments, where the line starts otherwise
+                  if line_contains(line, "allow ") == 1 and line_contains(line, "neverallow ") == 0:
+                     if line_contains(line, "*") == 1:
+                        c_wild = c_wild + 1
+                  if line_contains(line, "permissive ") == 1:
+                     c_perm = c_perm + 1
+               lp = 0
             i = i + 1
    syscall(57, fd)
    p = arena + 4608
@@ -558,16 +589,23 @@ fun scan_te(arena, path):
    put_nl(p)
    write_all(1, p, set_lbl_perm(p))
    print_uint(p, c_perm)
-   return put_nl(p)
+   put_nl(p)
+   # not checked in full (read error, or a line too long to hold) beats a verdict
+   if unread == 1:
+      return 2
+   if c_wild > 0 or c_perm > 0:
+      return 1
+   return 0
 
+code = 2
 arena = syscall(222, 0, 65536, 3, 34, 0 - 1, 0)
 if arena > 0:
    argc = load_argv(arena)
    if argc >= 2:
-      scan_te(arena, arg_at(arena, 1))
+      code = scan_te(arena, arg_at(arena, 1))
    else:
       p = arena + 4608
       write_all(1, p, set_usage(p))
    syscall(215, arena, 65536)
-syscall(94, 0)
+syscall(94, code)
 

@@ -440,6 +440,8 @@ fun p_modules(st, i):
       return "--kotlin-own proar_ktc 1"
    if i == 14:
       return "--jvm proar_jvm 1"
+   if i == 15:
+      return "--secsuite proar_secsuite 1"
    return 0
 
 # word k (0..2) of a module row

@@ -1,0 +1,1340 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
+# proar_secsuite: P-Roar's security suite. Hashing and checking only; it never
+# signs anything and never reads a private key.
+#
+#   proar_secsuite sha256 FILE...             prints "HASH  FILE"
+#   proar_secsuite sha512 FILE...
+#   proar_secsuite verify FILE HASH           HASH is a SHA-256 or SHA-512 in hex
+#   proar_secsuite check SUMSFILE             every "HASH  NAME" line must match
+#   proar_secsuite rsa-verify PUBKEY SIGNATURE FILE [sha256|sha512]
+#   proar_secsuite avb-verify IMAGE PUBKEY    boot.img or vbmeta.img
+#
+# PUBKEY is an RSA public key, PEM or DER, 2048 to 8192 bits. Signatures are
+# RSA PKCS#1 v1.5, as "openssl dgst -sign" and avbtool write them.
+# Exit status: 0 everything asked for checked out, 1 a check failed,
+# 2 the check could not be made (bad arguments or a malformed input).
+
+# ---------------------------------------------------------------- basics
+
+fun slen(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
+
+fun same(a, b):
+   i = 0
+   cyc load8(a + i) == load8(b + i):
+      if load8(a + i) == 0:
+         return 1
+      i = i + 1
+   return 0
+
+# 1 when the n bytes at a and at b are equal
+fun bytes_eq(a, b, n):
+   diff = 0
+   i = 0
+   cyc i < n:
+      diff = diff | (load8(a + i) ^ load8(b + i))
+      i = i + 1
+   if diff == 0:
+      return 1
+   return 0
+
+fun out(s):
+   syscall(64, 1, s, slen(s))
+   return 0
+
+fun err(s):
+   syscall(64, 2, s, slen(s))
+   return 0
+
+# could not check: say why and stop
+fun halt(why, detail):
+   err("proar_secsuite halt! ")
+   err(why)
+   err(detail)
+   err("\n")
+   syscall(94, 2)
+   return 0
+
+# the check was made and failed
+fun refuse(what, why):
+   out("FAILED: ")
+   out(what)
+   out(": ")
+   out(why)
+   out("\n")
+   syscall(94, 1)
+   return 0
+
+fun alloc(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if p < 0:
+      halt("out of memory", "")
+   return p
+
+fun mcopy(d, s, n):
+   i = 0
+   cyc i < n:
+      store8(d + i, load8(s + i))
+      i = i + 1
+   return 0
+
+fun be32(p):
+   return (load8(p) << 24) | (load8(p + 1) << 16) | (load8(p + 2) << 8) | load8(p + 3)
+
+# a big-endian 64-bit size or offset; anything past 2^62 is not believable
+fun be64(p, what):
+   hi = be32(p)
+   if hi >= 1073741824:
+      halt("a size in the file is out of range: ", what)
+   return (hi << 32) | be32(p + 4)
+
+fun open_read(path):
+   return syscall(56, 0 - 100, path, 0, 0)
+
+# the whole file, at most cap bytes, with a NUL after it
+fun read_small(path, cap, lenp):
+   fd = open_read(path)
+   if fd < 0:
+      halt("cannot open ", path)
+   p = alloc(cap + 4096)
+   got = 0
+   more = 1
+   cyc more == 1:
+      r = syscall(63, fd, p + got, cap + 1 - got)
+      if r < 0:
+         halt("cannot read ", path)
+      got = got + r
+      if got > cap:
+         halt("file is larger than expected: ", path)
+      if r == 0:
+         more = 0
+   syscall(57, fd)
+   store8(p + got, 0)
+   store64(lenp, got)
+   return p
+
+# n bytes at offset off of an open file; short files stop the run
+fun read_at(fd, p, n, off):
+   got = 0
+   cyc got < n:
+      r = syscall(67, fd, p + got, n - got, off + got)
+      if r <= 0:
+         halt("the file ends early or cannot be read", "")
+      got = got + r
+   return 0
+
+# ---------------------------------------------------------------- SHA-2
+# context: 0 state (8 words), 64 bits (256 or 512), 72 bytes buffered,
+# 80 bytes so far, 128 buffer, 256 schedule, 896 constants
+
+fun sha256_constants(k):
+   store64(k + 0, 1116352408)
+   store64(k + 8, 1899447441)
+   store64(k + 16, 3049323471)
+   store64(k + 24, 3921009573)
+   store64(k + 32, 961987163)
+   store64(k + 40, 1508970993)
+   store64(k + 48, 2453635748)
+   store64(k + 56, 2870763221)
+   store64(k + 64, 3624381080)
+   store64(k + 72, 310598401)
+   store64(k + 80, 607225278)
+   store64(k + 88, 1426881987)
+   store64(k + 96, 1925078388)
+   store64(k + 104, 2162078206)
+   store64(k + 112, 2614888103)
+   store64(k + 120, 3248222580)
+   store64(k + 128, 3835390401)
+   store64(k + 136, 4022224774)
+   store64(k + 144, 264347078)
+   store64(k + 152, 604807628)
+   store64(k + 160, 770255983)
+   store64(k + 168, 1249150122)
+   store64(k + 176, 1555081692)
+   store64(k + 184, 1996064986)
+   store64(k + 192, 2554220882)
+   store64(k + 200, 2821834349)
+   store64(k + 208, 2952996808)
+   store64(k + 216, 3210313671)
+   store64(k + 224, 3336571891)
+   store64(k + 232, 3584528711)
+   store64(k + 240, 113926993)
+   store64(k + 248, 338241895)
+   store64(k + 256, 666307205)
+   store64(k + 264, 773529912)
+   store64(k + 272, 1294757372)
+   store64(k + 280, 1396182291)
+   store64(k + 288, 1695183700)
+   store64(k + 296, 1986661051)
+   store64(k + 304, 2177026350)
+   store64(k + 312, 2456956037)
+   store64(k + 320, 2730485921)
+   store64(k + 328, 2820302411)
+   store64(k + 336, 3259730800)
+   store64(k + 344, 3345764771)
+   store64(k + 352, 3516065817)
+   store64(k + 360, 3600352804)
+   store64(k + 368, 4094571909)
+   store64(k + 376, 275423344)
+   store64(k + 384, 430227734)
+   store64(k + 392, 506948616)
+   store64(k + 400, 659060556)
+   store64(k + 408, 883997877)
+   store64(k + 416, 958139571)
+   store64(k + 424, 1322822218)
+   store64(k + 432, 1537002063)
+   store64(k + 440, 1747873779)
+   store64(k + 448, 1955562222)
+   store64(k + 456, 2024104815)
+   store64(k + 464, 2227730452)
+   store64(k + 472, 2361852424)
+   store64(k + 480, 2428436474)
+   store64(k + 488, 2756734187)
+   store64(k + 496, 3204031479)
+   store64(k + 504, 3329325298)
+   return 0
+
+fun sha512_constants(k):
+   store64(k + 0, (1116352408 << 32) | 3609767458)
+   store64(k + 8, (1899447441 << 32) | 602891725)
+   store64(k + 16, (3049323471 << 32) | 3964484399)
+   store64(k + 24, (3921009573 << 32) | 2173295548)
+   store64(k + 32, (961987163 << 32) | 4081628472)
+   store64(k + 40, (1508970993 << 32) | 3053834265)
+   store64(k + 48, (2453635748 << 32) | 2937671579)
+   store64(k + 56, (2870763221 << 32) | 3664609560)
+   store64(k + 64, (3624381080 << 32) | 2734883394)
+   store64(k + 72, (310598401 << 32) | 1164996542)
+   store64(k + 80, (607225278 << 32) | 1323610764)
+   store64(k + 88, (1426881987 << 32) | 3590304994)
+   store64(k + 96, (1925078388 << 32) | 4068182383)
+   store64(k + 104, (2162078206 << 32) | 991336113)
+   store64(k + 112, (2614888103 << 32) | 633803317)
+   store64(k + 120, (3248222580 << 32) | 3479774868)
+   store64(k + 128, (3835390401 << 32) | 2666613458)
+   store64(k + 136, (4022224774 << 32) | 944711139)
+   store64(k + 144, (264347078 << 32) | 2341262773)
+   store64(k + 152, (604807628 << 32) | 2007800933)
+   store64(k + 160, (770255983 << 32) | 1495990901)
+   store64(k + 168, (1249150122 << 32) | 1856431235)
+   store64(k + 176, (1555081692 << 32) | 3175218132)
+   store64(k + 184, (1996064986 << 32) | 2198950837)
+   store64(k + 192, (2554220882 << 32) | 3999719339)
+   store64(k + 200, (2821834349 << 32) | 766784016)
+   store64(k + 208, (2952996808 << 32) | 2566594879)
+   store64(k + 216, (3210313671 << 32) | 3203337956)
+   store64(k + 224, (3336571891 << 32) | 1034457026)
+   store64(k + 232, (3584528711 << 32) | 2466948901)
+   store64(k + 240, (113926993 << 32) | 3758326383)
+   store64(k + 248, (338241895 << 32) | 168717936)
+   store64(k + 256, (666307205 << 32) | 1188179964)
+   store64(k + 264, (773529912 << 32) | 1546045734)
+   store64(k + 272, (1294757372 << 32) | 1522805485)
+   store64(k + 280, (1396182291 << 32) | 2643833823)
+   store64(k + 288, (1695183700 << 32) | 2343527390)
+   store64(k + 296, (1986661051 << 32) | 1014477480)
+   store64(k + 304, (2177026350 << 32) | 1206759142)
+   store64(k + 312, (2456956037 << 32) | 344077627)
+   store64(k + 320, (2730485921 << 32) | 1290863460)
+   store64(k + 328, (2820302411 << 32) | 3158454273)
+   store64(k + 336, (3259730800 << 32) | 3505952657)
+   store64(k + 344, (3345764771 << 32) | 106217008)
+   store64(k + 352, (3516065817 << 32) | 3606008344)
+   store64(k + 360, (3600352804 << 32) | 1432725776)
+   store64(k + 368, (4094571909 << 32) | 1467031594)
+   store64(k + 376, (275423344 << 32) | 851169720)
+   store64(k + 384, (430227734 << 32) | 3100823752)
+   store64(k + 392, (506948616 << 32) | 1363258195)
+   store64(k + 400, (659060556 << 32) | 3750685593)
+   store64(k + 408, (883997877 << 32) | 3785050280)
+   store64(k + 416, (958139571 << 32) | 3318307427)
+   store64(k + 424, (1322822218 << 32) | 3812723403)
+   store64(k + 432, (1537002063 << 32) | 2003034995)
+   store64(k + 440, (1747873779 << 32) | 3602036899)
+   store64(k + 448, (1955562222 << 32) | 1575990012)
+   store64(k + 456, (2024104815 << 32) | 1125592928)
+   store64(k + 464, (2227730452 << 32) | 2716904306)
+   store64(k + 472, (2361852424 << 32) | 442776044)
+   store64(k + 480, (2428436474 << 32) | 593698344)
+   store64(k + 488, (2756734187 << 32) | 3733110249)
+   store64(k + 496, (3204031479 << 32) | 2999351573)
+   store64(k + 504, (3329325298 << 32) | 3815920427)
+   store64(k + 512, (3391569614 << 32) | 3928383900)
+   store64(k + 520, (3515267271 << 32) | 566280711)
+   store64(k + 528, (3940187606 << 32) | 3454069534)
+   store64(k + 536, (4118630271 << 32) | 4000239992)
+   store64(k + 544, (116418474 << 32) | 1914138554)
+   store64(k + 552, (174292421 << 32) | 2731055270)
+   store64(k + 560, (289380356 << 32) | 3203993006)
+   store64(k + 568, (460393269 << 32) | 320620315)
+   store64(k + 576, (685471733 << 32) | 587496836)
+   store64(k + 584, (852142971 << 32) | 1086792851)
+   store64(k + 592, (1017036298 << 32) | 365543100)
+   store64(k + 600, (1126000580 << 32) | 2618297676)
+   store64(k + 608, (1288033470 << 32) | 3409855158)
+   store64(k + 616, (1501505948 << 32) | 4234509866)
+   store64(k + 624, (1607167915 << 32) | 987167468)
+   store64(k + 632, (1816402316 << 32) | 1246189591)
+   return 0
+
+fun sha256_start(c):
+   store64(c + 0, 1779033703)
+   store64(c + 8, 3144134277)
+   store64(c + 16, 1013904242)
+   store64(c + 24, 2773480762)
+   store64(c + 32, 1359893119)
+   store64(c + 40, 2600822924)
+   store64(c + 48, 528734635)
+   store64(c + 56, 1541459225)
+   return 0
+
+fun sha512_start(c):
+   store64(c + 0, (1779033703 << 32) | 4089235720)
+   store64(c + 8, (3144134277 << 32) | 2227873595)
+   store64(c + 16, (1013904242 << 32) | 4271175723)
+   store64(c + 24, (2773480762 << 32) | 1595750129)
+   store64(c + 32, (1359893119 << 32) | 2917565137)
+   store64(c + 40, (2600822924 << 32) | 725511199)
+   store64(c + 48, (528734635 << 32) | 4215389547)
+   store64(c + 56, (1541459225 << 32) | 327033209)
+   return 0
+
+fun sha_new(bits):
+   c = alloc(4096)
+   store64(c + 64, bits)
+   if bits == 256:
+      sha256_constants(c + 896)
+   else:
+      sha512_constants(c + 896)
+   sha_reset(c)
+   return c
+
+fun sha_reset(c):
+   if load64(c + 64) == 256:
+      sha256_start(c)
+   else:
+      sha512_start(c)
+   store64(c + 72, 0)
+   store64(c + 80, 0)
+   return 0
+
+fun sha_size(c):
+   return load64(c + 64) / 8
+
+fun sha_block_bytes(c):
+   if load64(c + 64) == 256:
+      return 64
+   return 128
+
+fun sha256_block(c, p):
+   w = c + 256
+   i = 0
+   cyc i < 16:
+      store64(w + i * 8, be32(p + i * 4))
+      i = i + 1
+   cyc i < 64:
+      x = load64(w + (i - 15) * 8)
+      y = load64(w + (i - 2) * 8)
+      u = x | (x << 32)
+      v = y | (y << 32)
+      t = load64(w + (i - 16) * 8) + ((u >> 7) ^ (u >> 18) ^ (x >> 3))
+      t = t + load64(w + (i - 7) * 8) + ((v >> 17) ^ (v >> 19) ^ (y >> 10))
+      store64(w + i * 8, t & 4294967295)
+      i = i + 1
+   a = load64(c)
+   b = load64(c + 8)
+   cc = load64(c + 16)
+   d = load64(c + 24)
+   e = load64(c + 32)
+   f = load64(c + 40)
+   g = load64(c + 48)
+   h = load64(c + 56)
+   i = 0
+   cyc i < 64:
+      x = e | (e << 32)
+      t1 = h + ((x >> 6) ^ (x >> 11) ^ (x >> 25)) + (g ^ (e & (f ^ g))) + load64(c + 896 + i * 8) + load64(w + i * 8)
+      y = a | (a << 32)
+      t2 = ((y >> 2) ^ (y >> 13) ^ (y >> 22)) + ((a & b) ^ (cc & (a ^ b)))
+      h = g
+      g = f
+      f = e
+      e = (d + t1) & 4294967295
+      d = cc
+      cc = b
+      b = a
+      a = (t1 + t2) & 4294967295
+      i = i + 1
+   store64(c, (load64(c) + a) & 4294967295)
+   store64(c + 8, (load64(c + 8) + b) & 4294967295)
+   store64(c + 16, (load64(c + 16) + cc) & 4294967295)
+   store64(c + 24, (load64(c + 24) + d) & 4294967295)
+   store64(c + 32, (load64(c + 32) + e) & 4294967295)
+   store64(c + 40, (load64(c + 40) + f) & 4294967295)
+   store64(c + 48, (load64(c + 48) + g) & 4294967295)
+   store64(c + 56, (load64(c + 56) + h) & 4294967295)
+   return 0
+
+fun rotr(x, n):
+   return (x >> n) | (x << (64 - n))
+
+fun sha512_block(c, p):
+   w = c + 256
+   i = 0
+   cyc i < 16:
+      store64(w + i * 8, (be32(p + i * 8) << 32) | be32(p + i * 8 + 4))
+      i = i + 1
+   cyc i < 80:
+      x = load64(w + (i - 15) * 8)
+      y = load64(w + (i - 2) * 8)
+      s0 = rotr(x, 1) ^ rotr(x, 8) ^ (x >> 7)
+      s1 = rotr(y, 19) ^ rotr(y, 61) ^ (y >> 6)
+      store64(w + i * 8, load64(w + (i - 16) * 8) + s0 + load64(w + (i - 7) * 8) + s1)
+      i = i + 1
+   a = load64(c)
+   b = load64(c + 8)
+   cc = load64(c + 16)
+   d = load64(c + 24)
+   e = load64(c + 32)
+   f = load64(c + 40)
+   g = load64(c + 48)
+   h = load64(c + 56)
+   i = 0
+   cyc i < 80:
+      s1 = rotr(e, 14) ^ rotr(e, 18) ^ rotr(e, 41)
+      t1 = h + s1 + (g ^ (e & (f ^ g))) + load64(c + 896 + i * 8) + load64(w + i * 8)
+      s0 = rotr(a, 28) ^ rotr(a, 34) ^ rotr(a, 39)
+      t2 = s0 + ((a & b) ^ (cc & (a ^ b)))
+      h = g
+      g = f
+      f = e
+      e = d + t1
+      d = cc
+      cc = b
+      b = a
+      a = t1 + t2
+      i = i + 1
+   store64(c, load64(c) + a)
+   store64(c + 8, load64(c + 8) + b)
+   store64(c + 16, load64(c + 16) + cc)
+   store64(c + 24, load64(c + 24) + d)
+   store64(c + 32, load64(c + 32) + e)
+   store64(c + 40, load64(c + 40) + f)
+   store64(c + 48, load64(c + 48) + g)
+   store64(c + 56, load64(c + 56) + h)
+   return 0
+
+fun sha_block(c, p):
+   if load64(c + 64) == 256:
+      return sha256_block(c, p)
+   return sha512_block(c, p)
+
+fun sha_add(c, p, n):
+   size = sha_block_bytes(c)
+   fill = load64(c + 72)
+   store64(c + 80, load64(c + 80) + n)
+   i = 0
+   cyc i < n:
+      if fill == 0 and i + size <= n:
+         sha_block(c, p + i)
+         i = i + size
+      else:
+         store8(c + 128 + fill, load8(p + i))
+         fill = fill + 1
+         i = i + 1
+         if fill == size:
+            sha_block(c, c + 128)
+            fill = 0
+   store64(c + 72, fill)
+   return 0
+
+# pad, finish, and write the digest bytes at d
+fun sha_end(c, d):
+   size = sha_block_bytes(c)
+   fill = load64(c + 72)
+   total = load64(c + 80)
+   store8(c + 128 + fill, 128)
+   fill = fill + 1
+   room = size - size / 8
+   if fill > room:
+      cyc fill < size:
+         store8(c + 128 + fill, 0)
+         fill = fill + 1
+      sha_block(c, c + 128)
+      fill = 0
+   cyc fill < size:
+      store8(c + 128 + fill, 0)
+      fill = fill + 1
+   bits = total * 8
+   i = 0
+   cyc i < 8:
+      store8(c + 128 + size - 1 - i, (bits >> (8 * i)) & 255)
+      i = i + 1
+   sha_block(c, c + 128)
+   width = size / 16
+   i = 0
+   cyc i < sha_size(c):
+      v = load64(c + (i / width) * 8)
+      shift = 8 * (width - 1 - (i - (i / width) * width))
+      store8(d + i, (v >> shift) & 255)
+      i = i + 1
+   return 0
+
+# add bytes [off, off+n) of an open file to the hash
+fun sha_range(c, fd, off, n):
+   buf = alloc(65536)
+   done = 0
+   cyc done < n:
+      part = n - done
+      if part > 65536:
+         part = 65536
+      read_at(fd, buf, part, off + done)
+      sha_add(c, buf, part)
+      done = done + part
+   syscall(215, buf, 65536)
+   return 0
+
+# hash a whole file into d; 0, or 1 when it cannot be opened or read
+fun hash_file(c, path, d):
+   fd = open_read(path)
+   if fd < 0:
+      return 1
+   sha_reset(c)
+   buf = alloc(65536)
+   more = 1
+   bad = 0
+   cyc more == 1:
+      r = syscall(63, fd, buf, 65536)
+      if r > 0:
+         sha_add(c, buf, r)
+      else:
+         more = 0
+         if r < 0:
+            bad = 1
+   syscall(215, buf, 65536)
+   syscall(57, fd)
+   if bad == 0:
+      sha_end(c, d)
+   return bad
+
+fun to_hex(p, n, o):
+   digits = "0123456789abcdef"
+   i = 0
+   cyc i < n:
+      b = load8(p + i)
+      store8(o + i * 2, load8(digits + (b >> 4)))
+      store8(o + i * 2 + 1, load8(digits + (b & 15)))
+      i = i + 1
+   store8(o + n * 2, 0)
+   return 0
+
+# the hex digit's value, or 16
+fun hex_value(c):
+   if c >= 48 and c <= 57:
+      return c - 48
+   if c >= 97 and c <= 102:
+      return c - 87
+   if c >= 65 and c <= 70:
+      return c - 55
+   return 16
+
+# read 64 or 128 hex digits at s into d; returns 256, 512, or 0 when it is neither
+fun parse_digest(s, d):
+   n = 0
+   cyc n < 129 and hex_value(load8(s + n)) < 16:
+      n = n + 1
+   if n != 64 and n != 128:
+      return 0
+   i = 0
+   cyc i < n:
+      store8(d + i / 2, hex_value(load8(s + i)) * 16 + hex_value(load8(s + i + 1)))
+      i = i + 2
+   return n * 4
+
+# ---------------------------------------------------------------- hashing commands
+
+fun cmd_hash(bits, argc, argv):
+   c = sha_new(bits)
+   d = alloc(4096)
+   hex = alloc(4096)
+   i = 2
+   cyc i < argc:
+      path = load64(argv + i * 8)
+      if hash_file(c, path, d) != 0:
+         halt("cannot read ", path)
+      to_hex(d, sha_size(c), hex)
+      out(hex)
+      out("  ")
+      out(path)
+      out("\n")
+      i = i + 1
+   return 0
+
+fun cmd_verify(path, text):
+   want = alloc(4096)
+   bits = parse_digest(text, want)
+   if bits == 0 or slen(text) != bits / 4:
+      halt("not a SHA-256 or SHA-512 hex digest: ", text)
+   c = sha_new(bits)
+   d = alloc(4096)
+   if hash_file(c, path, d) != 0:
+      halt("cannot read ", path)
+   if bytes_eq(d, want, bits / 8) == 0:
+      refuse(path, "the hash does not match")
+   out("OK: ")
+   out(path)
+   out("\n")
+   return 0
+
+# a name from a sums file stays inside the current folder and has no control bytes
+fun name_ok(s):
+   if load8(s) == 0 or load8(s) == 47:
+      return 0
+   i = 0
+   start = 1
+   cyc load8(s + i) != 0:
+      ch = load8(s + i)
+      if ch < 32 or ch == 127:
+         return 0
+      if start == 1 and ch == 46:
+         if load8(s + i + 1) == 46:
+            after = load8(s + i + 2)
+            if after == 47 or after == 0:
+               return 0
+      start = 0
+      if ch == 47:
+         start = 1
+      i = i + 1
+   return 1
+
+# split one line: digest to d, returns the name (0 = the line is malformed)
+fun sums_line(line, d, bitsp):
+   bits = parse_digest(line, d)
+   if bits == 0:
+      return 0
+   p = line + bits / 4
+   if load8(p) != 32:
+      return 0
+   if load8(p + 1) != 32 and load8(p + 1) != 42:
+      return 0
+   if name_ok(p + 2) == 0:
+      return 0
+   store64(bitsp, bits)
+   return p + 2
+
+# the whole list is read and checked for form before any file is hashed
+fun cmd_check(sums):
+   lenp = alloc(4096)
+   text = read_small(sums, 1048576, lenp)
+   n = load64(lenp)
+   i = 0
+   cyc i < n:
+      if load8(text + i) == 0:
+         halt("the list has a zero byte: ", sums)
+      if load8(text + i) == 10:
+         store8(text + i, 0)
+         if i > 0:
+            if load8(text + i - 1) == 13:
+               store8(text + i - 1, 0)
+      i = i + 1
+   d = alloc(4096)
+   bitsp = alloc(4096)
+   lines = 0
+   off = 0
+   cyc off < n:
+      line = text + off
+      if load8(line) != 0:
+         if sums_line(line, d, bitsp) == 0:
+            halt("not a \"HASH  NAME\" line with a name inside this folder: ", line)
+         lines = lines + 1
+      off = off + slen(line) + 1
+      cyc off < n and load8(text + off) == 0:
+         off = off + 1
+   if lines == 0:
+      halt("nothing to check in ", sums)
+   small = sha_new(256)
+   large = sha_new(512)
+   got = alloc(4096)
+   failed = 0
+   off = 0
+   cyc off < n:
+      line = text + off
+      if load8(line) != 0:
+         name = sums_line(line, d, bitsp)
+         c = small
+         if load64(bitsp) == 512:
+            c = large
+         if hash_file(c, name, got) != 0:
+            out("FAILED: ")
+            out(name)
+            out(": cannot read it\n")
+            failed = failed + 1
+         else:
+            if bytes_eq(got, d, sha_size(c)) == 1:
+               out("OK: ")
+               out(name)
+               out("\n")
+            else:
+               out("FAILED: ")
+               out(name)
+               out(": the hash does not match\n")
+               failed = failed + 1
+      off = off + slen(line) + 1
+      cyc off < n and load8(text + off) == 0:
+         off = off + 1
+   if failed != 0:
+      return 1
+   return 0
+
+# ---------------------------------------------------------------- big numbers
+# L limbs of 28 bits, least first, one per 8-byte word, two spare words.
+# m: 0 limbs, 8 modulus, 16 -1/n mod 2^28, 24 scratch, 32 R^2 mod n
+
+fun big_new(limbs):
+   return alloc((limbs + 2) * 8)
+
+# k big-endian bytes at p into limbs
+fun big_load(a, limbs, p, k):
+   i = 0
+   cyc i < limbs + 2:
+      store64(a + i * 8, 0)
+      i = i + 1
+   i = 0
+   cyc i < k:
+      byte = load8(p + k - 1 - i)
+      at = (i * 8) / 28
+      off = i * 8 - at * 28
+      store64(a + at * 8, load64(a + at * 8) | ((byte << off) & 268435455))
+      if off > 20:
+         store64(a + at * 8 + 8, load64(a + at * 8 + 8) | (byte >> (28 - off)))
+      i = i + 1
+   return 0
+
+fun big_save(a, p, k):
+   i = 0
+   cyc i < k:
+      at = (i * 8) / 28
+      off = i * 8 - at * 28
+      v = load64(a + at * 8) >> off
+      if off > 20:
+         v = v | (load64(a + at * 8 + 8) << (28 - off))
+      store8(p + k - 1 - i, v & 255)
+      i = i + 1
+   return 0
+
+# 1 when a >= b over count limbs
+fun big_ge(a, b, count):
+   i = count - 1
+   cyc i >= 0:
+      x = load64(a + i * 8)
+      y = load64(b + i * 8)
+      if x > y:
+         return 1
+      if x < y:
+         return 0
+      i = i - 1
+   return 1
+
+fun big_sub(a, b, count):
+   borrow = 0
+   i = 0
+   cyc i < count:
+      v = load64(a + i * 8) - load64(b + i * 8) - borrow
+      borrow = 0
+      if v < 0:
+         borrow = 1
+         v = v + 268435456
+      store64(a + i * 8, v)
+      i = i + 1
+   return 0
+
+# Montgomery product r = a*b/R mod n (a, b below n)
+fun mont_mul(r, a, b, m):
+   limbs = load64(m)
+   n = load64(m + 8)
+   n0 = load64(m + 16)
+   t = load64(m + 24)
+   i = 0
+   cyc i < limbs + 2:
+      store64(t + i * 8, 0)
+      i = i + 1
+   top = limbs * 8
+   i = 0
+   cyc i < limbs:
+      bi = load64(b + i * 8)
+      carry = 0
+      j = 0
+      cyc j < top:
+         v = load64(t + j) + load64(a + j) * bi + carry
+         store64(t + j, v & 268435455)
+         carry = v >> 28
+         j = j + 8
+      v = load64(t + top) + carry
+      store64(t + top, v & 268435455)
+      store64(t + top + 8, v >> 28)
+      q = (load64(t) * n0) & 268435455
+      carry = (load64(t) + q * load64(n)) >> 28
+      j = 8
+      cyc j < top:
+         v = load64(t + j) + q * load64(n + j) + carry
+         store64(t + j - 8, v & 268435455)
+         carry = v >> 28
+         j = j + 8
+      v = load64(t + top) + carry
+      store64(t + top - 8, v & 268435455)
+      store64(t + top, load64(t + top + 8) + (v >> 28))
+      i = i + 1
+   if big_ge(t, n, limbs + 1) == 1:
+      big_sub(t, n, limbs + 1)
+   i = 0
+   cyc i < limbs + 2:
+      store64(r + i * 8, load64(t + i * 8))
+      i = i + 1
+   return 0
+
+# prepare for an odd modulus of k bytes at p
+fun mont_new(p, k):
+   limbs = (k * 8) / 28 + 2
+   m = alloc(4096)
+   n = big_new(limbs)
+   big_load(n, limbs, p, k)
+   store64(m, limbs)
+   store64(m + 8, n)
+   n0 = load64(n)
+   x = 1
+   i = 0
+   cyc i < 5:
+      y = (2 - ((n0 * x) & 268435455)) & 268435455
+      x = (x * y) & 268435455
+      i = i + 1
+   store64(m + 16, (0 - x) & 268435455)
+   store64(m + 24, big_new(limbs))
+   r = big_new(limbs)
+   store64(r, 1)
+   i = 0
+   cyc i < 56 * limbs:
+      carry = 0
+      j = 0
+      cyc j <= limbs:
+         v = load64(r + j * 8) * 2 + carry
+         store64(r + j * 8, v & 268435455)
+         carry = v >> 28
+         j = j + 1
+      if big_ge(r, n, limbs + 1) == 1:
+         big_sub(r, n, limbs + 1)
+      i = i + 1
+   store64(m + 32, r)
+   return m
+
+# ---------------------------------------------------------------- RSA
+# key: 0 modulus bytes, 8 their count, 16 exponent
+
+# s^e mod n, k bytes in and out; s must be below n
+fun rsa_public(key, sig, em):
+   k = load64(key + 8)
+   e = load64(key + 16)
+   m = mont_new(load64(key), k)
+   limbs = load64(m)
+   s = big_new(limbs)
+   big_load(s, limbs, sig, k)
+   if big_ge(s, load64(m + 8), limbs + 1) == 1:
+      return 0
+   base = big_new(limbs)
+   acc = big_new(limbs)
+   one = big_new(limbs)
+   store64(one, 1)
+   mont_mul(base, s, load64(m + 32), m)
+   mont_mul(acc, one, load64(m + 32), m)
+   bit = 62
+   cyc bit >= 0:
+      mont_mul(acc, acc, acc, m)
+      if ((e >> bit) & 1) == 1:
+         mont_mul(acc, acc, base, m)
+      bit = bit - 1
+   mont_mul(acc, acc, one, m)
+   big_save(acc, em, k)
+   return 1
+
+# the DigestInfo header PKCS#1 v1.5 puts before the digest (19 bytes)
+fun digest_info(bits, p):
+   n = bits / 8
+   store8(p, 48)
+   store8(p + 1, 17 + n)
+   store8(p + 2, 48)
+   store8(p + 3, 13)
+   store8(p + 4, 6)
+   store8(p + 5, 9)
+   store8(p + 6, 96)
+   store8(p + 7, 134)
+   store8(p + 8, 72)
+   store8(p + 9, 1)
+   store8(p + 10, 101)
+   store8(p + 11, 3)
+   store8(p + 12, 4)
+   store8(p + 13, 2)
+   if bits == 256:
+      store8(p + 14, 1)
+   else:
+      store8(p + 14, 3)
+   store8(p + 15, 5)
+   store8(p + 16, 0)
+   store8(p + 17, 4)
+   store8(p + 18, n)
+   return 0
+
+# 1 when sig is this key's signature of the digest; the whole block is rebuilt
+# and compared, so nothing in it is left unread
+fun rsa_check(key, sig, sig_len, digest, bits):
+   k = load64(key + 8)
+   if sig_len != k:
+      return 0
+   em = alloc(4096)
+   if rsa_public(key, sig, em) == 0:
+      return 0
+   want = alloc(4096)
+   n = bits / 8
+   store8(want, 0)
+   store8(want + 1, 1)
+   i = 2
+   cyc i < k - n - 20:
+      store8(want + i, 255)
+      i = i + 1
+   store8(want + i, 0)
+   digest_info(bits, want + i + 1)
+   mcopy(want + k - n, digest, n)
+   return bytes_eq(em, want, k)
+
+# ---------------------------------------------------------------- public keys
+
+# the value of a base64 character, or 64
+fun b64_value(c):
+   if c >= 65 and c <= 90:
+      return c - 65
+   if c >= 97 and c <= 122:
+      return c - 71
+   if c >= 48 and c <= 57:
+      return c + 4
+   if c == 43:
+      return 62
+   if c == 47:
+      return 63
+   return 64
+
+fun starts(s, pre):
+   i = 0
+   cyc load8(pre + i) != 0:
+      if load8(s + i) != load8(pre + i):
+         return 0
+      i = i + 1
+   return 1
+
+# the bytes between the BEGIN and END lines, decoded in place; returns the count
+fun pem_decode(text, path):
+   head = "-----BEGIN PUBLIC KEY-----"
+   p = text + slen(head)
+   n = 0
+   acc = 0
+   have = 0
+   pad = 0
+   cyc load8(p) != 45:
+      c = load8(p)
+      if c == 0:
+         halt("the PEM key has no END line: ", path)
+      if c != 10 and c != 13 and c != 32:
+         if c == 61:
+            pad = pad + 1
+         else:
+            v = b64_value(c)
+            if v == 64 or pad != 0:
+               halt("the PEM key is not valid base64: ", path)
+            acc = ((acc << 6) | v) & 16777215
+            have = have + 6
+            if have >= 8:
+               have = have - 8
+               store8(text + n, (acc >> have) & 255)
+               n = n + 1
+      p = p + 1
+   if starts(p, "-----END PUBLIC KEY-----") == 0 or pad > 2:
+      halt("the PEM key has a wrong END line: ", path)
+   return n
+
+# one DER element at *pos with this tag: returns its content, moves *pos past
+# it, and puts the content length at lenp
+fun der(pos, end, tag, lenp):
+   p = load64(pos)
+   if p + 2 > end:
+      halt("the public key is cut short", "")
+   if load8(p) != tag:
+      halt("this is not an RSA public key", "")
+   n = load8(p + 1)
+   p = p + 2
+   if n >= 128:
+      count = n - 128
+      if count < 1 or count > 2 or p + count > end:
+         halt("the public key has a wrong length", "")
+      n = 0
+      i = 0
+      cyc i < count:
+         n = n * 256 + load8(p + i)
+         i = i + 1
+      p = p + count
+   if p + n > end:
+      halt("the public key is cut short", "")
+   store64(lenp, n)
+   store64(pos, p + n)
+   return p
+
+fun load_key(path):
+   lenp = alloc(4096)
+   data = read_small(path, 16384, lenp)
+   n = load64(lenp)
+   if starts(data, "-----BEGIN PUBLIC KEY-----") == 1:
+      n = pem_decode(data, path)
+   pos = alloc(4096)
+   store64(pos, data)
+   seq = der(pos, data + n, 48, lenp)
+   if load64(pos) != data + n:
+      halt("there are bytes after the public key: ", path)
+   end = seq + load64(lenp)
+   store64(pos, seq)
+   alg = der(pos, end, 48, lenp)
+   if load64(lenp) != 13 or is_rsa_oid(alg) == 0:
+      halt("this is not an RSA public key: ", path)
+   bit = der(pos, end, 3, lenp)
+   bit_end = bit + load64(lenp)
+   if load64(lenp) < 1 or load8(bit) != 0 or load64(pos) != end:
+      halt("this is not an RSA public key: ", path)
+   store64(pos, bit + 1)
+   inner = der(pos, bit_end, 48, lenp)
+   inner_end = inner + load64(lenp)
+   if inner_end != bit_end:
+      halt("this is not an RSA public key: ", path)
+   store64(pos, inner)
+   modulus = der(pos, inner_end, 2, lenp)
+   k = load64(lenp)
+   if k > 0:
+      if load8(modulus) == 0:
+         modulus = modulus + 1
+         k = k - 1
+   exp = der(pos, inner_end, 2, lenp)
+   elen = load64(lenp)
+   if load64(pos) != inner_end or elen < 1 or elen > 5:
+      halt("this is not an RSA public key: ", path)
+   e = 0
+   i = 0
+   cyc i < elen:
+      e = e * 256 + load8(exp + i)
+      i = i + 1
+   if k < 256 or k > 1024:
+      halt("only RSA keys of 2048 to 8192 bits are accepted: ", path)
+   if load8(modulus) < 128 or (load8(modulus + k - 1) & 1) == 0:
+      halt("this is not a usable RSA modulus: ", path)
+   if e < 3 or e > 4294967295 or (e & 1) == 0:
+      halt("this is not a usable RSA exponent: ", path)
+   key = alloc(4096)
+   store64(key, modulus)
+   store64(key + 8, k)
+   store64(key + 16, e)
+   return key
+
+# OID 1.2.840.113549.1.1.1 followed by NULL
+fun is_rsa_oid(p):
+   want = alloc(4096)
+   store8(want, 6)
+   store8(want + 1, 9)
+   store8(want + 2, 42)
+   store8(want + 3, 134)
+   store8(want + 4, 72)
+   store8(want + 5, 134)
+   store8(want + 6, 247)
+   store8(want + 7, 13)
+   store8(want + 8, 1)
+   store8(want + 9, 1)
+   store8(want + 10, 1)
+   store8(want + 11, 5)
+   store8(want + 12, 0)
+   return bytes_eq(p, want, 13)
+
+fun cmd_rsa(key_path, sig_path, path, bits):
+   key = load_key(key_path)
+   lenp = alloc(4096)
+   sig = read_small(sig_path, 1024, lenp)
+   c = sha_new(bits)
+   d = alloc(4096)
+   if hash_file(c, path, d) != 0:
+      halt("cannot read ", path)
+   if rsa_check(key, sig, load64(lenp), d, bits) == 0:
+      refuse(path, "the signature does not match this file and key")
+   out("OK: ")
+   out(path)
+   out(": signature verified\n")
+   return 0
+
+# ---------------------------------------------------------------- Android Verified Boot
+
+# the bytes [off, off+n) lie inside a block of total bytes
+fun inside(off, n, total):
+   if off < 0 or n < 0 or off > total:
+      return 0
+   if n > total - off:
+      return 0
+   return 1
+
+# a hash descriptor's digest must match the start of this image
+fun avb_hash_desc(image, fd, p, size, data_size):
+   if size < 116:
+      halt("a hash descriptor is too short in ", image)
+   image_size = be64(p, "image size")
+   name_len = be32(p + 40)
+   salt_len = be32(p + 44)
+   digest_len = be32(p + 48)
+   if name_len > 256 or salt_len > 1024 or digest_len > 64 or 116 + name_len + salt_len + digest_len > size:
+      halt("a hash descriptor has wrong lengths in ", image)
+   bits = 0
+   if same(p + 8, "sha256") == 1:
+      bits = 256
+   if same(p + 8, "sha512") == 1:
+      bits = 512
+   if bits == 0 or digest_len != bits / 8:
+      refuse(image, "a hash descriptor uses a hash this tool does not accept")
+   if image_size != data_size:
+      refuse(image, "the signed size differs from the size in the footer")
+   salt = p + 116 + name_len
+   c = sha_new(bits)
+   sha_add(c, salt, salt_len)
+   sha_range(c, fd, 0, image_size)
+   d = alloc(4096)
+   sha_end(c, d)
+   if bytes_eq(d, salt + salt_len, digest_len) == 0:
+      refuse(image, "the image does not match its signed hash")
+   return 0
+
+fun note_name(what, p, n):
+   s = alloc(4096)
+   mcopy(s, p, n)
+   i = 0
+   cyc i < n:
+      if load8(s + i) < 32 or load8(s + i) >= 127:
+         store8(s + i, 63)
+      i = i + 1
+   out(what)
+   out(s)
+   out("\n")
+   return 0
+
+# av: 0 image, 8 file, 16 descriptors, 24 their size, 32 bytes covered by the
+# footer (0 - 1 = a vbmeta image without a footer)
+fun avb_descriptors(av):
+   image = load64(av)
+   p = load64(av + 16)
+   total = load64(av + 24)
+   data_size = load64(av + 32)
+   off = 0
+   hashes = 0
+   cyc off < total:
+      if inside(off, 16, total) == 0:
+         halt("a descriptor is cut short in ", image)
+      tag = be64(p + off, "descriptor tag")
+      size = be64(p + off + 8, "descriptor size")
+      if inside(off + 16, size, total) == 0:
+         halt("a descriptor is cut short in ", image)
+      body = p + off + 16
+      if tag == 2:
+         if data_size >= 0:
+            avb_hash_desc(image, load64(av + 8), body, size, data_size)
+            hashes = hashes + 1
+         else:
+            if size >= 116 and be32(body + 40) <= 256 and 116 + be32(body + 40) <= size:
+               note_name("not checked here (verify that image itself): ", body + 116, be32(body + 40))
+      if tag == 1:
+         if data_size >= 0:
+            refuse(image, "hash tree images are not supported yet")
+         out("not checked here: a hash tree partition\n")
+      if tag == 4:
+         out("not checked here: a chained partition\n")
+      if tag > 4:
+         refuse(image, "it has a descriptor type this tool does not know")
+      off = off + 16 + size
+   if data_size >= 0 and hashes != 1:
+      refuse(image, "a signed image must carry exactly one hash of itself")
+   return 0
+
+fun cmd_avb(image, key_path):
+   key = load_key(key_path)
+   if load64(key + 16) != 65537:
+      halt("AVB keys use the exponent 65537: ", key_path)
+   fd = open_read(image)
+   if fd < 0:
+      halt("cannot open ", image)
+   size = syscall(62, fd, 0, 2)
+   if size < 256:
+      refuse(image, "too small to carry a signature")
+   foot = alloc(4096)
+   read_at(fd, foot, 64, size - 64)
+   at = 0
+   room = size
+   data_size = 0 - 1
+   if starts(foot, "AVBf") == 1:
+      if be32(foot + 4) != 1:
+         refuse(image, "unknown footer version")
+      data_size = be64(foot + 12, "image size")
+      at = be64(foot + 20, "vbmeta offset")
+      room = be64(foot + 28, "vbmeta size")
+      if inside(at, room, size - 64) == 0 or data_size > at:
+         refuse(image, "the footer points outside the image")
+   if room < 256:
+      refuse(image, "not signed: no AVB data")
+   head = alloc(4096)
+   read_at(fd, head, 256, at)
+   if starts(head, "AVB0") == 0:
+      refuse(image, "not signed: no AVB data")
+   if be32(head + 4) != 1:
+      refuse(image, "needs a newer AVB version than this tool knows")
+   auth = be64(head + 12, "authentication size")
+   aux = be64(head + 20, "auxiliary size")
+   if auth > 65536 or aux > 4194304 or inside(256 + auth, aux, room) == 0:
+      refuse(image, "the AVB block sizes are wrong")
+   alg = be32(head + 28)
+   if alg == 0:
+      refuse(image, "not signed (algorithm NONE)")
+   if alg > 6:
+      refuse(image, "unknown signature algorithm")
+   bits = 256
+   key_bytes = 256
+   if alg == 2 or alg == 5:
+      key_bytes = 512
+   if alg == 3 or alg == 6:
+      key_bytes = 1024
+   if alg >= 4:
+      bits = 512
+   if be32(head + 120) != 0:
+      refuse(image, "its flags turn verification off")
+   hash_at = be64(head + 32, "hash offset")
+   hash_len = be64(head + 40, "hash size")
+   sig_at = be64(head + 48, "signature offset")
+   sig_len = be64(head + 56, "signature size")
+   pk_at = be64(head + 64, "key offset")
+   pk_len = be64(head + 72, "key size")
+   desc_at = be64(head + 96, "descriptor offset")
+   desc_len = be64(head + 104, "descriptor size")
+   if inside(hash_at, hash_len, auth) == 0 or inside(sig_at, sig_len, auth) == 0:
+      refuse(image, "the signature lies outside its block")
+   if inside(pk_at, pk_len, aux) == 0 or inside(desc_at, desc_len, aux) == 0:
+      refuse(image, "the key or descriptors lie outside their block")
+   if hash_len != bits / 8 or sig_len != key_bytes or pk_len != 8 + 2 * key_bytes:
+      refuse(image, "sizes do not fit the signature algorithm")
+   blocks = alloc(auth + aux + 4096)
+   read_at(fd, blocks, auth + aux, at + 256)
+   c = sha_new(bits)
+   sha_add(c, head, 256)
+   sha_add(c, blocks + auth, aux)
+   d = alloc(4096)
+   sha_end(c, d)
+   if bytes_eq(d, blocks + hash_at, hash_len) == 0:
+      refuse(image, "the AVB data does not match its own hash")
+   pk = blocks + auth + pk_at
+   if be32(pk) != key_bytes * 8 or load64(key + 8) != key_bytes:
+      refuse(image, "it is signed with a different key")
+   if bytes_eq(pk + 8, load64(key), key_bytes) == 0:
+      refuse(image, "it is signed with a different key")
+   if rsa_check(key, blocks + sig_at, sig_len, d, bits) == 0:
+      refuse(image, "the signature is not valid")
+   av = alloc(4096)
+   store64(av, image)
+   store64(av + 8, fd)
+   store64(av + 16, blocks + auth + desc_at)
+   store64(av + 24, desc_len)
+   store64(av + 32, data_size)
+   avb_descriptors(av)
+   syscall(57, fd)
+   out("OK: ")
+   out(image)
+   out(": signature verified, rollback index ")
+   out(number(be64(head + 112, "rollback index")))
+   out("\n")
+   return 0
+
+fun number(v):
+   s = alloc(4096)
+   i = 40
+   more = 1
+   cyc more == 1:
+      i = i - 1
+      store8(s + i, 48 + v - (v / 10) * 10)
+      v = v / 10
+      if v == 0:
+         more = 0
+   return s + i
+
+# ---------------------------------------------------------------- entry
+
+fun usage():
+   err("usage: proar_secsuite sha256|sha512 FILE...\n")
+   err("       proar_secsuite verify FILE HASH\n")
+   err("       proar_secsuite check SUMSFILE\n")
+   err("       proar_secsuite rsa-verify PUBKEY SIGNATURE FILE [sha256|sha512]\n")
+   err("       proar_secsuite avb-verify IMAGE PUBKEY\n")
+   return 2
+
+fun run(argc, argv):
+   if argc < 3:
+      return usage()
+   cmd = load64(argv + 8)
+   first = load64(argv + 16)
+   if same(cmd, "sha256") == 1:
+      return cmd_hash(256, argc, argv)
+   if same(cmd, "sha512") == 1:
+      return cmd_hash(512, argc, argv)
+   if same(cmd, "verify") == 1 and argc == 4:
+      return cmd_verify(first, load64(argv + 24))
+   if same(cmd, "check") == 1 and argc == 3:
+      return cmd_check(first)
+   if same(cmd, "rsa-verify") == 1 and argc >= 5 and argc <= 6:
+      bits = 256
+      if argc == 6:
+         word = load64(argv + 40)
+         bits = 0
+         if same(word, "sha256") == 1:
+            bits = 256
+         if same(word, "sha512") == 1:
+            bits = 512
+         if bits == 0:
+            return usage()
+      return cmd_rsa(first, load64(argv + 24), load64(argv + 32), bits)
+   if same(cmd, "avb-verify") == 1 and argc == 4:
+      return cmd_avb(first, load64(argv + 24))
+   return usage()
+
+fun main_entry():
+   buf = alloc(131072)
+   fd = open_read("/proc/self/cmdline")
+   got = 0
+   more = 1
+   if fd < 0:
+      halt("cannot read the arguments", "")
+   cyc more == 1:
+      r = syscall(63, fd, buf + got, 131000 - got)
+      if r <= 0:
+         more = 0
+      else:
+         got = got + r
+   if got >= 131000:
+      halt("too many arguments", "")
+   argv = alloc(65536)
+   argc = 0
+   i = 0
+   cyc i < got:
+      if argc >= 4096:
+         halt("too many arguments", "")
+      store64(argv + argc * 8, buf + i)
+      argc = argc + 1
+      i = i + slen(buf + i) + 1
+   code = run(argc, argv)
+   syscall(94, code)
+   return 0
+
+main_entry()
+return 0

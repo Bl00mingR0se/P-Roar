@@ -33,7 +33,7 @@ jobs:
           INQ="$PWD/inq_driver"
           chmod +x "$INQ"
           mkdir -p out
-          for tool in inq_imgbuild proar proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_gen_cpucaps proar_gen_sysreg proar_graph proar_hidl proar_iso proar_java proar_jvm proar_kpack proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack p_loader p_whisper proar_rust2inq proar_cpp2inq proar_bootimg proar_unpack proar_ktc proar_ktgen proar_ktcheck; do
+          for tool in inq_imgbuild proar proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_gen_cpucaps proar_gen_sysreg proar_graph proar_hidl proar_iso proar_java proar_jvm proar_kpack proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_secsuite proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack p_loader p_whisper proar_rust2inq proar_cpp2inq proar_bootimg proar_unpack proar_ktc proar_ktgen proar_ktcheck; do
             echo "=== Emitting out/${tool}-arm64 ==="
             "$INQ" --emit-arm64 "tools/${tool}.inq" "out/${tool}-arm64"
             test -s "out/${tool}-arm64"
@@ -82,6 +82,19 @@ jobs:
           python3 tests/sign/check_sign.py bin-test/proar_sign bin-test/proar_zip
           python3 tests/kt/check_kt.py bin-test/proar_kotlin
           ANDROID_JAR=/usr/lib/android-sdk/platforms/android-23/android.jar python3 tests/front/check_proar.py bin-test
+
+      # ---- security suite: answers from coreutils, openssl and Android's avbtool ----
+      - name: Test the security suite and the auditors
+        run: |
+          set -euo pipefail
+          python3 tests/check_precedence.py tools/proar_secsuite.inq tools/proar_sec.inq tools/proar_sepolicy_check.inq
+          # avbtool at android-16.0.0_r1, fetched by its commit hash
+          git init -q /tmp/avb
+          git -C /tmp/avb fetch -q --depth 1 https://android.googlesource.com/platform/external/avb 5ac0c3a071d811846a62412383dd6e259f341e6e
+          git -C /tmp/avb checkout -q FETCH_HEAD
+          test "$(git -C /tmp/avb rev-parse HEAD)" = 5ac0c3a071d811846a62412383dd6e259f341e6e
+          AVBTOOL=/tmp/avb/avbtool.py python3 tests/sec/check_secsuite.py bin-test/proar_secsuite
+          python3 tests/sec/check_audit.py bin-test/proar_sec bin-test/proar_sepolicy_check
 
       # Real GitHub archives, fetched over https and checked by SHA-256, must
       # unpack to the same files that unzip and tar give.
