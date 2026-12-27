@@ -375,6 +375,63 @@ fun link_file(g, a):
    link_imports_and_operators(g, a)
    return 0
 
+# 1 when pkg is the first n bytes of path, or a package below them
+fun in_tree(pkg, path, n):
+   i = 0
+   cyc i < n:
+      if load8(pkg + i) != load8(path + i):
+         return 0
+      i = i + 1
+   if load8(pkg + n) == 0:
+      return 1
+   if load8(pkg + n) == 46:
+      return 1
+   return 0
+
+# an import needs its package to exist, even when nothing in it is used: give
+# file a one file of the longest source package the import path goes through
+fun need_package(g, a, path):
+   n = 0
+   c = load8(path)
+   cyc c != 0 and c != 1 and c != 32:
+      n = n + 1
+      c = load8(path + n)
+   cyc n > 0:
+      n = n - 1
+      if load8(path + n) == 46:
+         if package_edge(g, a, path, n) == 1:
+            return 0
+   return 0
+
+# 1 when the first n bytes of path are a source package and a can see it now
+fun package_edge(g, a, path, n):
+   if in_tree(load64(file_rec(g, a) + 8), path, n) == 1:
+      return 1
+   files = load64(g + 8)
+   found = files
+   b = 0
+   cyc b < files:
+      if in_tree(load64(file_rec(g, b) + 8), path, n) == 1:
+         if has_edge(g, a, b) == 1:
+            return 1
+         if found == files:
+            found = b
+      b = b + 1
+   if found == files:
+      return 0
+   add_edge(g, a, found)
+   return 1
+
+fun link_packages(g, a):
+   r = file_rec(g, a)
+   p = load64(r + 24)
+   end = load64(r + 32)
+   cyc p < end:
+      if is_key(p, "import") == 1:
+         need_package(g, a, field(p))
+      p = next_line(g, p)
+   return 0
+
 # Tarjan's strongly connected groups. A group is finished only after every
 # group it needs, so the order of finishing is the order of compiling.
 fun visit(g, v):
@@ -529,6 +586,11 @@ fun run(args):
    a = 0
    cyc a < n:
       link_file(g, a)
+      a = a + 1
+   # after the links for names, which often bring the package along already
+   a = 0
+   cyc a < n:
+      link_packages(g, a)
       a = a + 1
    v = 0
    cyc v < n:

@@ -123,6 +123,29 @@ def compare(bindir, label, files, main, packet_bytes, want_packets=0, find="PATH
         shutil.rmtree(work, ignore_errors=True)
 
 
+def unused_imports(bindir):
+    """An import nothing uses still needs its package to be there, or kotlinc
+    stops. The files that name these packages come first in the list."""
+    d = tempfile.mkdtemp(prefix="imports-")
+    try:
+        sources = {
+            "Main.kt": "package start\nimport p.q.*\nimport r.*\nimport u.Box.inner\nfun main() { println(one()) }\n",
+            "One.kt": "package start\nimport s.t.*\nfun one(): Int = 1\n",
+            "Pq.kt": "package p.q\nfun pq(): Int = 2\n",
+            "Rs.kt": "package r.s\nfun rs(): Int = 3\n",
+            "St.kt": "package s.t\nimport start.*\nfun st(): Int = 4\n",
+            "Box.kt": "package u\nobject Box { val inner: Int = 5 }\n",
+        }
+        paths = []
+        for name, text in sources.items():
+            paths.append(os.path.join(d, name))
+            with open(paths[-1], "w") as f:
+                f.write(text)
+        compare(bindir, "unused imports", paths, "start.MainKt", 1, 4)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 # ---- random projects: files that reference each other in the ways kotlin allows
 def project(seed, out):
     r = random.Random(seed)
@@ -278,6 +301,7 @@ def main():
     compare(bindir, "hand-written, smallest packets", files, "app.MainKt", 1, 8)
     compare(bindir, "hand-written, small packets", files, "app.MainKt", 400, 3, "JAVA_HOME")
     compare(bindir, "hand-written, one packet", files, "app.MainKt", 1000000, 1, "JAVACMD")
+    unused_imports(bindir)
     ran = skipped = 0
     seed = 0
     while ran < seeds and seed < seeds * 3:
