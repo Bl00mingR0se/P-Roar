@@ -27,6 +27,10 @@ fun apk_sig_v3_id_lo():
 
 # --- Signature Algorithm IDs (AOSP v2/v3 spec) ---
 fun sig_alg_rsa_pss_sha256():
+   # 0x0101 (257)
+   return 257
+
+fun sig_alg_rsa_pkcs1_sha256():
    # 0x0103 (259)
    return 259
 
@@ -242,3 +246,624 @@ fun sign_patch_eocd_cd_off(buf, eocd_off, cap, new_cd_off):
 fun main():
    say("PROAR_SIGN PTOOL_1024 READY")
    return 0
+
+# ---- sign: APK Signature Scheme v2, RSA with SHA-256 (PKCS#1 v1.5) ----
+# usage: proar_sign sign IN.apk OUT.apk KEY.pem CERT.pem
+# The layout is apksigner's with only v2 enabled: zeros up to a 4 KB boundary,
+# then the signing block padded to 4 KB. Content digests are computed here; RSA
+# and PEM to DER use openssl (Termux: pkg install openssl-tool), which asks for
+# a key passphrase on the terminal itself, so this program never sees it.
+# Android 7+ verifies v2; Android 6 and older need v1, which is not produced.
+#
+# st slots: 0 sha table, 8 chunk buffer, 16 digests, 24 chunk count, 32 envp,
+# 40 openssl path, 48 temp dir, 56 out tmp path (0 when none), 64 path buffer,
+# 72 in fd, 80 out fd, 88 temp dir made
+
+fun g_len(p):
+   n = 0
+   cyc load8(p + n) != 0:
+      n = n + 1
+   return n
+
+fun g_err(s):
+   syscall(64, 2, s, g_len(s))
+   return 0
+
+fun g_copy_str(dst, at, src):
+   i = 0
+   cyc load8(src + i) != 0:
+      if at + i >= 4090:
+         return at + i
+      store8(dst + at + i, load8(src + i))
+      i = i + 1
+   store8(dst + at + i, 0)
+   return at + i
+
+# TEMPDIR/name in the path buffer
+fun g_temp(st, name):
+   buf = load64(st + 64)
+   at = g_copy_str(buf, 0, load64(st + 48))
+   at = g_copy_str(buf, at, "/")
+   g_copy_str(buf, at, name)
+   return buf
+
+fun g_cleanup(st):
+   if load64(st + 88) == 1:
+      syscall(35, 0 - 100, g_temp(st, "cert.der"), 0)
+      syscall(35, 0 - 100, g_temp(st, "pub.pem"), 0)
+      syscall(35, 0 - 100, g_temp(st, "pub.der"), 0)
+      syscall(35, 0 - 100, g_temp(st, "signed.bin"), 0)
+      syscall(35, 0 - 100, g_temp(st, "sig.bin"), 0)
+      syscall(35, 0 - 100, load64(st + 48), 512)
+      store64(st + 88, 0)
+   return 0
+
+fun g_fail(st, why, detail, hint):
+   g_err("proar_sign halt! ")
+   g_err(why)
+   g_err(detail)
+   g_err("\n  Hint: ")
+   g_err(hint)
+   g_err("\n  nothing was written\n")
+   if st != 0:
+      g_cleanup(st)
+      if load64(st + 56) != 0:
+         syscall(35, 0 - 100, load64(st + 56), 0)
+   syscall(94, 1)
+   return 0
+
+fun g_alloc(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if p < 0:
+      g_fail(0, "out of memory", "", "close other programs")
+   return p
+
+# ---- SHA-256 (FIPS 180-4)
+fun g_hex8(s, at):
+   v = 0
+   i = at
+   cyc i < at + 8:
+      c = load8(s + i)
+      if c >= 97:
+         v = v * 16 + c - 87
+      else:
+         v = v * 16 + c - 48
+      i = i + 1
+   return v
+
+fun g_sha_words(k, at, s):
+   i = 0
+   cyc i < 8:
+      store64(k + (at + i) * 8, g_hex8(s, i * 8))
+      i = i + 1
+   return 0
+
+fun g_sha_init(k):
+   g_sha_words(k, 0, "428a2f9871374491b5c0fbcfe9b5dba53956c25b59f111f1923f82a4ab1c5ed5")
+   g_sha_words(k, 8, "d807aa9812835b01243185be550c7dc372be5d7480deb1fe9bdc06a7c19bf174")
+   g_sha_words(k, 16, "e49b69c1efbe47860fc19dc6240ca1cc2de92c6f4a7484aa5cb0a9dc76f988da")
+   g_sha_words(k, 24, "983e5152a831c66db00327c8bf597fc7c6e00bf3d5a7914706ca635114292967")
+   g_sha_words(k, 32, "27b70a852e1b21384d2c6dfc53380d13650a7354766a0abb81c2c92e92722c85")
+   g_sha_words(k, 40, "a2bfe8a1a81a664bc24b8b70c76c51a3d192e819d6990624f40e3585106aa070")
+   g_sha_words(k, 48, "19a4c1161e376c082748774c34b0bcb5391c0cb34ed8aa4a5b9cca4f682e6ff3")
+   g_sha_words(k, 56, "748f82ee78a5636f84c878148cc7020890befffaa4506cebbef9a3f7c67178f2")
+   g_sha_words(k, 64, "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19")
+   return 0
+
+# one 64-byte block; state at k + 576, message schedule at k + 640
+fun g_sha_block(k, p):
+   w = k + 640
+   t = 0
+   cyc t < 16:
+      q = p + t * 4
+      store64(w + t * 8, (load8(q) << 24) | (load8(q + 1) << 16) | (load8(q + 2) << 8) | load8(q + 3))
+      t = t + 1
+   cyc t < 64:
+      x = load64(w + (t - 15) * 8)
+      y = load64(w + (t - 2) * 8)
+      s0 = (((x >> 7) | (x << 25)) ^ ((x >> 18) | (x << 14)) ^ (x >> 3)) & 4294967295
+      s1 = (((y >> 17) | (y << 15)) ^ ((y >> 19) | (y << 13)) ^ (y >> 10)) & 4294967295
+      store64(w + t * 8, (load64(w + (t - 16) * 8) + s0 + load64(w + (t - 7) * 8) + s1) & 4294967295)
+      t = t + 1
+   h = k + 576
+   a = load64(h)
+   b = load64(h + 8)
+   c = load64(h + 16)
+   d = load64(h + 24)
+   e = load64(h + 32)
+   f = load64(h + 40)
+   g = load64(h + 48)
+   v = load64(h + 56)
+   t = 0
+   cyc t < 64:
+      e1 = (((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7))) & 4294967295
+      t1 = v + e1 + ((e & f) ^ ((e ^ 4294967295) & g)) + load64(k + t * 8) + load64(w + t * 8)
+      a0 = (((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10))) & 4294967295
+      t2 = a0 + ((a & b) ^ (a & c) ^ (b & c))
+      v = g
+      g = f
+      f = e
+      e = (d + t1) & 4294967295
+      d = c
+      c = b
+      b = a
+      a = (t1 + t2) & 4294967295
+      t = t + 1
+   store64(h, (load64(h) + a) & 4294967295)
+   store64(h + 8, (load64(h + 8) + b) & 4294967295)
+   store64(h + 16, (load64(h + 16) + c) & 4294967295)
+   store64(h + 24, (load64(h + 24) + d) & 4294967295)
+   store64(h + 32, (load64(h + 32) + e) & 4294967295)
+   store64(h + 40, (load64(h + 40) + f) & 4294967295)
+   store64(h + 48, (load64(h + 48) + g) & 4294967295)
+   store64(h + 56, (load64(h + 56) + v) & 4294967295)
+   return 0
+
+# digest of buf[0..len) into out; buf needs 72 spare bytes for the padding
+fun g_sha256(k, buf, len, out):
+   i = 0
+   cyc i < 8:
+      store64(k + 576 + i * 8, load64(k + 512 + i * 8))
+      i = i + 1
+   store8(buf + len, 128)
+   i = len + 1
+   cyc i % 64 != 56:
+      store8(buf + i, 0)
+      i = i + 1
+   j = 0
+   cyc j < 8:
+      store8(buf + i + j, ((len * 8) >> (56 - j * 8)) & 255)
+      j = j + 1
+   total = i + 8
+   off = 0
+   cyc off < total:
+      g_sha_block(k, buf + off)
+      off = off + 64
+   i = 0
+   cyc i < 32:
+      word = load64(k + 576 + (i / 4) * 8)
+      store8(out + i, (word >> (24 - (i % 4) * 8)) & 255)
+      i = i + 1
+   return 0
+
+# ---- files
+fun g_pread(st, buf, n, off):
+   got = 0
+   cyc got < n:
+      r = syscall(67, load64(st + 72), buf + got, n - got, off + got)
+      if r <= 0:
+         g_fail(st, "cannot read the input APK", "", "check the file")
+      got = got + r
+   return 0
+
+fun g_put(st, buf, n):
+   off = 0
+   cyc off < n:
+      w = syscall(64, load64(st + 80), buf + off, n - off)
+      if w <= 0:
+         g_fail(st, "write failed: ", load64(st + 56), "check free space")
+      off = off + w
+   return 0
+
+# copy input bytes [off, off + len) to the output
+fun g_copy(st, off, len):
+   buf = load64(st + 8)
+   done = 0
+   cyc done < len:
+      n = len - done
+      if n > 1048576:
+         n = 1048576
+      g_pread(st, buf, n, off + done)
+      g_put(st, buf, n)
+      done = done + n
+   return 0
+
+fun g_read_file(st, path, buf, cap):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      g_fail(st, "cannot open ", path, "check the path")
+   total = 0
+   done = 0
+   cyc done == 0:
+      r = syscall(63, fd, buf + total, cap - total)
+      if r <= 0:
+         done = 1
+      else:
+         total = total + r
+         if total >= cap:
+            g_fail(st, "file too large: ", path, "give a PEM certificate or key")
+   syscall(57, fd)
+   return total
+
+fun g_write_file(st, path, buf, n):
+   fd = syscall(56, 0 - 100, path, 577, 384)
+   if fd < 0:
+      g_fail(st, "cannot create ", path, "check the folder")
+   off = 0
+   cyc off < n:
+      w = syscall(64, fd, buf + off, n - off)
+      if w <= 0:
+         g_fail(st, "write failed: ", path, "check free space")
+      off = off + w
+   syscall(57, fd)
+   return 0
+
+# ---- content digest: 1 MB chunks, the zero padding counts as entry data
+fun g_chunk_done(st, n):
+   buf = load64(st + 8)
+   store8(buf, 165)
+   sign_put_u32_le(buf, 1, n)
+   count = load64(st + 24)
+   if count >= 8192:
+      g_fail(st, "APK is too large", "", "keep it under 4 GB")
+   g_sha256(load64(st), buf, n + 5, load64(st + 16) + 5 + count * 32)
+   store64(st + 24, count + 1)
+   return 0
+
+fun g_section(st, off, len, limit):
+   buf = load64(st + 8)
+   done = 0
+   cyc done < len:
+      n = len - done
+      if n > 1048576:
+         n = 1048576
+      real = limit - (off + done)
+      if real > n:
+         real = n
+      if real < 0:
+         real = 0
+      g_pread(st, buf + 5, real, off + done)
+      i = real
+      cyc i < n:
+         store8(buf + 5 + i, 0)
+         i = i + 1
+      g_chunk_done(st, n)
+      done = done + n
+   return 0
+
+fun g_is(a, b):
+   i = 0
+   cyc load8(a + i) == load8(b + i):
+      if load8(a + i) == 0:
+         return 1
+      i = i + 1
+   return 0
+
+# ---- openssl
+fun g_find_openssl(st, out):
+   envp = load64(st + 32)
+   i = 0
+   cyc load64(envp + i * 8) != 0:
+      e = load64(envp + i * 8)
+      if load8(e) == 80 and load8(e + 1) == 65 and load8(e + 2) == 84 and load8(e + 3) == 72 and load8(e + 4) == 61:
+         s = e + 5
+         cyc load8(s) != 0:
+            n = 0
+            cyc load8(s + n) != 0 and load8(s + n) != 58:
+               if n < 4000:
+                  store8(out + n, load8(s + n))
+               n = n + 1
+            if n > 0 and n < 4000:
+               store8(out + n, 0)
+               g_copy_str(out, n, "/openssl")
+               if syscall(48, 0 - 100, out, 1, 0) == 0:
+                  return 1
+            s = s + n
+            if load8(s) == 58:
+               s = s + 1
+      i = i + 1
+   return 0
+
+fun g_push(argv, n, s):
+   store64(argv + n * 8, s)
+   store64(argv + n * 8 + 8, 0)
+   return n + 1
+
+fun g_run(st, argv, quiet):
+   status = g_alloc(4096)
+   pid = syscall(220, 17, 0, 0, 0, 0)
+   if pid == 0:
+      if quiet == 1:
+         nul = syscall(56, 0 - 100, "/dev/null", 1, 0)
+         syscall(24, nul, 1, 0)
+      syscall(221, load64(st + 40), argv, load64(st + 32))
+      syscall(94, 127)
+   if pid < 0:
+      g_fail(st, "cannot start openssl", "", "free some memory")
+   syscall(260, pid, status, 0, 0)
+   v = load64(status)
+   syscall(215, status, 4096)
+   if (v & 127) != 0:
+      return 128 + (v & 127)
+   return (v >> 8) & 255
+
+# openssl CMD A1 A2 ... given as one string split on spaces; %1 %2 %3 are paths
+fun g_openssl(st, spec, p1, p2, p3, quiet):
+   words = g_alloc(8192)
+   argv = words + 4096
+   n = g_push(argv, 0, "openssl")
+   i = 0
+   at = 0
+   cyc load8(spec + i) != 0:
+      s = words + at
+      cyc load8(spec + i) != 0 and load8(spec + i) != 32:
+         store8(words + at, load8(spec + i))
+         at = at + 1
+         i = i + 1
+      store8(words + at, 0)
+      at = at + 1
+      if load8(s) == 37:
+         c = load8(s + 1)
+         s = p1
+         if c == 50:
+            s = p2
+         if c == 51:
+            s = p3
+      n = g_push(argv, n, s)
+      if load8(spec + i) == 32:
+         i = i + 1
+   rc = g_run(st, argv, quiet)
+   syscall(215, words, 8192)
+   return rc
+
+# a copy of TEMPDIR/name that outlives the path buffer
+fun g_temp_dup(st, name):
+   p = g_alloc(4096)
+   g_copy_str(p, 0, g_temp(st, name))
+   return p
+
+fun g_has_rsa_oid(buf, n):
+   i = 0
+   cyc i + 11 <= n:
+      if load8(buf + i) == 6 and load8(buf + i + 1) == 9 and load8(buf + i + 2) == 42 and load8(buf + i + 3) == 134:
+         if load8(buf + i + 4) == 72 and load8(buf + i + 5) == 134 and load8(buf + i + 6) == 247 and load8(buf + i + 7) == 13:
+            if load8(buf + i + 8) == 1 and load8(buf + i + 9) == 1 and load8(buf + i + 10) == 1:
+               return 1
+      i = i + 1
+   return 0
+
+# ---- the zip: where the entries end and the central directory is
+# info: 0 eocd_off, 8 cd_off, 16 cd_len, 24 entries_end, 32 eocd_len
+fun g_zip_layout(st, info):
+   size = syscall(62, load64(st + 72), 0, 2)
+   if size < 22:
+      g_fail(st, "not a ZIP file", "", "sign the APK proar_zip wrote")
+   n = size
+   if n > 65557:
+      n = 65557
+   tail = g_alloc(131072)
+   g_pread(st, tail, n, size - n)
+   i = n - 22
+   at = 0 - 1
+   cyc i >= 0 and at < 0:
+      if load8(tail + i) == 80 and load8(tail + i + 1) == 75 and load8(tail + i + 2) == 5 and load8(tail + i + 3) == 6:
+         if load8(tail + i + 20) + load8(tail + i + 21) * 256 == n - i - 22:
+            at = i
+      i = i - 1
+   if at < 0:
+      g_fail(st, "not a ZIP file (no end record)", "", "sign the APK proar_zip wrote")
+   eocd = size - n + at
+   cd_len = sign_get_u32_le(tail, at + 12)
+   cd_off = sign_get_u32_le(tail, at + 16)
+   if cd_off == 4294967295 or cd_len == 4294967295 or (load8(tail + at + 10) == 255 and load8(tail + at + 11) == 255):
+      g_fail(st, "zip64 archives are not supported", "", "keep the APK under 4 GB")
+   if cd_off + cd_len != eocd:
+      g_fail(st, "unexpected data between the directory and its end record", "", "rebuild the APK")
+   end = cd_off
+   if cd_off >= 32:
+      g_pread(st, tail + 100000, 24, cd_off - 24)
+      if is_apk_sig_magic(tail + 100000, 8, 24) == 1:
+         block = sign_get_u32_le(tail + 100000, 0) + sign_get_u32_le(tail + 100000, 4) * 4294967296
+         if block + 8 > cd_off or block < 24:
+            g_fail(st, "the existing signing block is damaged", "", "rebuild the APK")
+         end = cd_off - block - 8
+         g_pread(st, tail + 100000, 8, end)
+         if sign_get_u32_le(tail + 100000, 0) != (block & 4294967295):
+            g_fail(st, "the existing signing block is damaged", "", "rebuild the APK")
+   store64(info, eocd)
+   store64(info + 8, cd_off)
+   store64(info + 16, cd_len)
+   store64(info + 24, end)
+   store64(info + 32, size - eocd)
+   syscall(215, tail, 131072)
+   return 0
+
+fun g_sign(st, in, out, key, cert):
+   store64(st, g_alloc(8192))
+   g_sha_init(load64(st))
+   store64(st + 8, g_alloc(1052672))
+   store64(st + 16, g_alloc(1048576))
+   store64(st + 64, g_alloc(4096))
+   ossl = g_alloc(4096)
+   if g_find_openssl(st, ossl) == 0:
+      g_fail(st, "openssl is not installed", "", "pkg install openssl-tool")
+   store64(st + 40, ossl)
+   fd = syscall(56, 0 - 100, in, 0, 0)
+   if fd < 0:
+      g_fail(st, "cannot open ", in, "check the path")
+   store64(st + 72, fd)
+   info = g_alloc(4096)
+   g_zip_layout(st, info)
+   eocd = load64(info)
+   cd_off = load64(info + 8)
+   cd_len = load64(info + 16)
+   end = load64(info + 24)
+   pad = (4096 - end % 4096) % 4096
+   block_at = end + pad
+   store64(st + 24, 0)
+   g_section(st, 0, block_at, end)
+   g_section(st, cd_off, cd_len, cd_off + cd_len)
+   n = load64(info + 32)
+   buf = load64(st + 8)
+   g_pread(st, buf + 5, n, eocd)
+   sign_patch_eocd_cd_off(buf + 5, 0, n, block_at)
+   g_chunk_done(st, n)
+   count = load64(st + 24)
+   digests = load64(st + 16)
+   store8(digests, 90)
+   sign_put_u32_le(digests, 1, count)
+   top = g_alloc(4096)
+   g_sha256(load64(st), digests, 5 + count * 32, top)
+
+   tmpdir = g_alloc(4096)
+   at = g_copy_str(tmpdir, 0, out)
+   g_copy_str(tmpdir, at, ".signtmp")
+   store64(st + 48, tmpdir)
+   if syscall(34, 0 - 100, tmpdir, 448) < 0:
+      g_fail(st, "cannot make the work folder ", tmpdir, "remove it if a run was interrupted")
+   store64(st + 88, 1)
+   der = g_temp_dup(st, "cert.der")
+   pem = g_temp_dup(st, "pub.pem")
+   pub = g_temp_dup(st, "pub.der")
+   signed = g_temp_dup(st, "signed.bin")
+   sigfile = g_temp_dup(st, "sig.bin")
+   if g_openssl(st, "x509 -in %1 -outform DER -out %2", cert, der, 0, 0) != 0:
+      g_fail(st, "cannot read the certificate ", cert, "give a PEM certificate")
+   if g_openssl(st, "x509 -in %1 -noout -pubkey -out %2", cert, pem, 0, 0) != 0:
+      g_fail(st, "cannot read the certificate ", cert, "give a PEM certificate")
+   if g_openssl(st, "pkey -pubin -in %1 -outform DER -out %2", pem, pub, 0, 0) != 0:
+      g_fail(st, "cannot read the public key in ", cert, "give an RSA certificate")
+   cbuf = g_alloc(131072)
+   clen = g_read_file(st, der, cbuf, 65536)
+   kbuf = cbuf + 65536
+   klen = g_read_file(st, pub, kbuf, 8192)
+   if g_has_rsa_oid(kbuf, klen) == 0:
+      g_fail(st, "only RSA keys are supported", "", "openssl req -x509 -newkey rsa:2048 ...")
+
+   sd = g_alloc(131072)
+   p = sign_put_u32_le(sd, 0, 44)
+   p = sign_write_digest_rec(sd, p, 131072, sig_alg_rsa_pkcs1_sha256(), top)
+   p = sign_put_u32_le(sd, p, 4 + clen)
+   p = sign_put_u32_le(sd, p, clen)
+   p = sign_copy_bytes(sd, p, cbuf, clen)
+   p = sign_put_u32_le(sd, p, 0)
+   p = sign_put_u32_le(sd, p, 0)
+   sd_len = p
+   g_write_file(st, signed, sd, sd_len)
+   if g_openssl(st, "dgst -sha256 -sign %1 -out %2 %3", key, sigfile, signed, 0) != 0:
+      g_fail(st, "openssl could not sign with ", key, "check the key and its passphrase")
+   if g_openssl(st, "dgst -sha256 -verify %1 -signature %2 %3", pem, sigfile, signed, 1) != 0:
+      g_fail(st, "the key does not match the certificate: ", key, "use the pair that was made together")
+   sig = g_alloc(8192)
+   slen = g_read_file(st, sigfile, sig, 4096)
+
+   # signer, then the v2 value and the signing block
+   v2 = g_alloc(262144)
+   signer = 4 + sd_len + 4 + 12 + slen + 4 + klen
+   p = sign_put_u32_le(v2, 0, 4 + signer)
+   p = sign_put_u32_le(v2, p, signer)
+   p = sign_put_u32_le(v2, p, sd_len)
+   p = sign_copy_bytes(v2, p, sd, sd_len)
+   p = sign_put_u32_le(v2, p, 12 + slen)
+   p = sign_put_u32_le(v2, p, 8 + slen)
+   p = sign_put_u32_le(v2, p, sig_alg_rsa_pkcs1_sha256())
+   p = sign_put_u32_le(v2, p, slen)
+   p = sign_copy_bytes(v2, p, sig, slen)
+   p = sign_put_u32_le(v2, p, klen)
+   p = sign_copy_bytes(v2, p, kbuf, klen)
+   v2_len = p
+   pairs = g_alloc(262144)
+   p = sign_write_pair_hdr(pairs, 0, 262144, v2_len, apk_sig_v2_id_hi(), apk_sig_v2_id_lo())
+   p = sign_copy_bytes(pairs, p, v2, v2_len)
+   total = 8 + p + 8 + 16
+   if total % 4096 != 0:
+      fill = 4096 - total % 4096
+      if fill < 12:
+         fill = fill + 4096
+      p = sign_write_pair_hdr(pairs, p, 262144, fill - 12, 17010, 25975)
+      i = 0
+      cyc i < fill - 12:
+         store8(pairs + p + i, 0)
+         i = i + 1
+      p = p + fill - 12
+   block = g_alloc(262144)
+   block_len = sign_write_block_frame(block, 0, 262144, pairs, p)
+   if block_len == 0:
+      g_fail(st, "signing block too large", "", "use one certificate")
+   if block_at + block_len + cd_len > 4294967295:
+      g_fail(st, "APK would pass 4 GB", "", "keep it smaller")
+
+   tmp = g_alloc(4096)
+   at = g_copy_str(tmp, 0, out)
+   g_copy_str(tmp, at, ".tmp")
+   fd = syscall(56, 0 - 100, tmp, 577, 420)
+   if fd < 0:
+      g_fail(st, "cannot create ", tmp, "check the folder")
+   store64(st + 80, fd)
+   store64(st + 56, tmp)
+   g_copy(st, 0, end)
+   i = 0
+   cyc i < pad:
+      store8(buf + i, 0)
+      i = i + 1
+   g_put(st, buf, pad)
+   g_put(st, block, block_len)
+   g_copy(st, cd_off, cd_len)
+   g_pread(st, buf, n, eocd)
+   sign_patch_eocd_cd_off(buf, 0, n, block_at + block_len)
+   g_put(st, buf, n)
+   syscall(57, fd)
+   if syscall(38, 0 - 100, tmp, 0 - 100, out) < 0:
+      g_fail(st, "cannot rename onto ", out, "check the folder")
+   store64(st + 56, 0)
+   g_cleanup(st)
+   return 0
+
+fun sign_cli():
+   cmd = g_alloc(131072)
+   fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
+   total = 0
+   done = 0
+   cyc done == 0:
+      r = syscall(63, fd, cmd + total, 131071 - total)
+      if r <= 0:
+         done = 1
+      else:
+         total = total + r
+   syscall(57, fd)
+   args = g_alloc(4096)
+   argc = 0
+   i = 0
+   cyc i < total:
+      if argc < 16:
+         store64(args + argc * 8, cmd + i)
+         argc = argc + 1
+      cyc i < total and load8(cmd + i) != 0:
+         i = i + 1
+      i = i + 1
+   ok = 0
+   if argc == 6:
+      if g_is(load64(args + 8), "sign") == 1:
+         ok = 1
+   if ok == 0:
+      main()
+      g_err("usage: proar_sign sign IN.apk OUT.apk KEY.pem CERT.pem\n")
+      return 2
+   env = g_alloc(1048576)
+   fd = syscall(56, 0 - 100, "/proc/self/environ", 0, 0)
+   total = 0
+   done = 0
+   cyc done == 0:
+      r = syscall(63, fd, env + total, 1048575 - total)
+      if r <= 0:
+         done = 1
+      else:
+         total = total + r
+   syscall(57, fd)
+   envp = g_alloc(65536)
+   n = 0
+   i = 0
+   cyc i < total:
+      if n < 8000:
+         store64(envp + n * 8, env + i)
+         n = n + 1
+      cyc i < total and load8(env + i) != 0:
+         i = i + 1
+      i = i + 1
+   store64(envp + n * 8, 0)
+   st = g_alloc(4096)
+   store64(st + 32, envp)
+   g_sign(st, load64(args + 16), load64(args + 24), load64(args + 32), load64(args + 40))
+   return 0
+
+syscall(94, sign_cli())
