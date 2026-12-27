@@ -1,0 +1,569 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
+# proar_kpack: puts Kotlin and Java sources into packets, so the compiler only
+# ever holds one packet at a time.
+#
+# usage: proar_kpack MANIFEST PLAN PACKET-BYTES
+# MANIFEST is the output of "proar_kotlin --uses". A file needs another when it
+# names something the other declares at top level, or imports it. Files that
+# need each other (directly or through others) always share a packet. Packets
+# come out in an order where everything a packet needs is in it or before it.
+# PLAN gets one line per file: packet number, tab, path.
+#
+# A file that is missed here makes the compiler stop with "unresolved
+# reference", so this errs on the side of linking files.
+
+fun c_len(p):
+   n = 0
+   cyc load8(p + n) != 0:
+      n = n + 1
+   return n
+
+fun out_str(fd, s):
+   syscall(64, fd, s, c_len(s))
+   return 0
+
+fun die(why, detail):
+   out_str(2, "proar_kpack halt! ")
+   out_str(2, why)
+   out_str(2, detail)
+   out_str(2, "\n")
+   syscall(94, 1)
+   return 0
+
+fun mem(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if p < 0 and p > 0 - 4096:
+      die("out of memory", "")
+   return p
+
+fun same(a, b):
+   i = 0
+   cyc load8(a + i) != 0:
+      if load8(a + i) != load8(b + i):
+         return 0
+      i = i + 1
+   if load8(b + i) != 0:
+      return 0
+   return 1
+
+# g: 0 files, 8 file count, 16 decls, 24 decl count, 32 name table,
+# 40 edge bits, 48 text, 56 text length, 64 packet limit, 72 index, 80 low,
+# 88 on stack, 96 stack, 104 stack depth, 112 next index, 120 order (file list
+# of every group, dependencies first), 128 order length, 136 group ends,
+# 144 group count, 152 out buffer, 160 out length, 168 out fd
+# file record, 48 bytes: path, package, size, first line, end line, unused
+# decl record, 32 bytes: name, file, flags (1 extension 2 operator 4 sealed), next
+
+fun max_files():
+   return 8192
+
+fun file_rec(g, f):
+   return load64(g) + f * 48
+
+fun hash_name(s):
+   h = 5381
+   i = 0
+   cyc load8(s + i) != 0:
+      h = (h * 33 + load8(s + i)) & 1048575
+      i = i + 1
+   return h & 65535
+
+fun add_decl(g, name, f, flags):
+   n = load64(g + 24)
+   if n >= 200000:
+      die("over 200,000 top-level declarations", "")
+   d = load64(g + 16) + n * 32
+   slot = load64(g + 32) + hash_name(name) * 8
+   store64(d, name)
+   store64(d + 8, f)
+   store64(d + 16, flags)
+   store64(d + 24, load64(slot))
+   store64(slot, d)
+   store64(g + 24, n + 1)
+   return 0
+
+# flags join the newest declaration of this name in file f
+fun flag_decl(g, name, f, flag):
+   d = load64(load64(g + 32) + hash_name(name) * 8)
+   cyc d != 0:
+      if load64(d + 8) == f:
+         if same(load64(d), name) == 1:
+            store64(d + 16, load64(d + 16) | flag)
+            return 0
+      d = load64(d + 24)
+   # a nested sealed class has no top-level declaration of its own
+   add_decl(g, name, f, flag + 8)
+   return 0
+
+# the manifest is cut into lines in place: every tab and newline becomes 0
+# line layout: keyword 0 value 0 ...
+fun field(p):
+   cyc load8(p) != 0:
+      p = p + 1
+   return p + 1
+
+fun next_line(g, p):
+   end = load64(g + 48) + load64(g + 56)
+   cyc p < end and load8(p) != 1:
+      p = p + 1
+   return p + 1
+
+fun cut(g):
+   t = load64(g + 48)
+   n = load64(g + 56)
+   i = 0
+   cyc i < n:
+      c = load8(t + i)
+      if c == 9:
+         store8(t + i, 0)
+      if c == 10:
+         store8(t + i, 1)
+      i = i + 1
+   return 0
+
+# copy the field at p (ends at 0 or the line end 1) as a string
+fun text(p):
+   n = 0
+   cyc load8(p + n) != 0 and load8(p + n) != 1:
+      n = n + 1
+   s = mem_small(n + 1)
+   i = 0
+   cyc i < n:
+      store8(s + i, load8(p + i))
+      i = i + 1
+   store8(s + n, 0)
+   return s
+
+fun mem_small(n):
+   a = arena()
+   used = load64(a)
+   if used + n + 8 > 33554432:
+      die("out of memory for names", "")
+   store64(a, used + ((n + 7) & (0 - 8)))
+   return a + 8 + used
+
+# one 32 MB pool for the copied names; its address is kept in a fixed mapping
+fun arena():
+   return load64(1879048192)
+
+fun number(p):
+   v = 0
+   cyc load8(p) >= 48 and load8(p) <= 57:
+      v = v * 10 + load8(p) - 48
+      p = p + 1
+   return v
+
+fun is_key(p, word):
+   i = 0
+   cyc load8(word + i) != 0:
+      if load8(p + i) != load8(word + i):
+         return 0
+      i = i + 1
+   if load8(p + i) != 0:
+      return 0
+   return 1
+
+# first pass: files, packages, sizes and declarations
+fun read_decls(g):
+   p = load64(g + 48)
+   end = p + load64(g + 56)
+   f = 0 - 1
+   cyc p < end:
+      if is_key(p, "file") == 1:
+         f = load64(g + 8)
+         if f >= max_files():
+            die("over 8192 source files", "")
+         store64(g + 8, f + 1)
+         r = file_rec(g, f)
+         store64(r, text(field(p)))
+         store64(r + 8, "")
+         store64(r + 16, 0)
+         store64(r + 24, next_line(g, p))
+         store64(r + 32, end)
+         if f > 0:
+            store64(file_rec(g, f - 1) + 32, p)
+      else:
+         if f >= 0:
+            read_one(g, p, f)
+      p = next_line(g, p)
+   return 0
+
+fun read_one(g, p, f):
+   r = file_rec(g, f)
+   if is_key(p, "size") == 1:
+      store64(r + 16, number(field(p)))
+      return 0
+   if is_key(p, "package") == 1:
+      store64(r + 8, text(field(p)))
+      return 0
+   if is_key(p, "ext") == 1:
+      flag_decl(g, text(field(p)), f, 1)
+      return 0
+   if is_key(p, "op") == 1:
+      flag_decl(g, text(field(p)), f, 2)
+      return 0
+   if is_key(p, "sealed") == 1:
+      flag_decl(g, text(field(p)), f, 4)
+      return 0
+   kinds = is_key(p, "class") + is_key(p, "interface") + is_key(p, "object") + is_key(p, "enum")
+   kinds = kinds + is_key(p, "fun") + is_key(p, "val") + is_key(p, "var") + is_key(p, "typealias")
+   if kinds == 0:
+      return 0
+   name = text(field(p))
+   i = 0
+   cyc load8(name + i) != 0:
+      # a dotted name is a member; members are reached through their owner
+      if load8(name + i) == 46:
+         return 0
+      i = i + 1
+   vis = field(field(p))
+   if is_key(vis, "private") == 1:
+      return 0
+   add_decl(g, name, f, 0)
+   return 0
+
+fun add_edge(g, a, b):
+   if a == b:
+      return 0
+   bit = a * max_files() + b
+   at = load64(g + 40) + bit / 8
+   store8(at, load8(at) | (1 << (bit % 8)))
+   return 0
+
+fun has_edge(g, a, b):
+   bit = a * max_files() + b
+   return (load8(load64(g + 40) + bit / 8) >> (bit % 8)) & 1
+
+# 1 when file a has a line "key name"
+fun has_line(g, a, key, name):
+   r = file_rec(g, a)
+   p = load64(r + 24)
+   end = load64(r + 32)
+   cyc p < end:
+      if is_key(p, key) == 1:
+         if is_value(field(p), name) == 1:
+            return 1
+      p = next_line(g, p)
+   return 0
+
+fun is_value(p, word):
+   i = 0
+   cyc load8(word + i) != 0:
+      if load8(p + i) != load8(word + i):
+         return 0
+      i = i + 1
+   if load8(p + i) != 0 and load8(p + i) != 1:
+      return 0
+   return 1
+
+# 1 when the import path at p is pkg.* (name 0), or starts with pkg.name
+fun import_is(p, pkg, name):
+   i = 0
+   cyc load8(pkg + i) != 0:
+      if load8(p + i) != load8(pkg + i):
+         return 0
+      i = i + 1
+   if load8(pkg) != 0:
+      if load8(p + i) != 46:
+         return 0
+      i = i + 1
+   if name == 0:
+      if load8(p + i) == 42:
+         return 1
+      return 0
+   j = 0
+   cyc load8(name + j) != 0:
+      if load8(p + i + j) != load8(name + j):
+         return 0
+      j = j + 1
+   c = load8(p + i + j)
+   if c == 0 or c == 1 or c == 46 or c == 32:
+      return 1
+   return 0
+
+fun imports(g, a, pkg, name):
+   r = file_rec(g, a)
+   p = load64(r + 24)
+   end = load64(r + 32)
+   cyc p < end:
+      if is_key(p, "import") == 1:
+         if import_is(field(p), pkg, name) == 1:
+            return 1
+      p = next_line(g, p)
+   return 0
+
+fun first_part(s):
+   n = 0
+   cyc load8(s + n) != 0 and load8(s + n) != 46:
+      n = n + 1
+   out = mem_small(n + 1)
+   i = 0
+   cyc i < n:
+      store8(out + i, load8(s + i))
+      i = i + 1
+   store8(out + n, 0)
+   return out
+
+# file a mentions name; dotted is 1 for a name written after a dot
+fun mention(g, a, name, dotted):
+   d = load64(load64(g + 32) + hash_name(name) * 8)
+   mine = load64(file_rec(g, a) + 8)
+   cyc d != 0:
+      b = load64(d + 8)
+      flags = load64(d + 16)
+      if b != a and flags < 8 and same(load64(d), name) == 1:
+         theirs = load64(file_rec(g, b) + 8)
+         near = same(mine, theirs)
+         if near == 0:
+            near = imports(g, a, theirs, 0)
+         if near == 1:
+            if dotted == 0 or (flags & 3) != 0:
+               add_edge(g, a, b)
+         else:
+            # written in full: com.example.name
+            if dotted == 1 and load8(theirs) != 0:
+               if has_line(g, a, "use", first_part(theirs)) == 1:
+                  add_edge(g, a, b)
+      d = load64(d + 24)
+   return 0
+
+fun sealed_link(g, a, name):
+   d = load64(load64(g + 32) + hash_name(name) * 8)
+   mine = load64(file_rec(g, a) + 8)
+   cyc d != 0:
+      b = load64(d + 8)
+      if (load64(d + 16) & 4) != 0 and same(load64(d), name) == 1:
+         if same(mine, load64(file_rec(g, b) + 8)) == 1:
+            add_edge(g, a, b)
+            add_edge(g, b, a)
+      d = load64(d + 24)
+   return 0
+
+# imports of a declaration, and operator functions, which are called without
+# their names being written
+fun link_imports_and_operators(g, a):
+   n = load64(g + 24)
+   mine = load64(file_rec(g, a) + 8)
+   i = 0
+   cyc i < n:
+      d = load64(g + 16) + i * 32
+      b = load64(d + 8)
+      flags = load64(d + 16)
+      if b != a and flags < 8:
+         theirs = load64(file_rec(g, b) + 8)
+         if imports(g, a, theirs, load64(d)) == 1:
+            add_edge(g, a, b)
+         if (flags & 2) != 0:
+            if same(mine, theirs) == 1 or imports(g, a, theirs, 0) == 1:
+               add_edge(g, a, b)
+      i = i + 1
+   return 0
+
+fun link_file(g, a):
+   r = file_rec(g, a)
+   p = load64(r + 24)
+   end = load64(r + 32)
+   cyc p < end:
+      if is_key(p, "use") == 1:
+         mention(g, a, text(field(p)), 0)
+      if is_key(p, "dot") == 1:
+         mention(g, a, text(field(p)), 1)
+      if is_key(p, "super") == 1:
+         sealed_link(g, a, text(field(p)))
+      p = next_line(g, p)
+   link_imports_and_operators(g, a)
+   return 0
+
+# Tarjan's strongly connected groups. A group is finished only after every
+# group it needs, so the order of finishing is the order of compiling.
+fun visit(g, v):
+   idx = load64(g + 112)
+   store64(g + 112, idx + 1)
+   store64(load64(g + 72) + v * 8, idx + 1)
+   store64(load64(g + 80) + v * 8, idx + 1)
+   store64(load64(g + 96) + load64(g + 104) * 8, v)
+   store64(g + 104, load64(g + 104) + 1)
+   store8(load64(g + 88) + v, 1)
+   n = load64(g + 8)
+   w = 0
+   cyc w < n:
+      if has_edge(g, v, w) == 1:
+         low = load64(g + 80) + v * 8
+         if load64(load64(g + 72) + w * 8) == 0:
+            visit(g, w)
+            if load64(load64(g + 80) + w * 8) < load64(low):
+               store64(low, load64(load64(g + 80) + w * 8))
+         else:
+            if load8(load64(g + 88) + w) == 1:
+               if load64(load64(g + 72) + w * 8) < load64(low):
+                  store64(low, load64(load64(g + 72) + w * 8))
+      w = w + 1
+   if load64(load64(g + 80) + v * 8) != load64(load64(g + 72) + v * 8):
+      return 0
+   done = 0
+   cyc done == 0:
+      store64(g + 104, load64(g + 104) - 1)
+      w = load64(load64(g + 96) + load64(g + 104) * 8)
+      store8(load64(g + 88) + w, 0)
+      store64(load64(g + 120) + load64(g + 128) * 8, w)
+      store64(g + 128, load64(g + 128) + 1)
+      if w == v:
+         done = 1
+   store64(load64(g + 136) + load64(g + 144) * 8, load64(g + 128))
+   store64(g + 144, load64(g + 144) + 1)
+   return 0
+
+fun put(g, s):
+   buf = load64(g + 152)
+   len = load64(g + 160)
+   i = 0
+   cyc load8(s + i) != 0:
+      store8(buf + len, load8(s + i))
+      len = len + 1
+      if len >= 60000:
+         syscall(64, load64(g + 168), buf, len)
+         len = 0
+      i = i + 1
+   store64(g + 160, len)
+   return 0
+
+fun put_number(g, v):
+   if v >= 10:
+      put_number(g, v / 10)
+   digit = mem_small(2)
+   store8(digit, 48 + v % 10)
+   store8(digit + 1, 0)
+   put(g, digit)
+   return 0
+
+# fill packets with whole groups, in order; returns the packet count
+fun pack(g):
+   groups = load64(g + 144)
+   limit = load64(g + 64)
+   packet = 0
+   used = 0
+   from = 0
+   largest = 0
+   k = 0
+   cyc k < groups:
+      to = load64(load64(g + 136) + k * 8)
+      size = 0
+      i = from
+      cyc i < to:
+         size = size + load64(file_rec(g, load64(load64(g + 120) + i * 8)) + 16)
+         i = i + 1
+      if packet == 0 or used + size > limit:
+         packet = packet + 1
+         used = 0
+      used = used + size
+      if to - from > largest:
+         largest = to - from
+      i = from
+      cyc i < to:
+         put_number(g, packet)
+         put(g, "\t")
+         put(g, load64(file_rec(g, load64(load64(g + 120) + i * 8))))
+         put(g, "\n")
+         i = i + 1
+      from = to
+      k = k + 1
+   syscall(64, load64(g + 168), load64(g + 152), load64(g + 160))
+   report(g, packet, largest)
+   return 0
+
+fun report(g, packets, largest):
+   store64(g + 160, 0)
+   store64(g + 168, 1)
+   put(g, "proar_kpack: ")
+   put_number(g, load64(g + 8))
+   put(g, " files in ")
+   put_number(g, packets)
+   put(g, " packets; the largest set of files that need each other has ")
+   put_number(g, largest)
+   put(g, "\n")
+   syscall(64, 1, load64(g + 152), load64(g + 160))
+   return 0
+
+fun run(args):
+   fixed = syscall(222, 1879048192, 4096, 3, 50, 0 - 1, 0)
+   if fixed != 1879048192:
+      die("cannot map memory", "")
+   store64(1879048192, mem(33554440))
+   g = mem(4096)
+   manifest = load64(args)
+   plan = load64(args + 8)
+   store64(g + 64, number(load64(args + 16)))
+   store64(g, mem(max_files() * 48))
+   store64(g + 16, mem(200000 * 32))
+   store64(g + 32, mem(65536 * 8))
+   store64(g + 40, mem(max_files() * max_files() / 8))
+   store64(g + 48, mem(67108864))
+   store64(g + 72, mem(max_files() * 8))
+   store64(g + 80, mem(max_files() * 8))
+   store64(g + 88, mem(max_files()))
+   store64(g + 96, mem(max_files() * 8))
+   store64(g + 120, mem(max_files() * 8))
+   store64(g + 136, mem(max_files() * 8))
+   store64(g + 152, mem(65536))
+   fd = syscall(56, 0 - 100, manifest, 0, 0)
+   if fd < 0:
+      die("cannot open ", manifest)
+   total = 0
+   done = 0
+   cyc done == 0:
+      n = syscall(63, fd, load64(g + 48) + total, 67108800 - total)
+      if n <= 0:
+         done = 1
+      else:
+         total = total + n
+   syscall(57, fd)
+   if total >= 67108800:
+      die("the manifest is over 64 MB: ", manifest)
+   store64(g + 56, total)
+   cut(g)
+   read_decls(g)
+   n = load64(g + 8)
+   if n == 0:
+      die("no files in ", manifest)
+   a = 0
+   cyc a < n:
+      link_file(g, a)
+      a = a + 1
+   v = 0
+   cyc v < n:
+      if load64(load64(g + 72) + v * 8) == 0:
+         visit(g, v)
+      v = v + 1
+   out = syscall(56, 0 - 100, plan, 577, 420)
+   if out < 0:
+      die("cannot write ", plan)
+   store64(g + 168, out)
+   pack(g)
+   syscall(57, out)
+   return 0
+
+fun main():
+   cmd = mem(65536)
+   fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
+   total = syscall(63, fd, cmd, 65535)
+   syscall(57, fd)
+   args = mem(4096)
+   n = 0
+   i = 0
+   cyc i < total and load8(cmd + i) != 0:
+      i = i + 1
+   i = i + 1
+   cyc i < total:
+      if n < 3:
+         store64(args + n * 8, cmd + i)
+      n = n + 1
+      cyc i < total and load8(cmd + i) != 0:
+         i = i + 1
+      i = i + 1
+   if n != 3:
+      die("usage: proar_kpack MANIFEST PLAN PACKET-BYTES", "")
+   run(args)
+   return 0
+
+syscall(94, main())

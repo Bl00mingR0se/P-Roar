@@ -10,8 +10,17 @@
 # manifest: what it needs (import = male plug) and what it declares
 # (female socket). Bodies are skipped, so RAM stays flat however many files.
 #
-# usage: proar_kotlin FILE.kt [MORE.kt ...]
-#        proar_kotlin @LIST          one path per line
+# usage: proar_kotlin [--uses] FILE.kt [MORE.kt ...]
+#        proar_kotlin [--uses] @LIST          one path per line
+# --uses adds what the packet planner (proar_kpack) needs, also reads .java
+# files, and prints per file:
+#   size <bytes>
+#   use <name>      a name written on its own
+#   dot <name>      a name written after . ?. or ::
+#   ext <name>      top-level extension function or property
+#   op <name>       top-level operator function
+#   sealed <name>   sealed class or interface, at any depth
+#   super <name>    a name in a class's supertype list
 # output lines, tab separated:
 #   file <path>
 #   package <name>
@@ -353,6 +362,14 @@ fun put_bytes(st, p, n):
 
 fun put_str(st, s):
    put_bytes(st, s, c_len(s))
+   return 0
+
+fun put_num(st, v):
+   if v >= 10:
+      put_num(st, v / 10)
+   digit = load64(st + 112)
+   store8(digit, 48 + v % 10)
+   put_bytes(st, digit, 1)
    return 0
 
 fun flush_out(st):
@@ -953,6 +970,7 @@ fun do_property(st, k, emit):
    cyc tok_is(st, k, "@") == 1:
       k = skip_annotation(st, k)
    name = k
+   dotted = 0
    more = 1
    cyc more == 1:
       more = 0
@@ -968,6 +986,7 @@ fun do_property(st, k, emit):
       if tok_is(st, k, ".") == 1 or tok_is(st, k, "?.") == 1:
          k = k + 1
          more = 1
+         dotted = 1
    sig = k
    end = k
    if tok_is(st, k, ":") == 1:
@@ -982,6 +1001,8 @@ fun do_property(st, k, emit):
       put_range(st, sig, end)
       put_str(st, "\n")
       store64(st + 56, mark)
+      if mark == 0 and dotted == 1:
+         flag_line(st, "ext", name)
    return end
 
 # fun: k is the keyword; returns the index after the signature
@@ -994,6 +1015,7 @@ fun do_fun(st, k):
       k = skip_annotation(st, k)
    name = k
    found = 0
+   dotted = 0
    cyc found == 0:
       if k >= load64(st + 24):
          halt_at(st, load64(tk(st, kw)), "fun has no parameter list", "add ( ) after the name")
@@ -1001,6 +1023,7 @@ fun do_fun(st, k):
          e = skip_group(st, k)
          if tok_is(st, e, ".") == 1 or tok_is(st, e, "?") == 1 or tok_is(st, e, "?.") == 1:
             k = e
+            dotted = 1
          else:
             found = 1
       else:
@@ -1009,6 +1032,8 @@ fun do_fun(st, k):
          else:
             if tok_type(st, k) == 1:
                name = k
+            if tok_is(st, k, ".") == 1 or tok_is(st, k, "?.") == 1:
+               dotted = 1
             k = k + 1
    params = k
    end = skip_group(st, k)
@@ -1020,6 +1045,11 @@ fun do_fun(st, k):
    put_range(st, params, end)
    put_str(st, "\n")
    store64(st + 56, mark)
+   if mark == 0:
+      if dotted == 1:
+         flag_line(st, "ext", name)
+      if has_modifier(st, kw, "operator") == 1:
+         flag_line(st, "op", name)
    return end
 
 # primary constructor val/var parameters are properties of the class
@@ -1080,8 +1110,10 @@ fun do_class(st, k):
    if tok_is(st, k, "(") == 1:
       ctor = k
       k = skip_group(st, k)
+   supers = 0
    if tok_is(st, k, ":") == 1 or tok_is(st, k, "where") == 1:
       k = k + 1
+      supers = k
       done = 0
       cyc done == 0:
          if k >= load64(st + 24) or tok_is(st, k, "{") == 1 or tok_is(st, k, "}") == 1:
@@ -1103,6 +1135,15 @@ fun do_class(st, k):
    emit_head(st, kind, vis)
    put_range(st, sig, k)
    put_str(st, "\n")
+   if named == 1:
+      if has_modifier(st, kw, "sealed") == 1:
+         flag_line(st, "sealed", kw + 1)
+   if supers > 0:
+      j = supers
+      cyc j < k:
+         if tok_type(st, j) == 1:
+            flag_line(st, "super", j)
+         j = j + 1
    if ctor > 0:
       do_ctor(st, ctor)
    if tok_is(st, k, "{") == 1:
@@ -1205,6 +1246,225 @@ fun do_header(st, k):
       k = k + 1
    return k
 
+# ---- --uses: flags on top-level declarations and the names a file mentions
+# st 88 uses mode, 96 seen-names table, 104 receiver flag, 112 word buffer
+fun flag_line(st, kind, k):
+   if load64(st + 88) == 0:
+      return 0
+   put_str(st, kind)
+   put_str(st, "\t")
+   t = tk(st, k)
+   word_out(st, load64(st) + load64(t), load64(t + 8))
+   put_str(st, "\n")
+   return 0
+
+# a name without its backticks
+fun word_out(st, p, n):
+   if load8(p) == 96 and n >= 2:
+      p = p + 1
+      n = n - 2
+   put_bytes(st, p, n)
+   return 0
+
+# print "use name" or "dot name" once per file
+fun note_name(st, p, n, after_dot):
+   if n < 1:
+      return 0
+   if load8(p) == 96 and n >= 2:
+      p = p + 1
+      n = n - 2
+   tab = load64(st + 96)
+   h = 5381 + after_dot
+   i = 0
+   cyc i < n:
+      h = (h * 33 + load8(p + i)) & 1048575
+      i = i + 1
+   slot = h & 65535
+   tries = 0
+   cyc tries < 65536:
+      e = tab + slot * 24
+      if load64(e) == 0:
+         store64(e, p)
+         store64(e + 8, n)
+         store64(e + 16, after_dot)
+         if after_dot == 1:
+            put_str(st, "dot\t")
+         else:
+            put_str(st, "use\t")
+         put_bytes(st, p, n)
+         put_str(st, "\n")
+         return 0
+      if load64(e + 8) == n and load64(e + 16) == after_dot:
+         if mem_eq(load64(e), p, n) == 1:
+            return 0
+      slot = (slot + 1) & 65535
+      tries = tries + 1
+   err_str("proar_kotlin halt! over 65,536 different names in ")
+   err_str(load64(st + 64))
+   err_str("\n  Hint: split the file\n")
+   syscall(94, 1)
+   return 0
+
+# the words inside a string that has templates: a, b and c in "$a ${b.c}"
+fun string_names(st, p, n):
+   has = 0
+   i = 0
+   cyc i < n:
+      if load8(p + i) == 36:
+         has = 1
+      i = i + 1
+   if has == 0:
+      return 0
+   i = 0
+   cyc i < n:
+      c = load8(p + i)
+      if is_alpha(c) == 1:
+         s = i
+         cyc i < n and is_word(load8(p + i)) == 1:
+            i = i + 1
+         note_name(st, p + s, i - s, 0)
+         if s > 0:
+            if load8(p + s - 1) == 46:
+               note_name(st, p + s, i - s, 1)
+      else:
+         i = i + 1
+   return 0
+
+fun emit_names(st):
+   tab = load64(st + 96)
+   i = 0
+   cyc i < 65536:
+      store64(tab + i * 24, 0)
+      i = i + 1
+   n = load64(st + 24)
+   k = 0
+   header = 0
+   cyc k < n:
+      # the package and import lines are read on their own, not as uses
+      if tok_nl(st, k) == 1:
+         header = tok_is(st, k, "package") | tok_is(st, k, "import")
+      if tok_is(st, k, ";") == 1:
+         header = 0
+      type = tok_type(st, k)
+      if header == 1:
+         type = 0
+      if type == 1 or type == 3:
+         t = tk(st, k)
+         p = load64(st) + load64(t)
+         if type == 3:
+            string_names(st, p, load64(t + 8))
+         else:
+            after = 0
+            if tok_is(st, k - 1, ".") == 1 or tok_is(st, k - 1, "?.") == 1 or tok_is(st, k - 1, "::") == 1:
+               after = 1
+            note_name(st, p, load64(t + 8), after)
+      k = k + 1
+   return 0
+
+# Java: only its words and header matter. Comments do not nest, and ${ in a
+# string means nothing.
+fun java_lex(st):
+   i = 0
+   n = load64(st + 8)
+   store64(st + 24, 0)
+   nl = 1
+   cyc i < n:
+      c = at(st, i)
+      if c == 10:
+         nl = 1
+         i = i + 1
+      else:
+         if c == 32 or c == 9 or c == 13:
+            i = i + 1
+         else:
+            if c == 47 and at(st, i + 1) == 47:
+               cyc i < n and at(st, i) != 10:
+                  i = i + 1
+            else:
+               if c == 47 and at(st, i + 1) == 42:
+                  i = i + 2
+                  cyc i < n and (at(st, i) != 42 or at(st, i + 1) != 47):
+                     i = i + 1
+                  i = i + 2
+               else:
+                  i = java_token(st, i, nl)
+                  nl = 0
+   return 0
+
+fun java_token(st, i, nl):
+   c = at(st, i)
+   s = i
+   n = load64(st + 8)
+   if c == 34 and at(st, i + 1) == 34 and at(st, i + 2) == 34:
+      i = i + 3
+      cyc i < n and (at(st, i) != 34 or at(st, i + 1) != 34 or at(st, i + 2) != 34):
+         if at(st, i) == 92:
+            i = i + 1
+         i = i + 1
+      add_tok(st, s, 3, 4, nl)
+      return i + 3
+   if c == 34 or c == 39:
+      i = i + 1
+      cyc i < n and at(st, i) != c and at(st, i) != 10:
+         if at(st, i) == 92:
+            i = i + 1
+         i = i + 1
+      add_tok(st, s, 1, 4, nl)
+      return i + 1
+   if is_alpha(c) == 1 or c == 36:
+      cyc is_word(at(st, i)) == 1 or at(st, i) == 36:
+         i = i + 1
+      add_tok(st, s, i - s, 1, nl)
+      return i
+   if is_digit(c) == 1:
+      cyc is_word(at(st, i)) == 1:
+         i = i + 1
+      add_tok(st, s, i - s, 2, nl)
+      return i
+   add_tok(st, s, 1, 5, nl)
+   return i + 1
+
+# the public class of a Java file carries the file's name
+fun java_declares(st, path):
+   n = c_len(path)
+   s = n
+   cyc s > 0 and load8(path + s - 1) != 47:
+      s = s - 1
+   put_str(st, "class\t")
+   put_bytes(st, path + s, n - 5 - s)
+   put_str(st, "\tpublic\t\n")
+   return 0
+
+fun java_header(st):
+   k = 0
+   ntok = load64(st + 24)
+   cyc k < ntok:
+      is_package = tok_is(st, k, "package")
+      is_import = tok_is(st, k, "import")
+      if is_package == 1 or is_import == 1:
+         if is_import == 1:
+            put_str(st, "import\t")
+         else:
+            put_str(st, "package\t")
+         k = k + 1
+         if tok_is(st, k, "static") == 1:
+            k = k + 1
+         cyc k < ntok and tok_is(st, k, ";") == 0:
+            put_tok(st, k)
+            k = k + 1
+         put_str(st, "\n")
+      else:
+         if tok_is(st, k, "{") == 1:
+            return 0
+         k = k + 1
+   return 0
+
+fun is_java(path):
+   n = c_len(path)
+   if n < 6:
+      return 0
+   return mem_eq(path + n - 5, ".java", 5)
+
 fun scan_file(st, path):
    store64(st + 64, path)
    fd = syscall(56, 0 - 100, path, 0, 0)
@@ -1235,6 +1495,16 @@ fun scan_file(st, path):
    put_str(st, "file\t")
    put_str(st, path)
    put_str(st, "\n")
+   if load64(st + 88) == 1:
+      put_str(st, "size\t")
+      put_num(st, total)
+      put_str(st, "\n")
+      if is_java(path) == 1:
+         java_lex(st)
+         java_header(st)
+         java_declares(st, path)
+         emit_names(st)
+         return 0
    lex(st)
    k = 0
    ntok = load64(st + 24)
@@ -1247,6 +1517,8 @@ fun scan_file(st, path):
          else:
             do_members(st, k, ntok)
             k = ntok
+   if load64(st + 88) == 1:
+      emit_names(st)
    return 0
 
 fun run_list(st, path, list):
@@ -1282,6 +1554,8 @@ fun main_kt():
    store64(st + 16, syscall(222, 0, 6400000, 3, 34, 0 - 1, 0))
    store64(st + 32, syscall(222, 0, 65536, 3, 34, 0 - 1, 0))
    store64(st + 48, syscall(222, 0, 4096, 3, 34, 0 - 1, 0))
+   store64(st + 96, syscall(222, 0, 1572864, 3, 34, 0 - 1, 0))
+   store64(st + 112, syscall(222, 0, 4096, 3, 34, 0 - 1, 0))
    cmd = syscall(222, 0, 1048576, 3, 34, 0 - 1, 0)
    fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
    total = 0
@@ -1303,11 +1577,17 @@ fun main_kt():
       return 0
    cyc i < total:
       a = cmd + i
-      if load8(a) == 64:
-         list = syscall(222, 0, 1048576, 3, 34, 0 - 1, 0)
-         run_list(st, a + 1, list)
+      flag = 0
+      if c_len(a) == 6:
+         flag = mem_eq(a, "--uses", 6)
+      if flag == 1:
+         store64(st + 88, 1)
       else:
-         scan_file(st, a)
+         if load8(a) == 64:
+            list = syscall(222, 0, 1048576, 3, 34, 0 - 1, 0)
+            run_list(st, a + 1, list)
+         else:
+            scan_file(st, a)
       cyc i < total and load8(cmd + i) != 0:
          i = i + 1
       i = i + 1

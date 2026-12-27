@@ -70,6 +70,14 @@ tools/
 
 ---
 
+## Kotlin in packets (the `jvm` module)
+
+`--module:"..., jvm, ..."` compiles Kotlin with `kotlinc` in packets instead of the `kotlin` module's single run. Files that need each other stay together, and an app smaller than one packet (256 KB of source; `PROAR_PACKET_KB` changes it) is compiled in one go. Java gets low-memory settings, and more memory only when a compile runs out.
+
+- The first build prewarms: it compiles a small file of P-Roar's own and keeps Java's loaded compiler classes in `$HOME/.proar-java-base.jsa` and `$HOME/.proar-kotlinc.jsa` (about 95 MB together). Later compiler starts are faster.
+- On Termux a build holds the wake lock and releases it afterwards. Termux has one lock, so this also releases one you set yourself: `PROAR_WAKE_LOCK=keep` leaves it on, `PROAR_WAKE_LOCK=0` never touches it.
+- For long builds in the background, turn off Android's child process restrictions (Developer options) if Android stops them.
+
 ## Progress & Roadmap
 
 **Latest verified C11 / Linux 6.18 (`17-qpr2`) ARM64 sweep (`v36i`):**

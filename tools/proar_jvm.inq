@@ -1,0 +1,716 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
+# proar_jvm: compiles Kotlin with the real kotlinc one packet at a time, so
+# the Java machine never holds the whole app. It starts for a packet, writes
+# the classes and exits.
+#
+# usage: proar_jvm KOTLINC CLASSPATH OUT.jar WORKDIR SOURCES [PACKET-BYTES]
+# SOURCES is a file with one .kt or .java path per line. Java files are only
+# read by kotlinc here; javac compiles them afterwards. WORKDIR must exist and
+# be empty. PACKET-BYTES (default 262144) is how much source goes into one
+# packet (PROAR_PACKET_KB in the environment sets it in KB); files that need
+# each other always go together, whatever their size. An app smaller than one
+# packet is compiled in one go.
+#
+# Java keeps the compiler's loaded classes in $HOME/.proar-kotlinc.jsa, on top
+# of a base file $HOME/.proar-java-base.jsa (both in WORKDIR without HOME), so
+# every start after the first is faster. The base is made here because some
+# Java packages (Termux) come without one; both are made again when Java or
+# kotlinc changes. If Java cannot make them, the compile runs without.
+# The cache is written by a first compile of a small file of P-Roar's own, so
+# the extra memory that takes never comes on top of the app's compile.
+#
+# proar_kotlin, proar_kpack and proar_zip are used from this program's folder.
+
+fun c_len(p):
+   n = 0
+   cyc load8(p + n) != 0:
+      n = n + 1
+   return n
+
+fun out_str(fd, s):
+   syscall(64, fd, s, c_len(s))
+   return 0
+
+fun say_str(s):
+   out_str(1, s)
+   return 0
+
+fun die(why, detail):
+   out_str(2, "proar_jvm halt! ")
+   out_str(2, why)
+   out_str(2, detail)
+   out_str(2, "\n")
+   syscall(94, 1)
+   return 0
+
+fun mem(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if p < 0 and p > 0 - 4096:
+      die("out of memory", "")
+   return p
+
+fun put_at(dst, at, src):
+   i = 0
+   cyc load8(src + i) != 0:
+      if at + i >= 16000:
+         die("path too long: ", src)
+      store8(dst + at + i, load8(src + i))
+      i = i + 1
+   store8(dst + at + i, 0)
+   return at + i
+
+fun cat3(a, b, c):
+   s = mem(16384)
+   at = put_at(s, 0, a)
+   at = put_at(s, at, b)
+   put_at(s, at, c)
+   return s
+
+fun num(n):
+   s = mem(4096)
+   d = 1
+   cyc n / d >= 10:
+      d = d * 10
+   i = 0
+   cyc d > 0:
+      store8(s + i, 48 + n / d - n / d / 10 * 10)
+      d = d / 10
+      i = i + 1
+   return s
+
+fun to_num(p):
+   v = 0
+   if load8(p) == 0:
+      die("not a number: ", p)
+   cyc load8(p) != 0:
+      if load8(p) < 48 or load8(p) > 57:
+         die("not a number: ", p)
+      v = v * 10 + load8(p) - 48
+      p = p + 1
+   return v
+
+fun ends(s, suffix):
+   n = c_len(s)
+   m = c_len(suffix)
+   if n < m:
+      return 0
+   i = 0
+   cyc i < m:
+      if load8(s + n - m + i) != load8(suffix + i):
+         return 0
+      i = i + 1
+   return 1
+
+fun contains(hay, needle):
+   i = 0
+   cyc load8(hay + i) != 0:
+      j = 0
+      cyc load8(needle + j) != 0 and load8(hay + i + j) == load8(needle + j):
+         j = j + 1
+      if load8(needle + j) == 0:
+         return 1
+      i = i + 1
+   return 0
+
+# a whole file, ending in 0
+fun read_all(path, cap):
+   buf = mem(cap)
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      die("cannot read ", path)
+   total = 0
+   done = 0
+   cyc done == 0:
+      n = syscall(63, fd, buf + total, cap - 1 - total)
+      if n <= 0:
+         done = 1
+      else:
+         total = total + n
+   syscall(57, fd)
+   if total >= cap - 1:
+      die("file is too large: ", path)
+   store8(buf + total, 0)
+   return buf
+
+fun create(path):
+   fd = syscall(56, 0 - 100, path, 577, 420)
+   if fd < 0:
+      die("cannot write ", path)
+   return fd
+
+# ---- running programs
+# g: 0 envp, 8 tool folder, 16 kotlinc, 24 class path, 32 out jar, 40 work,
+# 48 packet bytes, 56 heap step, 64 metaspace step, 72 stack step,
+# 80 plan text, 88 packet count, 96 plan length, 104 class cache option or 0
+
+# argument lists: a count followed by pointers
+fun args(prog):
+   av = mem(524288)
+   store64(av, 1)
+   store64(av + 8, prog)
+   return av
+
+fun add(av, s):
+   n = load64(av)
+   if n >= 60000:
+      die("too many arguments for ", load64(av + 8))
+   store64(av + 8 + n * 8, s)
+   store64(av, n + 1)
+   return 0
+
+# run and wait; output and errors go to log when it is not 0
+fun run(g, av, log):
+   store64(av + 8 + load64(av) * 8, 0)
+   status = mem(4096)
+   pid = syscall(220, 17, 0, 0, 0, 0)
+   if pid == 0:
+      if log != 0:
+         fd = create(log)
+         syscall(24, fd, 1, 0)
+         syscall(24, fd, 2, 0)
+      syscall(221, load64(av + 8), av + 8, load64(g))
+      die("cannot run ", load64(av + 8))
+   if pid < 0:
+      die("cannot start ", load64(av + 8))
+   syscall(260, pid, status, 0, 0)
+   v = load64(status)
+   syscall(215, status, 4096)
+   if (v & 127) != 0:
+      return 128 + (v & 127)
+   return (v >> 8) & 255
+
+fun sibling(g, name):
+   return cat3(load64(g + 8), "/", name)
+
+# ---- the plan
+fun make_plan(g, sources):
+   work = load64(g + 40)
+   manifest = cat3(work, "/manifest.tsv", "")
+   av = args(sibling(g, "proar_kotlin"))
+   add(av, "--uses")
+   add(av, cat3("@", sources, ""))
+   if run(g, av, manifest) != 0:
+      out_str(2, read_all(manifest, 67108864))
+      die("cannot read the sources", "")
+   plan = cat3(work, "/plan.txt", "")
+   av = args(sibling(g, "proar_kpack"))
+   add(av, manifest)
+   add(av, plan)
+   add(av, num(load64(g + 48)))
+   if run(g, av, 0) != 0:
+      die("cannot plan the packets", "")
+   text = read_all(plan, 16777216)
+   last = 0
+   i = 0
+   cyc load8(text + i) != 0:
+      v = 0
+      cyc load8(text + i) >= 48 and load8(text + i) <= 57:
+         v = v * 10 + load8(text + i) - 48
+         i = i + 1
+      last = v
+      cyc load8(text + i) != 10 and load8(text + i) != 0:
+         i = i + 1
+      if load8(text + i) == 10:
+         store8(text + i, 0)
+         i = i + 1
+   store64(g + 80, text)
+   store64(g + 88, last)
+   store64(g + 96, i)
+   return 0
+
+# the next plan line at *pos: returns the path and sets the packet number
+fun plan_line(g, pos, numberp):
+   text = load64(g + 80)
+   i = load64(pos)
+   v = 0
+   cyc load8(text + i) >= 48 and load8(text + i) <= 57:
+      v = v * 10 + load8(text + i) - 48
+      i = i + 1
+   store64(numberp, v)
+   i = i + 1
+   path = text + i
+   cyc load8(text + i) != 0:
+      i = i + 1
+   store64(pos, i + 1)
+   return path
+
+# write the sources of packet k to an @file: its Kotlin files, and the Java
+# files of it and of every earlier packet. Returns its number of Kotlin files.
+fun write_sources(g, k, file):
+   fd = create(file)
+   pos = mem(4096)
+   numberp = pos + 64
+   kotlin = 0
+   done = 0
+   cyc done == 0:
+      if load64(pos) >= load64(g + 96):
+         done = 1
+      else:
+         path = plan_line(g, pos, numberp)
+         n = load64(numberp)
+         take = 0
+         if n == k and ends(path, ".java") == 0:
+            take = 1
+            kotlin = kotlin + 1
+         if n <= k and ends(path, ".java") == 1:
+            take = 1
+         if take == 1:
+            if contains(path, "\"") == 1:
+               die("a source path holds a quote character: ", path)
+            out_str(fd, "\"")
+            out_str(fd, path)
+            out_str(fd, "\"\n")
+   syscall(57, fd)
+   return kotlin
+
+# ---- one packet
+fun heap_mb(step):
+   if step == 0:
+      return "-J-Xmx256m"
+   if step == 1:
+      return "-J-Xmx384m"
+   if step == 2:
+      return "-J-Xmx512m"
+   if step == 3:
+      return "-J-Xmx768m"
+   return "-J-Xmx1024m"
+
+fun metaspace(step):
+   if step == 0:
+      return "-J-XX:MaxMetaspaceSize=96m"
+   if step == 1:
+      return "-J-XX:MaxMetaspaceSize=192m"
+   return "-J-XX:MaxMetaspaceSize=384m"
+
+fun stack_size(step):
+   if step == 0:
+      return "-J-Xss256k"
+   if step == 1:
+      return "-J-Xss1m"
+   return "-J-Xss8m"
+
+# the Java settings that keep a compile small (from the user's tuning)
+fun java_flags(g, av):
+   add(av, "-J-Xms32m")
+   add(av, heap_mb(load64(g + 56)))
+   add(av, "-J-XX:+UseSerialGC")
+   add(av, "-J-XX:MinHeapFreeRatio=10")
+   add(av, "-J-XX:MaxHeapFreeRatio=10")
+   add(av, "-J-XX:-ShrinkHeapInSteps")
+   add(av, "-J-XX:TieredStopAtLevel=1")
+   add(av, "-J-XX:ReservedCodeCacheSize=32m")
+   add(av, stack_size(load64(g + 72)))
+   add(av, metaspace(load64(g + 64)))
+   add(av, "-J-XX:CompressedClassSpaceSize=32m")
+   add(av, "-J-XX:MaxDirectMemorySize=32m")
+   add(av, "-J-XX:CICompilerCount=1")
+   if load64(g + 104) != 0:
+      add(av, "-J-XX:+AutoCreateSharedArchive")
+      add(av, load64(g + 104))
+      add(av, "-J-Xlog:cds*=off")
+   return 0
+
+fun packet_dir(g, k):
+   return cat3(load64(g + 40), "/p", num(k))
+
+# the class path and friend paths grow with every packet already built
+fun earlier(g, k, lead, sep, built):
+   s = mem(1048576)
+   at = 0
+   cyc load8(lead + at) != 0:
+      store8(s + at, load8(lead + at))
+      at = at + 1
+   i = 1
+   cyc i < k:
+      if load8(built + i) == 1:
+         if at > 0 and load8(s + at - 1) != 61:
+            store8(s + at, sep)
+            at = at + 1
+         d = packet_dir(g, i)
+         if at + c_len(d) >= 1048000:
+            die("the class path is too long", "")
+         j = 0
+         cyc load8(d + j) != 0:
+            store8(s + at, load8(d + j))
+            at = at + 1
+            j = j + 1
+      i = i + 1
+   store8(s + at, 0)
+   return s
+
+# grow the setting the log says ran out; 0 when it cannot grow further
+fun grow(g, log):
+   if contains(log, "OutOfMemoryError: Metaspace") == 1 or contains(log, "OutOfMemoryError: Compressed class space") == 1:
+      if load64(g + 64) >= 2:
+         return 0
+      store64(g + 64, load64(g + 64) + 1)
+      say_str("proar_jvm: class memory ran out, giving Java more\n")
+      return 1
+   if contains(log, "OutOfMemoryError") == 1:
+      if load64(g + 56) >= 4:
+         return 0
+      store64(g + 56, load64(g + 56) + 1)
+      say_str("proar_jvm: the heap ran out, trying ")
+      say_str(heap_mb(load64(g + 56)) + 6)
+      say_str("\n")
+      return 1
+   if contains(log, "StackOverflowError") == 1:
+      if load64(g + 72) >= 2:
+         return 0
+      store64(g + 72, load64(g + 72) + 1)
+      say_str("proar_jvm: the stack ran out, giving Java more\n")
+      return 1
+   return 0
+
+fun compile_packet(g, k, built):
+   work = load64(g + 40)
+   list = cat3(work, "/p", cat3(num(k), ".sources", ""))
+   if write_sources(g, k, list) == 0:
+      return 0
+   out = packet_dir(g, k)
+   log = cat3(work, "/p", cat3(num(k), ".log", ""))
+   say_str("proar_jvm: packet ")
+   say_str(num(k))
+   say_str(" of ")
+   say_str(num(load64(g + 88)))
+   say_str("\n")
+   done = 0
+   cyc done == 0:
+      av = args(load64(g + 16))
+      java_flags(g, av)
+      add(av, "-no-jdk")
+      add(av, "-jvm-target")
+      add(av, "21")
+      add(av, "-module-name")
+      add(av, "main")
+      add(av, "-classpath")
+      add(av, earlier(g, k, load64(g + 24), 58, built))
+      friends = earlier(g, k, "-Xfriend-paths=", 44, built)
+      if c_len(friends) > 15:
+         add(av, friends)
+      add(av, "-d")
+      add(av, out)
+      add(av, cat3("@", list, ""))
+      status = run(g, av, log)
+      text = read_all(log, 16777216)
+      out_str(1, text)
+      if status == 0:
+         done = 1
+      else:
+         if grow(g, text) == 0:
+            die("kotlinc failed; the log is ", log)
+      syscall(215, text, 16777216)
+   store8(built + k, 1)
+   return 0
+
+fun build(g, sources):
+   make_plan(g, sources)
+   count = load64(g + 88)
+   if count >= 60000:
+      die("too many packets", "")
+   built = mem(65536)
+   k = 1
+   cyc k <= count:
+      compile_packet(g, k, built)
+      k = k + 1
+   av = args(sibling(g, "proar_zip"))
+   add(av, "pack")
+   add(av, load64(g + 32))
+   any = 0
+   k = 1
+   cyc k <= count:
+      if load8(built + k) == 1:
+         # later packets find top-level functions through this file, so it
+         # stays until now; a name per packet keeps them apart in the jar
+         from = cat3(packet_dir(g, k), "/META-INF/main.kotlin_module", "")
+         to = cat3(packet_dir(g, k), "/META-INF/main_p", cat3(num(k), ".kotlin_module", ""))
+         syscall(38, 0 - 100, from, 0 - 100, to)
+         add(av, "-C")
+         add(av, packet_dir(g, k))
+         any = 1
+      k = k + 1
+   if any == 0:
+      die("no Kotlin files in ", sources)
+   if run(g, av, 0) != 0:
+      die("cannot collect the classes", "")
+   return 0
+
+# the folder this program was started from
+fun own_folder():
+   buf = mem(16384)
+   n = syscall(78, 0 - 100, "/proc/self/exe", buf, 16000)
+   if n <= 0:
+      die("cannot find my own folder", "")
+   store8(buf + n, 0)
+   cyc n > 0 and load8(buf + n) != 47:
+      n = n - 1
+   store8(buf + n, 0)
+   return buf
+
+fun split(buf, total, out, max):
+   n = 0
+   i = 0
+   cyc i < total:
+      if n >= max:
+         die("too many settings", "")
+      store64(out + n * 8, buf + i)
+      n = n + 1
+      cyc i < total and load8(buf + i) != 0:
+         i = i + 1
+      i = i + 1
+   return n
+
+fun read_proc(path, cap, lenp):
+   buf = mem(cap)
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   total = 0
+   done = 0
+   cyc done == 0:
+      n = syscall(63, fd, buf + total, cap - 1 - total)
+      if n <= 0:
+         done = 1
+      else:
+         total = total + n
+   syscall(57, fd)
+   store64(lenp, total)
+   return buf
+
+# the value of name in the environment, or 0
+fun env_value(envp, name):
+   i = 0
+   cyc load64(envp + i * 8) != 0:
+      e = load64(envp + i * 8)
+      j = 0
+      cyc load8(name + j) != 0 and load8(e + j) == load8(name + j):
+         j = j + 1
+      if load8(name + j) == 0:
+         if load8(e + j) == 61:
+            return e + j + 1
+      i = i + 1
+   return 0
+
+fun can_run(path):
+   # faccessat, X_OK
+   if syscall(48, 0 - 100, path, 1, 0) == 0:
+      return 1
+   return 0
+
+# the java that the kotlinc script will start
+fun find_java(envp):
+   p = env_value(envp, "JAVACMD")
+   if p != 0 and load8(p) != 0:
+      return p
+   p = env_value(envp, "JAVA_HOME")
+   if p != 0 and load8(p) != 0:
+      return cat3(p, "/bin/java", "")
+   p = env_value(envp, "PATH")
+   if p == 0:
+      return 0
+   cyc load8(p) != 0:
+      dir = mem(16384)
+      n = 0
+      cyc load8(p) != 0 and load8(p) != 58:
+         if n < 15000:
+            store8(dir + n, load8(p))
+            n = n + 1
+         p = p + 1
+      if load8(p) == 58:
+         p = p + 1
+      if n > 0:
+         full = cat3(dir, "/java", "")
+         if can_run(full) == 1:
+            return full
+   return 0
+
+fun java_run(g, java, a, b, c):
+   av = args(java)
+   add(av, a)
+   add(av, b)
+   if c != 0:
+      add(av, c)
+   return run(g, av, cat3(load64(g + 40), "/java.log", ""))
+
+# make sure the base class cache exists and fits this Java, then point kotlinc
+# at base and top
+fun class_cache(g):
+   envp = load64(g)
+   home = env_value(envp, "HOME")
+   if home == 0:
+      home = load64(g + 40)
+   if contains(home, ":") == 1:
+      return 0
+   java = find_java(envp)
+   if java == 0:
+      return 0
+   base = cat3(home, "/.proar-java-base.jsa", "")
+   top = cat3(home, "/.proar-kotlinc.jsa", "")
+   use = cat3("-XX:SharedArchiveFile=", base, "")
+   if java_run(g, java, "-Xshare:on", use, "-version") != 0:
+      syscall(35, 0 - 100, base, 0)
+      syscall(35, 0 - 100, top, 0)
+      say_str("proar_jvm: preparing the Java class cache (once)\n")
+      status = java_run(g, java, "-Xshare:dump", use, 0)
+      if status != 0:
+         # a Java without its class list: a short one of our own will do
+         list = cat3(load64(g + 40), "/classlist", "")
+         fd = create(list)
+         out_str(fd, "java/lang/Object\njava/lang/String\n")
+         syscall(57, fd)
+         status = java_run(g, java, "-Xshare:dump", use, cat3("-XX:SharedClassListFile=", list, ""))
+      if status != 0:
+         say_str("proar_jvm: Java cannot make a class cache; compiling without\n")
+         return 0
+   store64(g + 104, cat3("-J-XX:SharedArchiveFile=", base, cat3(":", top, "")))
+   return 0
+
+# ---- prewarm
+fun exists(path):
+   if syscall(48, 0 - 100, path, 0, 0) == 0:
+      return 1
+   return 0
+
+# the file a path ends up at
+fun real_path(path):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      return path
+   out = mem(16384)
+   n = syscall(78, 0 - 100, cat3("/proc/self/fd/", num(fd), ""), out, 16000)
+   syscall(57, fd)
+   if n <= 0:
+      return path
+   store8(out + n, 0)
+   return out
+
+# size and change time of the compiler jar, or 0 when it is not where kotlinc
+# keeps it
+fun compiler_stamp(g):
+   home = real_path(load64(g + 16))
+   n = c_len(home)
+   cyc n > 0 and load8(home + n) != 47:
+      n = n - 1
+   dir = mem(16384)
+   i = 0
+   cyc i < n:
+      store8(dir + i, load8(home + i))
+      i = i + 1
+   jar = cat3(dir, "/../lib/kotlin-compiler.jar", "")
+   st = mem(4096)
+   if syscall(79, 0 - 100, jar, st, 0) != 0:
+      return 0
+   return cat3(num(load64(st + 48)), " ", num(load64(st + 88)))
+
+fun same_text(a, b):
+   i = 0
+   cyc load8(a + i) == load8(b + i):
+      if load8(a + i) == 0:
+         return 1
+      i = i + 1
+   return 0
+
+fun write_text(path, text):
+   fd = create(path)
+   out_str(fd, text)
+   syscall(57, fd)
+   return 0
+
+# Kotlin that touches the parts of the compiler a real app uses
+fun warm_source(path):
+   fd = create(path)
+   out_str(fd, "package proarwarm\n")
+   out_str(fd, "interface Shape { val name: String; fun area(): Double }\n")
+   out_str(fd, "data class Circle(val r: Double, override val name: String = \"c\") : Shape { override fun area() = 3.14 * r * r }\n")
+   out_str(fd, "sealed class Node { class Leaf(val v: Int) : Node(); object Empty : Node() }\n")
+   out_str(fd, "enum class Color { RED, GREEN }\n")
+   out_str(fd, "class Box<T : Any>(var item: T?) { val shown by lazy { item?.toString() ?: \"none\" }; companion object { const val SIZE = 4 } }\n")
+   out_str(fd, "operator fun Circle.plus(o: Circle) = Circle(r + o.r)\n")
+   out_str(fd, "inline fun <T> twice(f: () -> T): List<T> = listOf(f(), f())\n")
+   out_str(fd, "fun walk(n: Node): Int = when (n) { is Node.Leaf -> n.v; Node.Empty -> Warm.one() }\n")
+   out_str(fd, "fun main() {\n")
+   out_str(fd, "    val m = mutableMapOf<String, Int>()\n")
+   out_str(fd, "    for (i in 0 until 10 step 2) m[\"k$i\"] = i\n")
+   out_str(fd, "    val r = object : Runnable { override fun run() { println(m.entries.filter { it.value > 2 }.map { (k, v) -> \"$k=${v + 1}\" }.sorted().joinToString()) } }\n")
+   out_str(fd, "    r.run()\n")
+   out_str(fd, "    try { require(Box.SIZE > 0) { \"bad\" } } catch (e: IllegalArgumentException) { println(e.message) }\n")
+   out_str(fd, "    println(twice { walk(Node.Leaf(1)) } + Color.values().size + (Circle(1.0) + Circle(2.0)).area() + Box(\"x\").shown)\n")
+   out_str(fd, "}\n")
+   syscall(57, fd)
+   return 0
+
+# compile the small file once, so the cache is written before the real work
+fun prewarm(g):
+   if load64(g + 104) == 0:
+      return 0
+   home = env_value(load64(g), "HOME")
+   if home == 0:
+      home = load64(g + 40)
+   top = cat3(home, "/.proar-kotlinc.jsa", "")
+   stamp_file = cat3(home, "/.proar-kotlinc.stamp", "")
+   stamp = compiler_stamp(g)
+   if stamp != 0:
+      old = ""
+      if exists(stamp_file) == 1:
+         old = read_all(stamp_file, 4096)
+      if same_text(old, stamp) == 0:
+         syscall(35, 0 - 100, top, 0)
+   if exists(top) == 1:
+      return 0
+   say_str("proar_jvm: prewarming the compiler (once; later builds start faster)\n")
+   work = load64(g + 40)
+   kt = cat3(work, "/Warm.kt", "")
+   java = cat3(work, "/Warm.java", "")
+   warm_source(kt)
+   write_text(java, "package proarwarm;\npublic class Warm { public static int one() { return 1; } }\n")
+   av = args(load64(g + 16))
+   java_flags(g, av)
+   add(av, "-no-jdk")
+   add(av, "-jvm-target")
+   add(av, "21")
+   add(av, "-classpath")
+   add(av, load64(g + 24))
+   add(av, "-d")
+   add(av, cat3(work, "/warm", ""))
+   add(av, kt)
+   add(av, java)
+   log = cat3(work, "/warm.log", "")
+   if run(g, av, log) != 0:
+      # only a warm-up: the real compile still runs and says what is wrong
+      say_str("proar_jvm: the prewarm compile failed, going on\n")
+      return 0
+   if stamp != 0:
+      write_text(stamp_file, stamp)
+   return 0
+
+fun main():
+   lenp = mem(4096)
+   env = read_proc("/proc/self/environ", 1048576, lenp)
+   envp = mem(131072)
+   k = split(env, load64(lenp), envp, 16000)
+   store64(envp + k * 8, 0)
+   cmd = read_proc("/proc/self/cmdline", 65536, lenp)
+   argv = mem(4096)
+   n = split(cmd, load64(lenp), argv, 500)
+   if n < 6 or n > 7:
+      die("usage: proar_jvm KOTLINC CLASSPATH OUT.jar WORKDIR SOURCES [PACKET-BYTES]", "")
+   g = mem(4096)
+   store64(g, envp)
+   store64(g + 8, own_folder())
+   store64(g + 16, load64(argv + 8))
+   store64(g + 24, load64(argv + 16))
+   store64(g + 32, load64(argv + 24))
+   store64(g + 40, load64(argv + 32))
+   store64(g + 48, 262144)
+   kb = env_value(envp, "PROAR_PACKET_KB")
+   if kb != 0:
+      store64(g + 48, to_num(kb) * 1024)
+   if n == 7:
+      store64(g + 48, to_num(load64(argv + 48)))
+   class_cache(g)
+   prewarm(g)
+   # 384 MB to start with: a ceiling costs nothing until it is used
+   store64(g + 56, 1)
+   build(g, load64(argv + 40))
+   return 0
+
+syscall(94, main())

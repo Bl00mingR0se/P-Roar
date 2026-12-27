@@ -47,5 +47,17 @@ for app in native demo; do
   cp "$apk" "$out/$app.apk"
 done
 rm -f "$out/key.pk8"
+
+# the jvm module (kotlinc in packets) must give the same DEX as kotlinc at once
+rm -rf "$out/demo-jvm"
+cp -r "$here/demo" "$out/demo-jvm"
+mkdir -p "$out/demo-jvm/lib/arm64-v8a"
+cp "$out/demo/lib/arm64-v8a/libproardemo.so" "$out/demo-jvm/lib/arm64-v8a/"
+PROAR_PACKET_KB=1 proar --module:"res, jvm, java, dex, zip, sign" "$out/demo-jvm" | tee "$out/demo-jvm.log"
+grep -q "compiling Kotlin in packets" "$out/demo-jvm.log"
+unzip -p "$out/demo.apk" classes.dex > "$out/demo.dex"
+unzip -p "$out/demo-jvm/build/org.proar.demo-1.0-debug.apk" classes.dex > "$out/demo-jvm.dex"
+cmp "$out/demo.dex" "$out/demo-jvm.dex"
+echo "demo-jvm: same classes.dex as the all-at-once build"
 grep -q "package: name='org.proar.hello'" "$out/native.badging.txt"
 grep -q "package: name='org.proar.demo'" "$out/demo.badging.txt"

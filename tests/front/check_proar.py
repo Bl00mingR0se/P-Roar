@@ -495,6 +495,24 @@ public class Main extends Activity {
     # a git repository may take its commit from a SHA file too
     write(t, "commits.txt", "# pinned\n%s  demo\n" % ("ab12" * 10))
     built("git with a SHA file", run(url, "-hash:commits.txt", "-out:from-git", extra=fake), "from-git", "source verified, commit " + "ab12" * 10)
+    # Termux wake lock: held for the build and released however it ends
+    locks = os.path.join(t, "lockbin")
+    held = os.path.join(t, "wake.log")
+    os.makedirs(locks)
+    for verb in ("lock", "unlock"):
+        script(os.path.join(locks, "termux-wake-" + verb), "#!/bin/sh\necho %s >> '%s'\n" % (verb, held))
+    withlock = {"PATH": locks + ":" + env["PATH"]}
+    for label, args, extra, rc, want in (
+            ("build", ["--apk", "jv"], {}, 0, "lock\nunlock\n"),
+            ("kept lock", ["--apk", "jv"], {"PROAR_WAKE_LOCK": "keep"}, 0, "lock\n"),
+            ("no lock", ["--apk", "jv"], {"PROAR_WAKE_LOCK": "0"}, 0, ""),
+            ("failing build", ["--apk", "jv", "--key", "k.pem"], {}, 1, "lock\nunlock\n")):
+        if os.path.exists(held):
+            os.remove(held)
+        r = run(*args, extra=dict(withlock, **extra))
+        got = open(held).read() if os.path.exists(held) else ""
+        if r.returncode != rc or got != want or (rc and "proar halt!" not in r.stderr):
+            fail("wake lock, %s: rc=%d lock calls %r %s" % (label, r.returncode, got, r.stderr[-300:]))
     # module pass-through
     r = run("--zip", "pack", "z.apk", "AndroidManifest.xml=native/AndroidManifest.xml")
     if r.returncode or not os.path.exists(os.path.join(t, "z.apk")):

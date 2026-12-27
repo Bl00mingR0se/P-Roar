@@ -33,7 +33,7 @@ jobs:
           INQ="$PWD/inq_driver"
           chmod +x "$INQ"
           mkdir -p out
-          for tool in inq_imgbuild proar proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_gen_cpucaps proar_gen_sysreg proar_graph proar_hidl proar_iso proar_java proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack p_loader p_whisper proar_rust2inq proar_bootimg proar_unpack proar_ktc proar_ktgen proar_ktcheck; do
+          for tool in inq_imgbuild proar proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_gen_cpucaps proar_gen_sysreg proar_graph proar_hidl proar_iso proar_java proar_jvm proar_kpack proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack p_loader p_whisper proar_rust2inq proar_bootimg proar_unpack proar_ktc proar_ktgen proar_ktcheck; do
             echo "=== Emitting out/${tool}-arm64 ==="
             "$INQ" --emit-arm64 "tools/${tool}.inq" "out/${tool}-arm64"
             test -s "out/${tool}-arm64"
@@ -75,7 +75,7 @@ jobs:
           mkdir -p bin-test
           for f in out/*-arm64; do n=$(basename "$f" -arm64); cp "$f" "bin-test/$n"; chmod +x "bin-test/$n"; done
           cp out/android_public.tbl bin-test/
-          python3 tests/check_precedence.py tools/proar.inq tools/proar_zip.inq tools/proar_sign.inq tools/proar_kotlin.inq
+          python3 tests/check_precedence.py tools/proar.inq tools/proar_zip.inq tools/proar_sign.inq tools/proar_kotlin.inq tools/proar_kpack.inq tools/proar_jvm.inq
           python3 tests/check_precedence.py tools/proar_unpack.inq
           python3 tests/unpack/check_unpack.py bin-test
           python3 tests/zip/check_zip.py bin-test/proar_zip
@@ -271,6 +271,22 @@ jobs:
           home=$(dirname "$(dirname "$(readlink -f "$(command -v kotlinc)")")")
           KOTLIN_STDLIB="$home/lib/kotlin-stdlib.jar" python3 tests/ktc/check_ktc.py bin-ktc --seeds 150
           python3 tests/ktc/check_ktcheck.py bin-ktc --mutants 300
+
+      - name: Compare kotlinc in packets (the jvm module) with kotlinc at once
+        run: |
+          set -euo pipefail
+          mkdir -p bin-jvm rt
+          for t in proar_jvm proar_kotlin proar_kpack proar_zip; do cp "proar-arm64/$t-arm64" "bin-jvm/$t"; chmod +x "bin-jvm/$t"; done
+          home=$(dirname "$(dirname "$(readlink -f "$(command -v kotlinc)")")")
+          "$JAVA_HOME/bin/jimage" extract --dir rt "$JAVA_HOME/lib/modules"
+          (cd rt/java.base && zip -q -r -X "$RUNNER_TEMP/javabase.jar" . -x module-info.class)
+          export KOTLINC="$(command -v kotlinc)" KOTLIN_STDLIB="$home/lib/kotlin-stdlib.jar" JAVA_BASE_JAR="$RUNNER_TEMP/javabase.jar"
+          HOME=$(mktemp -d) python3 tests/jvm/check_jvm.py bin-jvm --seeds 12
+          # Termux's Java ships without its base class cache and may lack the class list
+          nobase="$RUNNER_TEMP/jdk-nobase"
+          cp -a "$(readlink -f "$JAVA_HOME")/." "$nobase"
+          rm -f "$nobase/lib/server/classes.jsa" "$nobase/lib/server/classes_nocoops.jsa" "$nobase/lib/classlist"
+          HOME=$(mktemp -d) JAVA_HOME="$nobase" PATH="$nobase/bin:$PATH" python3 tests/jvm/check_jvm.py bin-jvm --seeds 2
 
   # The typed C compiler and block linker need compiler fixes newer than the v1.3.7 release:
   # v1.3.7 silently miscompiles programs over 65,536 tokens, and proar_cc1 is larger.

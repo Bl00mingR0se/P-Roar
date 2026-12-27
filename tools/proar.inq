@@ -378,6 +378,36 @@ fun p_step(st, label, av):
       p_halt("step failed: ", label, "the message above says why")
    return 0
 
+# On Termux, hold the wake lock while a build runs, so Android does not stop it
+# with the screen off. The build runs in a child, and the lock is released
+# after it however it ends. PROAR_WAKE_LOCK=keep leaves the lock on, 0 never
+# touches it. Returns 1 in the parent, when there is nothing left to do.
+fun p_keep_awake(st):
+   mode = p_env(st, "PROAR_WAKE_LOCK")
+   if mode == 0:
+      mode = "1"
+   lock = p_which(st, "termux-wake-lock")
+   if lock == 0 or p_eq(mode, "0") == 1:
+      return 0
+   p_run(st, p_args(lock), 0)
+   status = p_alloc(4096)
+   pid = syscall(220, 17, 0, 0, 0, 0)
+   if pid == 0:
+      return 0
+   if pid < 0:
+      return 0
+   syscall(260, pid, status, 0, 0)
+   v = load64(status)
+   unlock = p_which(st, "termux-wake-unlock")
+   if unlock != 0 and p_eq(mode, "keep") == 0:
+      p_run(st, p_args(unlock), 0)
+   code = (v >> 8) & 255
+   if (v & 127) != 0:
+      code = 128 + (v & 127)
+   if code != 0:
+      syscall(94, code)
+   return 1
+
 # ---- modules: name, program, ours (1) or outside (0)
 fun p_modules(st, i):
    if i == 0:
@@ -408,6 +438,8 @@ fun p_modules(st, i):
       return "--unpack proar_unpack 1"
    if i == 13:
       return "--kotlin-own proar_ktc 1"
+   if i == 14:
+      return "--jvm proar_jvm 1"
    return 0
 
 # word k (0..2) of a module row
@@ -506,6 +538,17 @@ fun p_row(name):
       i = i + 1
    return 0
 
+# 1 when the list holds name itself; "all" does not count
+fun p_named(list, name):
+   if list == 0:
+      return 0
+   i = 0
+   cyc p_item(list, i) != 0:
+      if p_eq(p_item(list, i), name) == 1:
+         return 1
+      i = i + 1
+   return 0
+
 # with --module:, every module this APK build uses must be named
 fun p_needs(st, has_res, kt, java):
    need = "manifest"
@@ -523,7 +566,11 @@ fun p_needs(st, has_res, kt, java):
    missing = ""
    i = 0
    cyc p_item(need, i) != 0:
-      if p_listed(load64(st + 136), p_item(need, i)) == 0:
+      have = p_listed(load64(st + 136), p_item(need, i))
+      # jvm is the other way to compile Kotlin: kotlinc in packets
+      if have == 0 and p_eq(p_item(need, i), "kotlin") == 1:
+         have = p_named(load64(st + 136), "jvm")
+      if have == 0:
          missing = p_cat(missing, " ", p_item(need, i))
       i = i + 1
    if load8(missing) != 0:
@@ -676,7 +723,9 @@ fun p_line(fd, a, b, c):
    return 0
 
 # count the files under dir ending in suffix; add them to list (quoted) if given
-fun p_sources(st, dir, suffix, list):
+# the files under dir that end in suffix: counted, and written to list when it
+# is not 0, one per line between two copies of q
+fun p_sources_q(st, dir, suffix, list, q):
    if p_isdir(dir) == 0:
       return 0
    out = p_cat(load64(st + 96), "/files.txt", "")
@@ -699,8 +748,11 @@ fun p_sources(st, dir, suffix, list):
       if p_ends(line, suffix) == 1:
          n = n + 1
          if list != 0:
-            p_line(list, "\"", line, "\"\n")
+            p_line(list, q, line, p_cat(q, "\n", ""))
    return n
+
+fun p_sources(st, dir, suffix, list):
+   return p_sources_q(st, dir, suffix, list, "\"")
 
 # resources with aapt2 when res/ exists, else only the manifest with proar_aapt
 fun p_resources(st):
@@ -738,6 +790,27 @@ fun p_resources(st):
    p_step(st, "linking resources", av)
    return 0
 
+# the jvm module: the same kotlinc, fed one packet of files at a time
+fun p_kotlin_packets(st, jar, kotlinc, out):
+   app = load64(st + 16)
+   work = load64(st + 96)
+   listfile = p_cat(work, "/kotlin-sources.txt", "")
+   list = p_create(listfile, 384)
+   p_sources_q(st, p_cat(app, "/kotlin", ""), ".kt", list, "")
+   p_sources_q(st, p_cat(app, "/java", ""), ".kt", list, "")
+   p_sources_q(st, p_cat(app, "/kotlin", ""), ".java", list, "")
+   p_sources_q(st, p_cat(app, "/java", ""), ".java", list, "")
+   p_sources_q(st, p_cat(work, "/gen", ""), ".java", list, "")
+   syscall(57, list)
+   packets = p_cat(work, "/jvm", "")
+   p_mkdir(packets, 448)
+   av = p_args(p_module(st, "proar_jvm"))
+   p_add2(av, kotlinc, jar)
+   p_add2(av, out, packets)
+   p_add(av, listfile)
+   p_step(st, "compiling Kotlin in packets", av)
+   return 0
+
 fun p_kotlin(st, jar):
    app = load64(st + 16)
    kt = p_sources(st, p_cat(app, "/kotlin", ""), ".kt", 0)
@@ -747,6 +820,9 @@ fun p_kotlin(st, jar):
    kotlinc = p_tool(st, "kotlinc", "pkg install kotlin")
    store64(st + 120, kotlinc)
    out = p_cat(load64(st + 96), "/kotlin.jar", "")
+   if p_named(load64(st + 136), "jvm") == 1:
+      p_kotlin_packets(st, jar, kotlinc, out)
+      return 1
    av = p_args(kotlinc)
    p_add2(av, "-no-jdk", "-jvm-target")
    p_add2(av, "21", "-classpath")
@@ -1046,6 +1122,8 @@ fun p_release(st, unsigned):
    return 0
 
 fun p_apk(st):
+   if p_keep_awake(st) == 1:
+      return 0
    app = load64(st + 16)
    if p_exists(p_cat(app, "/AndroidManifest.xml", "")) == 0:
       p_halt("no AndroidManifest.xml in ", app, "give the app folder")
@@ -1130,6 +1208,8 @@ fun p_usage():
 # --aosp [FOLDER] [targets...]: read the Android.bp tree, write
 # out_soong/build.ninja, then build it. Only what proar_soong supports builds.
 fun p_aosp(st, argc, args):
+   if p_keep_awake(st) == 1:
+      return 0
    folder = "."
    if argc > 2:
       folder = load64(args + 16)
