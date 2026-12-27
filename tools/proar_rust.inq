@@ -419,6 +419,10 @@ fun rs_emit_rustc_cmd(dst, off, kind, edition):
    store8(dst + p, 0)
    return p
 
+# No command line yet: only the functions above. Running it is a failure, so
+# that nothing can take it for a step that worked.
 fun main():
-   say("PROAR_RUST PTOOL_32 READY")
-   return 0
+   syscall(64, 2, "proar_rust: not written yet, nothing was done\n", 46)
+   return 2
+
+syscall(94, main())

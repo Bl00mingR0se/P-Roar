@@ -203,6 +203,10 @@ fun apex_detect_payload_fs(buf, len):
       return 2
    return 0
 
+# No command line yet: only the functions above. Running it is a failure, so
+# that nothing can take it for a step that worked.
 fun main():
-   say("PROAR_APEX PTOOL_512 READY")
-   return 0
+   syscall(64, 2, "proar_apex: not written yet, nothing was done\n", 46)
+   return 2
+
+syscall(94, main())

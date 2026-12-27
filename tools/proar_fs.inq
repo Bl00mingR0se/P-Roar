@@ -266,6 +266,10 @@ fun fs_stamp_ext4_magic(buf, cap):
    write_u16_le(buf, 1080, 61267)
    return 1082
 
+# No command line yet: only the functions above. Running it is a failure, so
+# that nothing can take it for a step that worked.
 fun main():
-   say("PROAR_FS PTOOL_256 CORE_1 READY")
-   return 0
+   syscall(64, 2, "proar_fs: not written yet, nothing was done\n", 44)
+   return 2
+
+syscall(94, main())

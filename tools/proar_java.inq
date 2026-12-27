@@ -223,6 +223,25 @@ fun is_alnum(c):
 
 # Streaming .java token counter (zero heap, handles // and /* */ comments, strings)
 # Returns total token count scanned in one linear pass.
+fun is_triple_quote(buf, len, pos):
+   if pos + 2 >= len:
+      return 0
+   if (load8(buf + pos) == 34) & (load8(buf + pos + 1) == 34):
+      if load8(buf + pos + 2) == 34:
+         return 1
+   return 0
+
+# from just after the opening quotes to just after the closing ones
+fun skip_text_block(buf, len, pos):
+   cyc pos < len:
+      if load8(buf + pos) == 92:
+         pos = pos + 2
+      else:
+         if is_triple_quote(buf, len, pos) == 1:
+            return pos + 3
+         pos = pos + 1
+   return len
+
 fun count_java_tokens(buf, len):
    pos = 0
    toks = 0
@@ -279,7 +298,15 @@ fun count_java_tokens(buf, len):
                      pos = pos + 1
                      handled = 1
          if handled == 0:
+            # a text block: three quotes up to the next three
             if c == 34:
+               if is_triple_quote(buf, len, pos) == 1:
+                  toks = toks + 1
+                  pos = skip_text_block(buf, len, pos + 3)
+                  handled = 1
+         if handled == 0:
+            # a string, or a char literal, which may hold a quote: '"'
+            if (c == 34) | (c == 39):
                toks = toks + 1
                pos = pos + 1
                sd = 0
@@ -291,7 +318,7 @@ fun count_java_tokens(buf, len):
                      if sch == 92:
                         pos = pos + 2
                      else:
-                        if sch == 34:
+                        if sch == c:
                            sd = 1
                            pos = pos + 1
                         else:
@@ -479,6 +506,10 @@ fun jvm_emit_code_attr_hdr(buf, off, name_idx, max_stack, max_locals, code_len):
    jvm_put_u32_be(buf, off + 10, code_len)
    return off + 14
 
+# No command line yet: only the functions above. Running it is a failure, so
+# that nothing can take it for a step that worked.
 fun main():
-   say("PROAR_JAVA CORE_2 READY")
-   return 0
+   syscall(64, 2, "proar_java: not written yet, nothing was done\n", 46)
+   return 2
+
+syscall(94, main())

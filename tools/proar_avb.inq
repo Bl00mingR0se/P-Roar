@@ -175,6 +175,10 @@ fun avb_check_rollback(new_idx, min_required):
       return 1
    return 0
 
+# No command line yet: only the functions above. Running it is a failure, so
+# that nothing can take it for a step that worked.
 fun main():
-   say("PROAR_AVB PTOOL_2048 GUTS_1 READY")
-   return 0
+   syscall(64, 2, "proar_avb: not written yet, nothing was done\n", 45)
+   return 2
+
+syscall(94, main())

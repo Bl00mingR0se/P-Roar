@@ -210,31 +210,49 @@ fun uleb128_decode_len(buf, off, max_len):
 
 # --- Write One string_data_item (ULEB128 utf16_size + raw bytes + NUL) ---
 # Returns next byte offset after NUL terminator, or 0 if buffer too small.
+# The length written is in UTF-16 units, and the bytes are modified UTF-8: a
+# character beyond U+FFFF becomes its two surrogates, three bytes each.
+# src is UTF-8. Returns the offset after the ending zero, or 0 when it will not fit.
 fun dex_write_string_data(buf, cap, off, src):
-   # Caller passes length via separate helper; here we scan src until NUL
-   slen = 0
-   sd = 0
-   cyc sd == 0:
-      ch = load8(src + slen)
-      if ch == 0:
-         sd = 1
-      else:
-         slen = slen + 1
-   if off + slen + 6 > cap:
-      return 0
-   ul = uleb128_encode(buf, off, slen)
-   pos = off + ul
+   units = 0
+   bytes = 0
    i = 0
-   cd = 0
-   cyc cd == 0:
-      if i >= slen:
-         cd = 1
+   cyc load8(src + i) != 0:
+      b = load8(src + i)
+      if b >= 240:
+         units = units + 2
+         bytes = bytes + 6
+         i = i + 4
       else:
-         cb = load8(src + i)
-         store8(buf + pos + i, cb)
+         if (b < 128) | (b >= 192):
+            units = units + 1
+         bytes = bytes + 1
          i = i + 1
-   store8(buf + pos + slen, 0)
-   return pos + slen + 1
+   if off + bytes + 6 > cap:
+      return 0
+   pos = off + uleb128_encode(buf, off, units)
+   i = 0
+   cyc load8(src + i) != 0:
+      b = load8(src + i)
+      if b >= 240:
+         cp = (b - 240) * 262144 + (load8(src + i + 1) - 128) * 4096
+         cp = cp + (load8(src + i + 2) - 128) * 64 + (load8(src + i + 3) - 128)
+         v = cp - 65536
+         pos = dex_put_three(buf, pos, 55296 + v / 1024)
+         pos = dex_put_three(buf, pos, 56320 + mod_u(v, 1024))
+         i = i + 4
+      else:
+         store8(buf + pos, b)
+         pos = pos + 1
+         i = i + 1
+   store8(buf + pos, 0)
+   return pos + 1
+
+fun dex_put_three(buf, pos, u):
+   store8(buf + pos, 224 + u / 4096)
+   store8(buf + pos + 1, 128 + mod_u(u / 64, 64))
+   store8(buf + pos + 2, 128 + mod_u(u, 64))
+   return pos + 3
 
 # --- DEX map_list Emitters ---
 # Each map_item is 12 bytes: type u16, unused u16, size u32, offset u32
@@ -272,6 +290,9 @@ fun jvm_to_dex_op(jvm_op):
    if jvm_op == 0:
       return 0
    # iconst_0..iconst_5 (0x03..0x08 -> const/4 = 0x12 / 18)
+   # iconst_m1
+   if jvm_op == 2:
+      return 18
    if jvm_op >= 3:
       if jvm_op <= 8:
          return 18
@@ -406,6 +427,10 @@ fun dex_write_insn_return(buf, off, reg):
    store8(buf + off + 1, mod_u(reg, 256))
    return off + 2
 
+# No command line yet: only the functions above. Running it is a failure, so
+# that nothing can take it for a step that worked.
 fun main():
-   say("PROAR_DEX PTOOL_8 CORE_2 READY")
-   return 0
+   syscall(64, 2, "proar_dex: not written yet, nothing was done\n", 45)
+   return 2
+
+syscall(94, main())

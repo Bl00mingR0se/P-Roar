@@ -191,6 +191,10 @@ fun pe_write_section_hdr(buf, off, name_buf, vsize, rva, raw_size):
    pe_put_u32_split(buf, off + 36, 24576, 32)
    return off + 40
 
+# No command line yet: only the functions above. Running it is a failure, so
+# that nothing can take it for a step that worked.
 fun main():
-   say("PROAR_PE CORE READY")
-   return 0
+   syscall(64, 2, "proar_pe: not written yet, nothing was done\n", 44)
+   return 2
+
+syscall(94, main())

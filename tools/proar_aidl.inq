@@ -252,6 +252,10 @@ fun aidl_next_tx_id(cur_id):
       return 0
    return cur_id + 1
 
+# No command line yet: only the functions above. Running it is a failure, so
+# that nothing can take it for a step that worked.
 fun main():
-   say("PROAR_AIDL CORE READY")
-   return 0
+   syscall(64, 2, "proar_aidl: not written yet, nothing was done\n", 46)
+   return 2
+
+syscall(94, main())

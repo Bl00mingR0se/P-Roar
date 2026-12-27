@@ -80,6 +80,10 @@ fun ptool_set_span(buf, eoff, data_off, data_len):
 fun ptool_calc_total(data_bytes, entry_count):
    return 16 + data_bytes + entry_count * 16
 
+# No command line yet: only the functions above. Running it is a failure, so
+# that nothing can take it for a step that worked.
 fun main():
-   say("PTOOL_PACK V1 READY")
-   return 0
+   syscall(64, 2, "ptool_pack: not written yet, nothing was done\n", 46)
+   return 2
+
+syscall(94, main())

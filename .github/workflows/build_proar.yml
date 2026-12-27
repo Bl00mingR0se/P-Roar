@@ -54,6 +54,13 @@ jobs:
           cp plinker/*.ld out/plinker/
           ls -lh out/
 
+      - name: Unwritten tools must fail; the Java and DEX functions must be right
+        run: |
+          set -euo pipefail
+          chmod +x out/*-arm64
+          python3 tests/core/check_stubs.py out -arm64
+          python3 tests/core/check_java_dex.py "$PWD/inq_driver --emit-arm64"
+
       - name: Check operator precedence in the Kotlin compiler's source
         run: python3 tests/check_precedence.py tools/proar_ktc.inq tools/proar_ktgen.inq tools/proar_ktcheck.inq
 
@@ -558,7 +565,6 @@ jobs:
         run: |
           set -euo pipefail
           export ANDROID_SDK="$ANDROID_HOME" ANDROID_NDK="$ANDROID_NDK_HOME"
-          yes | "$ANDROID_SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           git config --global user.name "P-Roar CI"
           git config --global user.email ci@p-roar.invalid
           ./buildsystem/compile.sh --init -vlc4

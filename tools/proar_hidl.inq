@@ -215,6 +215,10 @@ fun hidl_count_methods(buf, start, end):
          p = p + 1
    return count
 
+# No command line yet: only the functions above. Running it is a failure, so
+# that nothing can take it for a step that worked.
 fun main():
-   say("PROAR_HIDL CORE READY")
-   return 0
+   syscall(64, 2, "proar_hidl: not written yet, nothing was done\n", 46)
+   return 2
+
+syscall(94, main())

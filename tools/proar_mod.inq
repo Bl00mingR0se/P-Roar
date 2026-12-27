@@ -436,6 +436,10 @@ fun apply_secure_os_mods(mod_mask, enabled):
    m = bit_or(m, 4096, 12)
    return m
 
+# No command line yet: only the functions above. Running it is a failure, so
+# that nothing can take it for a step that worked.
 fun main():
-   say("PROAR_MOD PTOOL_V1_13BIT READY")
-   return 0
+   syscall(64, 2, "proar_mod: not written yet, nothing was done\n", 45)
+   return 2
+
+syscall(94, main())

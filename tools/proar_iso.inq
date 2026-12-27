@@ -238,6 +238,10 @@ fun iso_write_boot_val_entry(buf, off, platform_id):
    store8(buf + off + 29, chi)
    return off + 32
 
+# No command line yet: only the functions above. Running it is a failure, so
+# that nothing can take it for a step that worked.
 fun main():
-   say("PROAR_ISO CORE READY")
-   return 0
+   syscall(64, 2, "proar_iso: not written yet, nothing was done\n", 45)
+   return 2
+
+syscall(94, main())
