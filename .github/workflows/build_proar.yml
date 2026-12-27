@@ -136,12 +136,28 @@ jobs:
           echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
           echo "ANDROID_JAR=$ANDROID_HOME/platforms/android-36/android.jar" >> "$GITHUB_ENV"
 
+      # The d8 in build-tools 36.0.0 reads Kotlin metadata only up to 2.2; Kotlin 2.4 needs R8 9.1.29 or newer.
+      - name: A d8 that reads the Kotlin on this runner
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/r8/bin"
+          curl -fsSL -o "$RUNNER_TEMP/r8/r8.jar" https://dl.google.com/dl/android/maven2/com/android/tools/r8/9.1.29/r8-9.1.29.jar
+          sha256sum "$RUNNER_TEMP/r8/r8.jar"
+          printf '#!/bin/sh\nexec "%s/bin/java" -cp "%s" com.android.tools.r8.D8 "$@"\n' "$JAVA_HOME" "$RUNNER_TEMP/r8/r8.jar" > "$RUNNER_TEMP/r8/bin/d8"
+          chmod +x "$RUNNER_TEMP/r8/bin/d8"
+          echo "$RUNNER_TEMP/r8/bin" >> "$GITHUB_PATH"   # ahead of build-tools
+
       - name: Build the sample apps with proar --apk and compare with apksigner
         run: |
           set -euo pipefail
+          test "$(command -v d8)" = "$RUNNER_TEMP/r8/bin/d8"
+          d8 --version
           proar --list
           kotlinc -version
-          bash tests/emulator/build_apps.sh "$RUNNER_TEMP/apps"
+          bash tests/emulator/build_apps.sh "$RUNNER_TEMP/apps" 2>&1 | tee "$RUNNER_TEMP/build_apps.log"
+          if grep -qi 'kotlin\.Metadata\|Kotlin metadata' "$RUNNER_TEMP/build_apps.log"; then
+            echo "::error::d8 could not read the Kotlin metadata"; exit 1
+          fi
 
       # The emulator needs hardware virtualization; the job's user may not use it by default.
       - name: Allow the job to use KVM
