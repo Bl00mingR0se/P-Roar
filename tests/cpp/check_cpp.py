@@ -7,7 +7,8 @@ usage: check_cpp.py CONVERTER INQC [--random N]
 PROAR_EMU (optional) runs ARM64 binaries, e.g. "qemu-aarch64 -L sysroot".
 
 Each program is built twice, with g++ -fno-exceptions -fno-rtti -fwrapv and
-through the converter plus Inquisition. Both must start and give the same
+through the converter plus Inquisition. -funsigned-char gives every host the
+ARM64 rule for plain char, which is what the converter targets. Both must start and give the same
 output and exit code.
 """
 import os
@@ -61,7 +62,7 @@ def convert(name, code):
 def both(name, code):
     src, out, r = convert(name, code)
     host = os.path.join(WORK, name + ".host")
-    g = run(["g++", "-std=c++20", "-fno-exceptions", "-fno-rtti", "-fwrapv", "-w", "-o", host, src])
+    g = run(["g++", "-std=c++20", "-fno-exceptions", "-fno-rtti", "-fwrapv", "-funsigned-char", "-w", "-o", host, src])
     if g.returncode:
         return fail(name, "the test program does not compile with g++:\n" + g.stderr.decode()[:600])
     ref = run([host])

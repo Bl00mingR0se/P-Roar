@@ -83,7 +83,7 @@ tools/
 `proar_cpp2inq IN.cpp OUT.inq` turns a small 64-bit-only C++ core into
 Inquisition: functions (up to 6 parameters), namespaces, `extern "C"`, enums,
 constants, integer types, `bool`, `char`, casts, control flow and `putchar`.
-Signed overflow wraps (`-fwrapv`). Anything else stops with file, line and
+Signed overflow wraps (`-fwrapv`) and plain `char` is unsigned, as on ARM64. Anything else stops with file, line and
 column. Structs, classes, references, pointers, arrays, `switch` and floats are
 not converted yet. CI compares it with g++. It is not wired into `-module` yet.
 

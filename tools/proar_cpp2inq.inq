@@ -10,7 +10,7 @@
 # extern "C", enum and enum class, const and constexpr constants, bool, char and
 # all integer types, auto, casts, if, while, do, for, break, continue, return,
 # every integer operator, ?:, and putchar.
-# Signed overflow wraps, as with -fwrapv.
+# Signed overflow wraps, as with -fwrapv. Plain char is unsigned, as on ARM64.
 # Anything else halts with the file, line, column and a hint. Nothing is written.
 # Not yet: structs, classes, references, pointers, arrays, switch, floats.
 #
@@ -348,7 +348,7 @@ fun lex_char(st, i):
       lex_halt(st, i, "unfinished character literal", "one character between quotes")
    t = push_tok(st, 2, i, j + 1 - i)
    store64(t + 40, v)
-   store64(t + 48, 1)
+   store64(t + 48, 5)
    return j + 1
 
 fun punct_len(p):
@@ -760,6 +760,9 @@ fun parse_type(st):
       return f
    t = 3
    if base == 1:
+      # plain char is unsigned on ARM64
+      if sig == 0:
+         return 5
       t = 1
    if sh == 1:
       t = 2
