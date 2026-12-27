@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
+"""Tests the P-Roar front end. usage: check_proar.py BINDIR
+BINDIR holds proar, proar_aapt, proar_zip, proar_sign, proar_kotlin and
+android_public.tbl. Needs aapt2, javac 21+, apksigner, keytool and ANDROID_JAR
+(or /usr/lib/android-sdk). d8 and kotlinc are stand-ins written by this test:
+the real ones run in CI. A platform older than API 30 gets a stand-in core
+library jar. env PROAR_EMU runs ARM64 binaries (wrappers are made).
+"""
+import glob, os, re, shutil, struct, subprocess, sys, tempfile, zipfile
+
+EMU = os.environ.get("PROAR_EMU", "").split()
+BINDIR = os.path.abspath(sys.argv[1])
+JAR = os.environ.get("ANDROID_JAR") or sorted(glob.glob("/usr/lib/android-sdk/platforms/*/android.jar"))[-1]
+
+
+def stand_in_platform(jar, out):
+    """Only when the SDK platform is older than API 30: android.jar plus a
+    core-for-system-modules.jar put together here from its java/javax classes
+    and the JDK's lambda and record support classes."""
+    os.makedirs(out)
+    os.symlink(jar, os.path.join(out, "android.jar"))
+    jdk = os.path.dirname(os.path.dirname(os.path.realpath(shutil.which("javac"))))
+    core = os.path.join(out, "core-for-system-modules.jar")
+    with zipfile.ZipFile(core, "w") as z:
+        seen = set()
+        with zipfile.ZipFile(jar) as src:
+            for n in src.namelist():
+                if n.startswith(("java/", "javax/")) and n.endswith(".class"):
+                    z.writestr(n, src.read(n))
+                    seen.add(n)
+        with zipfile.ZipFile(os.path.join(jdk, "jmods/java.base.jmod")) as src:
+            for n in src.namelist():
+                m = n[len("classes/"):]
+                if n.startswith("classes/") and m not in seen and (m.startswith(("java/lang/invoke/", "java/lang/runtime/")) or m == "java/lang/Record.class"):
+                    z.writestr(m, src.read(n))
+    return os.path.join(out, "android.jar")
+MODULES = ["proar_aapt", "proar_zip", "proar_sign", "proar_kotlin"]
+bad = 0
+
+
+def fail(msg):
+    global bad
+    bad += 1
+    print("FAIL", msg)
+
+
+def script(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+    os.chmod(path, 0o755)
+
+
+FAKE_D8 = '''#!/usr/bin/env python3
+# stand-in for d8: checks its inputs are Java 21 classes, writes a placeholder
+import sys, zipfile, struct
+a = sys.argv[1:]
+open(sys.argv[0] + ".log", "a").write(" ".join(a) + "\\n")
+out = a[a.index("--output") + 1]
+skip = {"--min-api", "--lib", "--output"}
+jars = [x for i, x in enumerate(a) if x.endswith(".jar") and a[i - 1] not in skip]
+for j in jars:
+    with zipfile.ZipFile(j) as z:
+        for n in z.namelist():
+            if n.endswith(".class"):
+                assert struct.unpack(">H", z.read(n)[6:8])[0] == 65, n + " is not Java 21"
+open(out + "/classes.dex", "wb").write(b"dex\\n039\\0" + b"\\0" * 100)
+'''
+FAKE_KOTLINC = '''#!/usr/bin/env python3
+# stand-in for kotlinc: records its arguments and writes a jar
+import sys, zipfile
+a = sys.argv[1:]
+open(sys.argv[0] + ".log", "a").write(" ".join(a) + "\\n")
+with zipfile.ZipFile(a[a.index("-d") + 1], "w") as z:
+    z.writestr("META-INF/main.kotlin_module", b"x")
+'''
+
+M = '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.proar.%s">\n  <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="36"/>\n  <application android:hasCode="%s"%s>\n%s  </application>\n</manifest>\n'
+ACT = '    <activity android:name="%s" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>\n'
+
+
+def write(root, rel, data):
+    p = os.path.join(root, rel)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    open(p, "wb").write(data if isinstance(data, bytes) else data.encode())
+
+
+with tempfile.TemporaryDirectory() as t:
+    mods, tools, home = (os.path.join(t, d) for d in ("mods", "sdk/bin", "home"))
+    for d in (mods, tools, home, os.path.join(t, "sdk/lib")):
+        os.makedirs(d)
+    proar = os.path.join(BINDIR, "proar")
+    for m in MODULES + ["proar"]:
+        if EMU:
+            script(os.path.join(mods, m), "#!/bin/sh\nexec %s %s \"$@\"\n" % (" ".join(EMU), os.path.join(BINDIR, m)))
+        else:
+            os.symlink(os.path.join(BINDIR, m), os.path.join(mods, m))
+    shutil.copy(os.path.join(BINDIR, "android_public.tbl"), mods)
+    script(os.path.join(tools, "d8"), FAKE_D8)
+    script(os.path.join(tools, "kotlinc"), FAKE_KOTLINC)
+    with zipfile.ZipFile(os.path.join(t, "sdk/lib/kotlin-stdlib.jar"), "w") as z:
+        z.writestr("kotlin/stdlib.txt", b"x")
+    real_jar = JAR
+    stand_in = not os.path.exists(os.path.join(os.path.dirname(JAR), "core-for-system-modules.jar"))
+    if stand_in:
+        JAR = stand_in_platform(JAR, os.path.join(t, "platform"))
+    env = dict(os.environ, HOME=home, PROAR_MODULES=mods, ANDROID_JAR=JAR, JAVA_TOOL_OPTIONS="", _JAVA_OPTIONS="",
+               PATH=tools + ":" + mods + ":" + os.environ["PATH"])
+
+    def run(*args, extra=None, cwd=t):
+        e = dict(env, **(extra or {}))
+        e = {k: v for k, v in e.items() if v is not None}
+        return subprocess.run([os.path.join(mods, "proar")] + list(args), capture_output=True, text=True, cwd=cwd, env=e, timeout=900)
+
+    def apk_ok(path, want):
+        v = subprocess.run(["apksigner", "verify", "--min-sdk-version", "24", path], capture_output=True, text=True, env=env)
+        if v.returncode:
+            fail("apksigner rejects %s: %s" % (path, v.stderr[-300:]))
+            return
+        raw = open(path, "rb").read()
+        with zipfile.ZipFile(path) as z:
+            names = [n for n in z.namelist() if not n.startswith("META-INF/")]  # apksigner's v1 files
+            for i in z.infolist():
+                n, x = struct.unpack_from("<HH", raw, i.header_offset + 26)
+                if i.filename.endswith(".so") and (i.header_offset + 30 + n + x) % 16384:
+                    fail("%s lost 16 KB alignment in %s" % (i.filename, os.path.basename(path)))
+        if sorted(names) != sorted(want):
+            fail("%s holds %s, wanted %s" % (os.path.basename(path), names, want))
+
+    r = run("--list")
+    if r.returncode or "--manifest  %s" % os.path.join(mods, "proar_aapt") not in r.stdout or "--apk" not in r.stdout:
+        fail("--list " + r.stdout + r.stderr)
+
+    # a native app: manifest, one library, one asset
+    native = os.path.join(t, "native")
+    write(native, "AndroidManifest.xml", M % ("hello", "false", "", ACT % "android.app.NativeActivity"))
+    write(native, "lib/arm64-v8a/libhello.so", b"\x7fELF" + os.urandom(5000))
+    write(native, "assets/a.txt", "asset\n")
+    r = run("--apk", "native")
+    out = os.path.join(native, "build/app-debug.apk")
+    base = ["AndroidManifest.xml", "lib/arm64-v8a/libhello.so", "assets/a.txt"]
+    if r.returncode:
+        fail("native build " + r.stderr + r.stdout)
+    else:
+        apk_ok(out, base)
+    first = open(out, "rb").read() if os.path.exists(out) else b""
+    if not os.path.exists(os.path.join(home, ".proar/debug-key.pem")):
+        fail("no debug key made")
+    elif os.stat(os.path.join(home, ".proar/debug-key.pem")).st_mode & 0o77:
+        fail("debug key is readable by others")
+    # a link left in the work folder is removed, not followed
+    sentinel = os.path.join(t, "keep")
+    write(sentinel, "precious", "x")
+    os.symlink(sentinel, os.path.join(native, "build/proar/link"))
+    os.makedirs(os.path.join(native, "build/proar/base/deep/er"))
+    r = run("--apk", "native")
+    if r.returncode or open(out, "rb").read() != first:
+        fail("rebuild differs " + r.stderr)
+    if not os.path.exists(os.path.join(sentinel, "precious")) or os.path.exists(os.path.join(native, "build/proar/link")):
+        fail("work folder cleanup followed a link")
+
+    # release stops unsigned and prints the command; run that command
+    rel = os.path.join(t, "native2")
+    shutil.copytree(native, rel, ignore=shutil.ignore_patterns("build"))
+    nohome = os.path.join(t, "nohome")
+    os.makedirs(nohome)
+    ks = os.path.join(t, "my release.keystore")
+    subprocess.run(["keytool", "-genkeypair", "-keystore", ks, "-storepass", "secret1", "-keypass", "secret1", "-alias", "a",
+                    "-keyalg", "RSA", "-keysize", "2048", "-validity", "30", "-dname", "CN=r"], check=True, capture_output=True, env=env)
+    r = run("--apk", "native2", "--release", "--ks", ks, extra={"HOME": nohome})
+    unsigned = os.path.join(rel, "build/app-release-unsigned.apk")
+    lines = [l.strip() for l in r.stdout.split("\n") if l.strip().startswith("apksigner sign")]
+    if r.returncode or not os.path.exists(unsigned) or not lines or os.listdir(nohome):
+        fail("release build %s %s %s" % (r.returncode, r.stdout, r.stderr))
+    else:
+        s = subprocess.run(lines[0], shell=True, input="secret1\n", capture_output=True, text=True, cwd=t, env=env)
+        signed = os.path.join(rel, "build/app-release.apk")
+        if s.returncode or not os.path.exists(signed):
+            fail("printed apksigner command: %s %s" % (lines[0], s.stderr[-300:]))
+        else:
+            apk_ok(signed, base)
+    for c in (("key.pem", "cert.pem"),):
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=r", "-days", "30",
+                        "-keyout", c[0], "-out", c[1]], check=True, capture_output=True, cwd=t)
+    r = run("--apk", "native2", "--release", "--key", os.path.join(t, "key.pem"), "--cert", os.path.join(t, "cert.pem"),
+            "-o", os.path.join(t, "native2/x.apk"), extra={"HOME": nohome})
+    lines = [l.strip() for l in r.stdout.split("\n") if l.strip().startswith("proar --sign sign")]
+    if r.returncode or not lines or os.listdir(nohome):
+        fail("release with PEM %s %s" % (r.stdout, r.stderr))
+    else:
+        s = subprocess.run(lines[0], shell=True, capture_output=True, text=True, cwd=t, env=env)
+        if s.returncode:
+            fail("printed proar command: " + s.stderr[-300:])
+        else:
+            apk_ok(os.path.join(t, "native2/x-signed.apk"), base)
+
+    # resources, Java and Kotlin
+    jv = os.path.join(t, "jv")
+    write(jv, "AndroidManifest.xml", M % ("jtest", "true", ' android:label="@string/hello"', ACT % ".Main"))
+    write(jv, "res/values/strings.xml", '<resources><string name="hello">Hi there</string></resources>\n')
+    write(jv, "java/org/proar/jtest/Main.java", """package org.proar.jtest;
+import android.app.Activity;
+import android.os.Bundle;
+import android.widget.TextView;
+public class Main extends Activity {
+    record Msg(String text) {}
+    @Override public void onCreate(Bundle b) {
+        super.onCreate(b);
+        TextView t = new TextView(this);
+        Runnable r = () -> t.setText(new Msg(getString(R.string.hello)).text());
+        r.run();
+        setContentView(t);
+    }
+}
+""")
+    write(jv, "java/org/proar/jtest/name with space.java", "package org.proar.jtest;\nclass Extra {}\n")
+    write(jv, "kotlin/K.kt", "class K\n")
+    r = run("--apk", "jv")
+    if r.returncode:
+        fail("java build " + r.stdout + r.stderr)
+    else:
+        with zipfile.ZipFile(os.path.join(jv, "build/app-debug.apk")) as z:
+            got = z.namelist()
+        apk_ok(os.path.join(jv, "build/app-debug.apk"), got)
+        if not {"AndroidManifest.xml", "resources.arsc", "classes.dex"} <= set(got):
+            fail("java APK holds %s" % got)
+        with zipfile.ZipFile(os.path.join(jv, "build/proar/classes.jar")) as z:
+            cls = set(z.namelist())
+        if not {"org/proar/jtest/Main.class", "org/proar/jtest/R$string.class", "org/proar/jtest/Extra.class"} <= cls:
+            fail("classes %s" % cls)
+        k = open(os.path.join(tools, "kotlinc.log")).read()
+        d = open(os.path.join(tools, "d8.log")).read()
+        if "-no-jdk -jvm-target 21 -classpath " + JAR not in k or "/gen" not in k:
+            fail("kotlinc arguments " + k)
+        if "--debug --min-api 24 --lib " + JAR not in d or "kotlin-stdlib.jar" not in d:
+            fail("d8 arguments " + d)
+
+    script(os.path.join(t, "javac17"), "#!/bin/sh\necho 'javac 17.0.2'\n")
+    old = os.path.join(t, "old")
+    os.makedirs(old)
+    os.symlink(os.path.join(t, "javac17"), os.path.join(old, "javac"))
+    write(t, "unmarked/build/proar/mine.txt", "mine")
+    write(t, "unmarked/AndroidManifest.xml", M % ("u", "false", "", ""))
+    os.makedirs(os.path.join(t, "empty"))
+    write(t, "awt/AndroidManifest.xml", M % ("a", "true", "", ""))
+    write(t, "awt/java/A.java", "public class A { Object c = java.awt.Color.RED; }\n")
+    bare = os.path.join(t, "bare")
+    os.makedirs(bare)
+    os.symlink(real_jar, os.path.join(bare, "android.jar"))
+    halts = [
+        (["--apk", "empty"], None, "no AndroidManifest.xml"),
+        (["--apk", "native", "--ks", "x"], None, "--ks and --key are for --release"),
+        (["--apk", "native2", "--release", "--key", "key.pem"], None, "--key needs --cert"),
+        (["--apk", "native", "--colour", "red"], None, "unknown option"),
+        (["--apk", "native", "--min-sdk", "26"], None, "need res/"),
+        (["--apk", "jv"], {"ANDROID_JAR": None}, "needs android.jar"),
+        (["--apk", "jv"], {"PATH": old + ":" + env["PATH"]}, "Java 21 or newer"),
+        (["--apk", "unmarked"], None, "was not made by P-Roar"),
+        (["--apk", "awt"], None, "package java.awt does not exist"),
+        (["--nope"], None, "unknown module"),
+    ]
+    for args, extra, msg in halts:
+        r = run(*args, extra=extra)
+        if r.returncode != 1 or msg not in r.stderr:
+            fail("halt %s rc %d %r" % (args, r.returncode, r.stderr[-300:]))
+    if stand_in:
+        r = run("--apk", "awt", extra={"ANDROID_JAR": os.path.join(bare, "android.jar")})
+        if r.returncode != 1 or "API 30 or newer" not in r.stderr:
+            fail("old platform halt " + r.stderr[-300:])
+    if open(os.path.join(t, "unmarked/build/proar/mine.txt")).read() != "mine":
+        fail("a folder P-Roar did not make was touched")
+    # module pass-through
+    r = run("--zip", "pack", "z.apk", "AndroidManifest.xml=native/AndroidManifest.xml")
+    if r.returncode or not os.path.exists(os.path.join(t, "z.apk")):
+        fail("--zip pass-through " + r.stderr)
+    r = run("--manifest", "native/AndroidManifest.xml", "m.bin")
+    if r.returncode or open(os.path.join(t, "m.bin"), "rb").read(2) != b"\x03\x00":
+        fail("--manifest pass-through " + r.stderr)
+print("PROAR %s bad=%d (%d halt cases; d8 and kotlinc are stand-ins here%s)" % ("OK" if bad == 0 else "FAIL", bad, len(halts),
+      "; so is the core library jar" if stand_in else ""))
+sys.exit(1 if bad else 0)

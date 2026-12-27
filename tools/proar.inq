@@ -1,0 +1,965 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
+# tools/proar.inq: the P-Roar front end. Each --NAME runs one module, ours when
+# P-Roar has it, else the outside tool that fills that need. --apk runs the whole
+# APK build. 64-bit ARM only.
+#
+# usage: proar --NAME ARGS...        run one module (proar --list shows them)
+#        proar --apk APPDIR [-o OUT.apk] [--release] [--ks KEYSTORE]
+#              [--key KEY.pem --cert CERT.pem] [--android-jar JAR]
+#              [--kotlin-stdlib JAR] [--min-sdk N] [--target-sdk N]
+# APPDIR: AndroidManifest.xml, and optionally res/ java/ kotlin/ lib/ assets/
+#
+# Java compiles against Android's classes only, as Gradle does it: the platform's
+# core-for-system-modules.jar (API 30 and newer) becomes a java.base image that
+# stands in for the desktop JDK's own classes.
+#
+# Debug builds sign with a throwaway key kept in ~/.proar. With --release P-Roar
+# stops at a checked, aligned, unsigned APK and prints the command you run to
+# sign it; it never opens your key or keystore, so no passphrase passes here.
+#
+# st slots: 0 envp, 8 module dir, 16 app dir, 24 out, 32 release, 40 keystore,
+# 48 key, 56 cert, 64 android.jar, 72 kotlin stdlib, 80 min sdk, 88 target sdk,
+# 96 work dir, 104 stat buffer, 112 sdk flags given, 120 kotlinc, 128 javac
+
+fun p_len(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
+
+fun p_out(s):
+   syscall(64, 1, s, p_len(s))
+   return 0
+
+fun p_err(s):
+   syscall(64, 2, s, p_len(s))
+   return 0
+
+fun p_halt(why, detail, hint):
+   p_err("proar halt! ")
+   p_err(why)
+   p_err(detail)
+   p_err("\n  Hint: ")
+   p_err(hint)
+   p_err("\n")
+   syscall(94, 1)
+   return 0
+
+fun p_alloc(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if p < 0:
+      p_halt("out of memory", "", "close other programs")
+   return p
+
+fun p_eq(a, b):
+   i = 0
+   cyc load8(a + i) == load8(b + i):
+      if load8(a + i) == 0:
+         return 1
+      i = i + 1
+   return 0
+
+fun p_ends(s, suffix):
+   n = p_len(s)
+   m = p_len(suffix)
+   if n < m:
+      return 0
+   return p_eq(s + n - m, suffix)
+
+fun p_put(dst, at, src):
+   i = 0
+   cyc load8(src + i) != 0:
+      if at + i >= 16000:
+         p_halt("path too long: ", src, "use shorter folder names")
+      store8(dst + at + i, load8(src + i))
+      i = i + 1
+   store8(dst + at + i, 0)
+   return at + i
+
+fun p_starts(s, prefix):
+   i = 0
+   cyc load8(prefix + i) != 0:
+      if load8(s + i) != load8(prefix + i):
+         return 0
+      i = i + 1
+   return 1
+
+# decimal text of n >= 0
+fun p_num(n):
+   s = p_alloc(64)
+   d = 1
+   cyc n / d >= 10:
+      d = d * 10
+   i = 0
+   cyc d > 0:
+      store8(s + i, 48 + n / d - n / d / 10 * 10)
+      d = d / 10
+      i = i + 1
+   return s
+
+# a new string made of a, b and c
+fun p_cat(a, b, c):
+   s = p_alloc(16384)
+   at = p_put(s, 0, a)
+   at = p_put(s, at, b)
+   p_put(s, at, c)
+   return s
+
+fun p_dirname(path):
+   n = p_len(path)
+   cyc n > 0:
+      n = n - 1
+      if load8(path + n) == 47:
+         if n == 0:
+            return "/"
+         d = p_cat(path, "", "")
+         store8(d + n, 0)
+         return d
+   return "."
+
+# follow links to the real file
+fun p_realpath(path):
+   p = path
+   hops = 0
+   cyc hops < 40:
+      buf = p_alloc(16384)
+      n = syscall(78, 0 - 100, p, buf, 16000)
+      if n < 0:
+         return p
+      store8(buf + n, 0)
+      if load8(buf) == 47:
+         p = buf
+      else:
+         p = p_cat(p_dirname(p), "/", buf)
+      hops = hops + 1
+   p_halt("too many links: ", path, "check the install")
+   return 0
+
+# ---- environment and files
+fun p_env(st, name):
+   envp = load64(st)
+   i = 0
+   cyc load64(envp + i * 8) != 0:
+      e = load64(envp + i * 8)
+      k = 0
+      cyc load8(name + k) != 0 and load8(e + k) == load8(name + k):
+         k = k + 1
+      if load8(name + k) == 0:
+         if load8(e + k) == 61:
+            return e + k + 1
+      i = i + 1
+   return 0
+
+fun p_exists(path):
+   if syscall(48, 0 - 100, path, 0) == 0:
+      return 1
+   return 0
+
+fun p_runnable(path):
+   if syscall(48, 0 - 100, path, 1) == 0:
+      return 1
+   return 0
+
+fun p_isdir(path):
+   fd = syscall(56, 0 - 100, path, 16384, 0)
+   if fd < 0:
+      return 0
+   syscall(57, fd)
+   return 1
+
+fun p_which(st, name):
+   s = p_env(st, "PATH")
+   if s == 0:
+      return 0
+   cyc load8(s) != 0:
+      n = 0
+      cyc load8(s + n) != 0 and load8(s + n) != 58:
+         n = n + 1
+      if n > 0 and n < 4000:
+         dir = p_alloc(16384)
+         i = 0
+         cyc i < n:
+            store8(dir + i, load8(s + i))
+            i = i + 1
+         found = p_cat(dir, "/", name)
+         if p_runnable(found) == 1:
+            return found
+      s = s + n
+      if load8(s) == 58:
+         s = s + 1
+   return 0
+
+fun p_tool(st, name, hint):
+   found = p_which(st, name)
+   if found == 0:
+      p_halt("this needs a tool that is not installed: ", name, hint)
+   return found
+
+fun p_module(st, name):
+   found = p_cat(load64(st + 8), "/", name)
+   if p_runnable(found) == 1:
+      return found
+   return p_tool(st, name, "install P-Roar with tools/install_proar.sh")
+
+# the whole file, NUL padded; its length goes to lenp when that is not 0
+fun p_read(path, cap, lenp):
+   buf = p_alloc(cap + 1)
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      p_halt("cannot open ", path, "check the path")
+   total = 0
+   done = 0
+   cyc done == 0:
+      r = syscall(63, fd, buf + total, cap - total)
+      if r <= 0:
+         done = 1
+      else:
+         total = total + r
+         if total >= cap:
+            p_halt("file too large: ", path, "split the module")
+   syscall(57, fd)
+   if lenp != 0:
+      store64(lenp, total)
+   return buf
+
+fun p_create(path, mode):
+   fd = syscall(56, 0 - 100, path, 577, mode)
+   if fd < 0:
+      p_halt("cannot create ", path, "check the folder")
+   return fd
+
+fun p_write_all(fd, buf, n, path):
+   off = 0
+   cyc off < n:
+      w = syscall(64, fd, buf + off, n - off)
+      if w <= 0:
+         p_halt("write failed: ", path, "check free space")
+      off = off + w
+   return 0
+
+fun p_copy(from, to):
+   buf = p_alloc(1048576)
+   in = syscall(56, 0 - 100, from, 0, 0)
+   if in < 0:
+      p_halt("cannot open ", from, "check the path")
+   tmp = p_cat(to, ".tmp", "")
+   out = p_create(tmp, 420)
+   done = 0
+   cyc done == 0:
+      r = syscall(63, in, buf, 1048576)
+      if r < 0:
+         p_halt("cannot read ", from, "check the file")
+      if r == 0:
+         done = 1
+      else:
+         p_write_all(out, buf, r, tmp)
+   syscall(57, in)
+   syscall(57, out)
+   if syscall(38, 0 - 100, tmp, 0 - 100, to) < 0:
+      p_halt("cannot write ", to, "check the folder")
+   syscall(215, buf, 1048576)
+   return 0
+
+fun p_mkdir(path, mode):
+   r = syscall(34, 0 - 100, path, mode)
+   if r < 0:
+      if p_isdir(path) == 0:
+         p_halt("cannot make folder ", path, "check the path")
+   return 0
+
+# delete a folder tree; links are removed, never followed
+fun p_rmtree(path, depth):
+   if depth > 40:
+      p_halt("folders nest too deeply: ", path, "remove it yourself")
+   buf = p_alloc(65536)
+   done = 0
+   passes = 0
+   cyc done == 0:
+      fd = syscall(56, 0 - 100, path, 49152, 0)
+      if fd < 0:
+         p_halt("cannot open ", path, "remove it yourself")
+      r = syscall(61, fd, buf, 65536)
+      syscall(57, fd)
+      removed = 0
+      at = 0
+      cyc at < r:
+         d = buf + at
+         name = d + 19
+         if p_eq(name, ".") == 0 and p_eq(name, "..") == 0:
+            child = p_cat(path, "/", name)
+            if load8(d + 18) == 4:
+               p_rmtree(child, depth + 1)
+            else:
+               if syscall(35, 0 - 100, child, 0) < 0:
+                  p_rmtree(child, depth + 1)
+            syscall(215, child, 16384)
+            removed = removed + 1
+         at = at + load8(d + 16) + load8(d + 17) * 256
+      if removed == 0:
+         done = 1
+      passes = passes + 1
+      if passes > 100000:
+         p_halt("cannot empty ", path, "remove it yourself")
+   syscall(215, buf, 65536)
+   if syscall(35, 0 - 100, path, 512) < 0:
+      p_halt("cannot remove ", path, "remove it yourself")
+   return 0
+
+# APPDIR/build/proar, emptied; only a folder P-Roar made is ever deleted
+fun p_work_dir(st):
+   build = p_cat(load64(st + 16), "/build", "")
+   p_mkdir(build, 493)
+   work = p_cat(build, "/proar", "")
+   mark = p_cat(work, "/.proar-build", "")
+   sb = load64(st + 104)
+   if syscall(79, 0 - 100, work, sb, 256) == 0:
+      mode = load8(sb + 16) | (load8(sb + 17) << 8)
+      if (mode & 61440) != 16384:
+         p_halt("not a folder: ", work, "remove it yourself")
+      if p_exists(mark) == 0:
+         p_halt("this folder was not made by P-Roar: ", work, "move it away, then build again")
+      p_rmtree(work, 0)
+   p_mkdir(work, 493)
+   syscall(57, p_create(mark, 420))
+   store64(st + 96, work)
+   return work
+
+# ---- running programs: av holds a count, then a 0-terminated argument list
+fun p_args(prog):
+   av = p_alloc(65536)
+   store64(av, 1)
+   store64(av + 8, prog)
+   return av
+
+fun p_add(av, s):
+   n = load64(av)
+   if n >= 8000:
+      p_halt("too many arguments for ", load64(av + 8), "split the module")
+   store64(av + 8 + n * 8, s)
+   store64(av, n + 1)
+   return 0
+
+fun p_add2(av, a, b):
+   p_add(av, a)
+   p_add(av, b)
+   return 0
+
+fun p_exec(st, av):
+   store64(av + 8 + load64(av) * 8, 0)
+   syscall(221, load64(av + 8), av + 8, load64(st))
+   p_halt("cannot run ", load64(av + 8), "check it is an ARM64 program")
+   return 0
+
+# run and wait; stdout goes to capture when it is not 0
+fun p_run(st, av, capture):
+   status = p_alloc(4096)
+   pid = syscall(220, 17, 0, 0, 0, 0)
+   if pid == 0:
+      if capture != 0:
+         fd = syscall(56, 0 - 100, capture, 577, 384)
+         syscall(24, fd, 1, 0)
+      p_exec(st, av)
+   if pid < 0:
+      p_halt("cannot start ", load64(av + 8), "free some memory")
+   syscall(260, pid, status, 0, 0)
+   v = load64(status)
+   syscall(215, status, 4096)
+   if (v & 127) != 0:
+      return 128 + (v & 127)
+   return (v >> 8) & 255
+
+fun p_step(st, label, av):
+   p_out("proar: ")
+   p_out(label)
+   p_out("\n")
+   if p_run(st, av, 0) != 0:
+      p_halt("step failed: ", label, "the message above says why")
+   return 0
+
+# ---- modules: name, program, ours (1) or outside (0)
+fun p_modules(st, i):
+   if i == 0:
+      return "--manifest proar_aapt 1"
+   if i == 1:
+      return "--zip proar_zip 1"
+   if i == 2:
+      return "--sign proar_sign 1"
+   if i == 3:
+      return "--kotlin-read proar_kotlin 1"
+   if i == 4:
+      return "--soong proar_soong 1"
+   if i == 5:
+      return "--ninja proar_ninja 1"
+   if i == 6:
+      return "--res aapt2 0"
+   if i == 7:
+      return "--kotlin kotlinc 0"
+   if i == 8:
+      return "--java javac 0"
+   if i == 9:
+      return "--dex d8 0"
+   return 0
+
+# word k (0..2) of a module row
+fun p_word(row, k):
+   w = p_alloc(4096)
+   i = 0
+   cyc k > 0:
+      cyc load8(row + i) != 32:
+         i = i + 1
+      i = i + 1
+      k = k - 1
+   n = 0
+   cyc load8(row + i) != 32 and load8(row + i) != 0:
+      store8(w + n, load8(row + i))
+      i = i + 1
+      n = n + 1
+   return w
+
+fun p_resolve(st, row):
+   prog = p_word(row, 1)
+   if load8(p_word(row, 2)) == 49:
+      return p_module(st, prog)
+   return p_tool(st, prog, "pkg install aapt2 d8 kotlin openjdk-21")
+
+fun p_list(st):
+   i = 0
+   row = p_modules(st, 0)
+   cyc row != 0:
+      p_out(p_word(row, 0))
+      p_out("  ")
+      prog = p_word(row, 1)
+      found = p_cat(load64(st + 8), "/", prog)
+      if load8(p_word(row, 2)) != 49 or p_runnable(found) == 0:
+         found = p_which(st, prog)
+      if found == 0:
+         p_out(prog)
+         p_out(" (not installed)")
+      else:
+         p_out(found)
+      p_out("\n")
+      i = i + 1
+      row = p_modules(st, i)
+   p_out("--apk  the whole APK build\n")
+   return 0
+
+# ---- the APK build
+# javac must be 21 or newer
+fun p_java21(st, javac):
+   out = p_cat(load64(st + 96), "/javac.version", "")
+   av = p_args(javac)
+   p_add(av, "-version")
+   if p_run(st, av, out) != 0:
+      p_halt("javac does not run: ", javac, "pkg install openjdk-21")
+   s = p_read(out, 4095, 0)
+   i = 0
+   cyc load8(s + i) != 0 and load8(s + i) != 32:
+      i = i + 1
+   v = 0
+   cyc load8(s + i) != 0 and (load8(s + i) < 48 or load8(s + i) > 57):
+      i = i + 1
+   cyc load8(s + i) >= 48 and load8(s + i) <= 57:
+      v = v * 10 + load8(s + i) - 48
+      i = i + 1
+   if v < 21:
+      p_halt("Java 21 or newer is needed, found: ", s, "pkg install openjdk-21")
+   return v
+
+fun p_android_jar(st):
+   jar = load64(st + 64)
+   if jar == 0:
+      jar = p_env(st, "ANDROID_JAR")
+   if jar == 0:
+      p_halt("this build needs android.jar", "", "pass --android-jar PATH or set ANDROID_JAR")
+   if p_exists(jar) == 0:
+      p_halt("android.jar not found: ", jar, "check --android-jar")
+   return jar
+
+fun p_stdlib(st, kotlinc):
+   found = load64(st + 72)
+   if found == 0:
+      home = p_env(st, "KOTLIN_HOME")
+      if home != 0:
+         found = p_cat(home, "/lib/kotlin-stdlib.jar", "")
+   if found == 0:
+      found = p_cat(p_dirname(p_realpath(kotlinc)), "/../lib/kotlin-stdlib.jar", "")
+   if p_exists(found) == 0:
+      p_halt("kotlin-stdlib.jar not found: ", found, "pass --kotlin-stdlib PATH or set KOTLIN_HOME")
+   return found
+
+fun p_line(fd, a, b, c):
+   p_write_all(fd, a, p_len(a), "a list file")
+   p_write_all(fd, b, p_len(b), "a list file")
+   p_write_all(fd, c, p_len(c), "a list file")
+   return 0
+
+# count the files under dir ending in suffix; add them to list (quoted) if given
+fun p_sources(st, dir, suffix, list):
+   if p_isdir(dir) == 0:
+      return 0
+   out = p_cat(load64(st + 96), "/files.txt", "")
+   av = p_args(p_module(st, "proar_zip"))
+   p_add2(av, "list", dir)
+   if p_run(st, av, out) != 0:
+      p_halt("cannot list ", dir, "the message above says why")
+   s = p_read(out, 4194303, 0)
+   n = 0
+   i = 0
+   cyc load8(s + i) != 0:
+      line = s + i
+      cyc load8(s + i) != 10 and load8(s + i) != 0:
+         if load8(s + i) == 34:
+            p_halt("a source path holds a quote character in ", dir, "rename the file")
+         i = i + 1
+      if load8(s + i) != 0:
+         store8(s + i, 0)
+         i = i + 1
+      if p_ends(line, suffix) == 1:
+         n = n + 1
+         if list != 0:
+            p_line(list, "\"", line, "\"\n")
+   return n
+
+# resources with aapt2 when res/ exists, else only the manifest with proar_aapt
+fun p_resources(st):
+   app = load64(st + 16)
+   work = load64(st + 96)
+   base = p_cat(work, "/base", "")
+   p_mkdir(base, 493)
+   manifest = p_cat(app, "/AndroidManifest.xml", "")
+   res = p_cat(app, "/res", "")
+   if p_isdir(res) == 0:
+      if load64(st + 112) == 1:
+         p_halt("--min-sdk and --target-sdk need res/ (aapt2)", "", "write <uses-sdk> in the manifest instead")
+      av = p_args(p_module(st, "proar_aapt"))
+      p_add2(av, manifest, p_cat(base, "/AndroidManifest.xml", ""))
+      p_step(st, "compiling the manifest", av)
+      return 0
+   aapt2 = p_tool(st, "aapt2", "pkg install aapt2")
+   jar = p_android_jar(st)
+   zip = p_cat(work, "/res.zip", "")
+   av = p_args(aapt2)
+   p_add2(av, "compile", "--dir")
+   p_add2(av, res, "-o")
+   p_add(av, zip)
+   p_step(st, "compiling resources", av)
+   gen = p_cat(work, "/gen", "")
+   av = p_args(aapt2)
+   p_add2(av, "link", "-I")
+   p_add2(av, jar, "--manifest")
+   p_add2(av, manifest, "--java")
+   p_add2(av, gen, "--output-to-dir")
+   p_add2(av, "-o", base)
+   p_add2(av, "--min-sdk-version", load64(st + 80))
+   p_add2(av, "--target-sdk-version", load64(st + 88))
+   p_add(av, zip)
+   p_step(st, "linking resources", av)
+   return 0
+
+fun p_kotlin(st, jar):
+   app = load64(st + 16)
+   kt = p_sources(st, p_cat(app, "/kotlin", ""), ".kt", 0)
+   kt = kt + p_sources(st, p_cat(app, "/java", ""), ".kt", 0)
+   if kt == 0:
+      return 0
+   kotlinc = p_tool(st, "kotlinc", "pkg install kotlin")
+   store64(st + 120, kotlinc)
+   out = p_cat(load64(st + 96), "/kotlin.jar", "")
+   av = p_args(kotlinc)
+   p_add2(av, "-no-jdk", "-jvm-target")
+   p_add2(av, "21", "-classpath")
+   p_add2(av, jar, "-d")
+   p_add(av, out)
+   dirs = p_alloc(64)
+   store64(dirs, p_cat(app, "/kotlin", ""))
+   store64(dirs + 8, p_cat(app, "/java", ""))
+   store64(dirs + 16, p_cat(load64(st + 96), "/gen", ""))
+   i = 0
+   cyc i < 3:
+      if p_isdir(load64(dirs + i * 8)) == 1:
+         p_add(av, load64(dirs + i * 8))
+      i = i + 1
+   p_step(st, "compiling Kotlin", av)
+   return 1
+
+fun p_jdk_tool(st, name):
+   found = p_cat(p_dirname(load64(st + 128)), "/", name)
+   if p_runnable(found) == 0:
+      p_halt("the JDK is incomplete, missing: ", found, "pkg install openjdk-21")
+   return found
+
+# module-info.java that exports every package of the core library jar
+fun p_module_info(st, core, dir):
+   listing = p_cat(dir, "/core.list", "")
+   av = p_args(p_jdk_tool(st, "jar"))
+   p_add2(av, "tf", core)
+   if p_run(st, av, listing) != 0:
+      p_halt("cannot list ", core, "download the SDK platform again")
+   s = p_read(listing, 8388607, 0)
+   seen = p_alloc(65536)
+   count = 0
+   info = p_cat(dir, "/module-info.java", "")
+   fd = p_create(info, 420)
+   p_line(fd, "module java.base {\n", "", "")
+   i = 0
+   cyc load8(s + i) != 0:
+      line = s + i
+      slash = 0
+      cyc load8(s + i) != 10 and load8(s + i) != 0:
+         if load8(s + i) == 47:
+            slash = s + i
+         i = i + 1
+      if load8(s + i) != 0:
+         store8(s + i, 0)
+         i = i + 1
+      keep = p_ends(line, ".class")
+      if slash == 0 or p_starts(line, "META-INF/") == 1:
+         keep = 0
+      if keep == 1:
+         store8(slash, 0)
+         j = 0
+         cyc load8(line + j) != 0:
+            if load8(line + j) == 47:
+               store8(line + j, 46)
+            j = j + 1
+         q = 0
+         cyc q < count:
+            if p_eq(load64(seen + q * 8), line) == 1:
+               keep = 0
+               q = count
+            q = q + 1
+         if keep == 1:
+            if count >= 8000:
+               p_halt("too many packages in ", core, "check the SDK platform")
+            store64(seen + count * 8, line)
+            count = count + 1
+            p_line(fd, "    exports ", line, ";\n")
+   p_line(fd, "}\n", "", "")
+   syscall(57, fd)
+   if count == 0:
+      p_halt("no classes in ", core, "download the SDK platform again")
+   return info
+
+# build the java.base image javac compiles against
+fun p_android_system(st, jar, major):
+   core = p_cat(p_dirname(jar), "/core-for-system-modules.jar", "")
+   if p_exists(core) == 0:
+      p_halt("Java 21 needs the android.jar of API 30 or newer; not found: ", core, "use a newer SDK platform")
+   dir = p_cat(load64(st + 96), "/system", "")
+   p_mkdir(dir, 493)
+   info = p_module_info(st, core, dir)
+   classes = p_cat(dir, "/mi", "")
+   av = p_args(load64(st + 128))
+   p_add(av, "--system=none")
+   p_add(av, p_cat("--patch-module=java.base=", core, ""))
+   p_add2(av, "-d", classes)
+   p_add(av, info)
+   p_step(st, "preparing Android's Java library (1 of 3)", av)
+   jmods = p_cat(dir, "/jmods", "")
+   p_mkdir(jmods, 493)
+   av = p_args(p_jdk_tool(st, "jmod"))
+   p_add2(av, "create", "--module-version")
+   p_add2(av, p_num(major), "--target-platform")
+   p_add2(av, "linux-aarch64", "--class-path")
+   p_add(av, p_cat(classes, ":", core))
+   p_add(av, p_cat(jmods, "/java.base.jmod", ""))
+   p_step(st, "preparing Android's Java library (2 of 3)", av)
+   image = p_cat(dir, "/image", "")
+   av = p_args(p_jdk_tool(st, "jlink"))
+   p_add2(av, "--module-path", jmods)
+   p_add2(av, "--add-modules", "java.base")
+   p_add2(av, "--output", image)
+   p_add2(av, "--disable-plugin", "system-modules")
+   p_add2(av, "--disable-plugin", "generate-jli-classes")
+   p_step(st, "preparing Android's Java library (3 of 3)", av)
+   p_copy(p_cat(p_dirname(load64(st + 128)), "/../lib/jrt-fs.jar", ""), p_cat(image, "/lib/jrt-fs.jar", ""))
+   return image
+
+# Java sources and R.java to classes.jar; returns 1 when there were any
+fun p_java(st, jar, kotlin):
+   app = load64(st + 16)
+   work = load64(st + 96)
+   listfile = p_cat(work, "/java.list", "")
+   list = p_create(listfile, 420)
+   n = p_sources(st, p_cat(app, "/java", ""), ".java", list)
+   n = n + p_sources(st, p_cat(app, "/kotlin", ""), ".java", list)
+   n = n + p_sources(st, p_cat(work, "/gen", ""), ".java", list)
+   syscall(57, list)
+   if n == 0:
+      return 0
+   store64(st + 128, p_realpath(p_tool(st, "javac", "pkg install openjdk-21")))
+   major = p_java21(st, load64(st + 128))
+   image = p_android_system(st, jar, major)
+   classes = p_cat(work, "/classes", "")
+   p_mkdir(classes, 493)
+   cp = jar
+   if kotlin == 1:
+      cp = p_cat(jar, ":", p_cat(work, "/kotlin.jar", ""))
+   av = p_args(load64(st + 128))
+   p_add2(av, "--system", image)
+   p_add2(av, "-source", "21")
+   p_add2(av, "-target", "21")
+   p_add2(av, "-encoding", "UTF-8")
+   p_add2(av, "-classpath", cp)
+   p_add2(av, "-d", classes)
+   p_add(av, p_cat("@", listfile, ""))
+   p_step(st, "compiling Java", av)
+   av = p_args(p_module(st, "proar_zip"))
+   p_add2(av, "pack", p_cat(work, "/classes.jar", ""))
+   p_add2(av, "-C", classes)
+   p_step(st, "collecting classes", av)
+   return 1
+
+fun p_dex(st):
+   work = load64(st + 96)
+   app = load64(st + 16)
+   n = p_sources(st, p_cat(app, "/kotlin", ""), ".kt", 0) + p_sources(st, p_cat(app, "/java", ""), ".kt", 0)
+   n = n + p_sources(st, p_cat(app, "/java", ""), ".java", 0) + p_sources(st, p_cat(app, "/kotlin", ""), ".java", 0)
+   if n == 0:
+      return 0
+   jar = p_android_jar(st)
+   d8 = p_tool(st, "d8", "pkg install d8")
+   kotlin = p_kotlin(st, jar)
+   java = p_java(st, jar, kotlin)
+   dex = p_cat(work, "/dex", "")
+   p_mkdir(dex, 493)
+   av = p_args(d8)
+   if load64(st + 32) == 1:
+      p_add(av, "--release")
+   else:
+      p_add(av, "--debug")
+   p_add2(av, "--min-api", load64(st + 80))
+   p_add2(av, "--lib", jar)
+   p_add2(av, "--output", dex)
+   if java == 1:
+      p_add(av, p_cat(work, "/classes.jar", ""))
+   if kotlin == 1:
+      p_add(av, p_cat(work, "/kotlin.jar", ""))
+      p_add(av, p_stdlib(st, load64(st + 120)))
+   p_step(st, "making DEX", av)
+   return 1
+
+fun p_debug_key(st):
+   home = p_env(st, "HOME")
+   if home == 0:
+      p_halt("HOME is not set", "", "export HOME")
+   dir = p_cat(home, "/.proar", "")
+   p_mkdir(dir, 448)
+   key = p_cat(dir, "/debug-key.pem", "")
+   cert = p_cat(dir, "/debug-cert.pem", "")
+   have = p_exists(key) + p_exists(cert)
+   if have == 1:
+      p_halt("half a debug key in ", dir, "delete both debug files; a new pair will be made")
+   if have == 0:
+      av = p_args(p_tool(st, "openssl", "pkg install openssl-tool"))
+      p_add2(av, "req", "-x509")
+      p_add2(av, "-newkey", "rsa:2048")
+      p_add2(av, "-sha256", "-days")
+      p_add2(av, "10000", "-nodes")
+      p_add2(av, "-subj", "/CN=P-Roar debug")
+      p_add2(av, "-keyout", key)
+      p_add2(av, "-out", cert)
+      p_step(st, "making a throwaway debug key in ~/.proar", av)
+      syscall(53, 0 - 100, key, 384, 0)
+   store64(st + 48, key)
+   store64(st + 56, cert)
+   return 0
+
+fun p_quoted(s):
+   i = 0
+   cyc load8(s + i) != 0:
+      if load8(s + i) == 39:
+         p_halt("a path holds a quote character: ", s, "rename the folder")
+      i = i + 1
+   return p_cat("'", s, "'")
+
+fun p_release(st, unsigned):
+   out = load64(st + 24)
+   p_copy(unsigned, out)
+   n = p_len(out)
+   signed = p_cat(out, "", "")
+   if p_ends(signed, "-unsigned.apk") == 1:
+      store8(signed + n - 13, 0)
+      signed = p_cat(signed, ".apk", "")
+   else:
+      if p_ends(signed, ".apk") == 1:
+         store8(signed + n - 4, 0)
+      signed = p_cat(signed, "-signed.apk", "")
+   p_out("\nproar: release APK checked and aligned, NOT signed:\n  ")
+   p_out(out)
+   p_out("\nSign it yourself; the tool asks for your passphrase at its own prompt:\n  ")
+   if load64(st + 48) != 0:
+      p_out("proar --sign sign ")
+      p_out(p_quoted(out))
+      p_out(" ")
+      p_out(p_quoted(signed))
+      p_out(" ")
+      p_out(p_quoted(load64(st + 48)))
+      p_out(" ")
+      p_out(p_quoted(load64(st + 56)))
+   else:
+      ks = load64(st + 40)
+      if ks == 0:
+         ks = "YOUR-RELEASE.keystore"
+      p_out("apksigner sign --ks ")
+      p_out(p_quoted(ks))
+      p_out(" --out ")
+      p_out(p_quoted(signed))
+      p_out(" ")
+      p_out(p_quoted(out))
+   p_out("\n")
+   return 0
+
+fun p_apk(st):
+   app = load64(st + 16)
+   if p_exists(p_cat(app, "/AndroidManifest.xml", "")) == 0:
+      p_halt("no AndroidManifest.xml in ", app, "give the app folder")
+   release = load64(st + 32)
+   if release == 0 and (load64(st + 40) != 0 or load64(st + 48) != 0):
+      p_halt("--ks and --key are for --release", "", "debug builds use the throwaway key")
+   if release == 1 and (load64(st + 48) == 0) != (load64(st + 56) == 0):
+      p_halt("--key needs --cert, and --cert needs --key", "", "or give --ks instead")
+   work = p_work_dir(st)
+   if load64(st + 24) == 0:
+      name = "/build/app-debug.apk"
+      if release == 1:
+         name = "/build/app-release-unsigned.apk"
+      store64(st + 24, p_cat(app, name, ""))
+   if release == 0:
+      p_debug_key(st)
+   p_resources(st)
+   dexed = p_dex(st)
+   unsigned = p_cat(work, "/unsigned.apk", "")
+   av = p_args(p_module(st, "proar_zip"))
+   p_add2(av, "pack", unsigned)
+   p_add2(av, "-C", p_cat(work, "/base", ""))
+   if dexed == 1:
+      p_add2(av, "-C", p_cat(work, "/dex", ""))
+   if p_isdir(p_cat(app, "/lib", "")) == 1:
+      p_add(av, p_cat("lib/=", app, "/lib"))
+   if p_isdir(p_cat(app, "/assets", "")) == 1:
+      p_add(av, p_cat("assets/=", app, "/assets"))
+   p_step(st, "packing", av)
+   av = p_args(p_module(st, "proar_zip"))
+   p_add2(av, "check", unsigned)
+   p_step(st, "checking the APK", av)
+   if release == 1:
+      p_release(st, unsigned)
+      return 0
+   av = p_args(p_module(st, "proar_sign"))
+   p_add2(av, "sign", unsigned)
+   p_add(av, load64(st + 24))
+   p_add2(av, load64(st + 48), load64(st + 56))
+   p_step(st, "signing with the debug key", av)
+   p_out("proar: built ")
+   p_out(load64(st + 24))
+   p_out("\n")
+   return 0
+
+# ---- command line: cmdline and environ are NUL separated
+fun p_split(buf, len, out, max):
+   n = 0
+   i = 0
+   cyc i < len and n < max:
+      store64(out + n * 8, buf + i)
+      n = n + 1
+      cyc i < len and load8(buf + i) != 0:
+         i = i + 1
+      i = i + 1
+   store64(out + n * 8, 0)
+   return n
+
+fun p_usage():
+   p_out("P-Roar\n")
+   p_out("  proar --apk APPDIR [-o OUT.apk] [--release] [--ks FILE] [--key PEM --cert PEM]\n")
+   p_out("        [--android-jar JAR] [--kotlin-stdlib JAR] [--min-sdk N] [--target-sdk N]\n")
+   p_out("  proar --NAME ARGS...   run one module; proar --list shows them\n")
+   return 2
+
+fun p_apk_options(st, argc, args):
+   i = 3
+   cyc i < argc:
+      a = load64(args + i * 8)
+      slot = 0
+      if p_eq(a, "-o") == 1:
+         slot = 24
+      if p_eq(a, "--ks") == 1:
+         slot = 40
+      if p_eq(a, "--key") == 1:
+         slot = 48
+      if p_eq(a, "--cert") == 1:
+         slot = 56
+      if p_eq(a, "--android-jar") == 1:
+         slot = 64
+      if p_eq(a, "--kotlin-stdlib") == 1:
+         slot = 72
+      if p_eq(a, "--min-sdk") == 1:
+         slot = 80
+         store64(st + 112, 1)
+      if p_eq(a, "--target-sdk") == 1:
+         slot = 88
+         store64(st + 112, 1)
+      if p_eq(a, "--release") == 1:
+         store64(st + 32, 1)
+         i = i + 1
+      else:
+         if slot == 0:
+            p_halt("unknown option ", a, "proar with no arguments shows the usage")
+         if i + 1 >= argc:
+            p_halt("a value is missing after ", a, "proar with no arguments shows the usage")
+         store64(st + slot, load64(args + (i + 1) * 8))
+         i = i + 2
+   return 0
+
+fun proar_cli():
+   st = p_alloc(4096)
+   len = p_alloc(4096)
+   cmd = p_read("/proc/self/cmdline", 1048575, len)
+   args = p_alloc(65536)
+   argc = p_split(cmd, load64(len), args, 8000)
+   env = p_read("/proc/self/environ", 1048575, len)
+   envp = p_alloc(65536)
+   p_split(env, load64(len), envp, 8000)
+   store64(st, envp)
+   store64(st + 104, p_alloc(4096))
+   store64(st + 80, "24")
+   store64(st + 88, "36")
+   dir = p_env(st, "PROAR_MODULES")
+   if dir == 0:
+      exe = p_alloc(16384)
+      n = syscall(78, 0 - 100, "/proc/self/exe", exe, 16000)
+      if n <= 0:
+         p_halt("cannot find my own folder", "", "set PROAR_MODULES")
+      dir = p_dirname(exe)
+   store64(st + 8, dir)
+   if argc < 2:
+      return p_usage()
+   first = load64(args + 8)
+   if p_eq(first, "--list") == 1:
+      return p_list(st)
+   if p_eq(first, "--apk") == 1:
+      if argc < 3:
+         return p_usage()
+      store64(st + 16, load64(args + 16))
+      p_apk_options(st, argc, args)
+      p_apk(st)
+      return 0
+   i = 0
+   row = p_modules(st, 0)
+   cyc row != 0:
+      if p_eq(first, p_word(row, 0)) == 1:
+         av = p_args(p_resolve(st, row))
+         k = 2
+         cyc k < argc:
+            p_add(av, load64(args + k * 8))
+            k = k + 1
+         p_exec(st, av)
+      i = i + 1
+      row = p_modules(st, i)
+   p_err("proar halt! unknown module ")
+   p_err(first)
+   p_err("\n  Hint: proar --list\n")
+   return 1
+
+syscall(94, proar_cli())
