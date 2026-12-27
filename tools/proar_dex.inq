@@ -427,10 +427,267 @@ fun dex_write_insn_return(buf, off, reg):
    store8(buf + off + 1, mod_u(reg, 256))
    return off + 2
 
-# No command line yet: only the functions above. Running it is a failure, so
-# that nothing can take it for a step that worked.
+# ---- command line
+fun cl_len(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
+
+fun cl_say(s):
+   syscall(64, 2, s, cl_len(s))
+   return 0
+
+fun cl_halt(why, detail):
+   cl_say("proar_dex halt! ")
+   cl_say(why)
+   cl_say(detail)
+   cl_say("\n")
+   syscall(94, 1)
+   return 0
+
+fun cl_map(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if (p < 0) & (p > (0 - 4096)):
+      cl_halt("out of memory", "")
+   return p
+
+fun cl_join(a, b):
+   x = cl_len(a)
+   y = cl_len(b)
+   q = cl_map(x + y + 1)
+   i = 0
+   cyc i < x:
+      store8(q + i, load8(a + i))
+      i = i + 1
+   i = 0
+   cyc i < y:
+      store8(q + x + i, load8(b + i))
+      i = i + 1
+   return q
+
+# the NUL separated strings of a /proc file as a list that ends in 0
+fun cl_strings(path):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      cl_halt("cannot read ", path)
+   data = cl_map(1048576)
+   n = 0
+   r = 1
+   cyc r > 0:
+      r = syscall(63, fd, data + n, 1048574 - n)
+      if r > 0:
+         n = n + r
+   syscall(57, fd)
+   list = cl_map(65536)
+   count = 0
+   i = 0
+   cyc (i < n) & (count < 8000):
+      store64(list + count * 8, data + i)
+      count = count + 1
+      cyc load8(data + i) != 0:
+         i = i + 1
+      i = i + 1
+   store64(list + count * 8, 0)
+   return list
+
+fun cl_env(envp, name):
+   i = 0
+   cyc load64(envp + i * 8) != 0:
+      e = load64(envp + i * 8)
+      k = 0
+      cyc (load8(name + k) != 0) & (load8(e + k) == load8(name + k)):
+         k = k + 1
+      if (load8(name + k) == 0) & (load8(e + k) == 61):
+         return e + k + 1
+      i = i + 1
+   return 0
+
+fun cl_runnable(path):
+   return syscall(48, 0 - 100, path, 1) == 0
+
+# name in one of PATH's folders, or 0
+fun cl_which(envp, name):
+   s = cl_env(envp, "PATH")
+   if s == 0:
+      return 0
+   cyc load8(s) != 0:
+      n = 0
+      cyc (load8(s + n) != 0) & (load8(s + n) != 58):
+         n = n + 1
+      if (n > 0) & (n < 4000):
+         dir = cl_map(4096)
+         i = 0
+         cyc i < n:
+            store8(dir + i, load8(s + i))
+            i = i + 1
+         full = cl_join(cl_join(dir, "/"), name)
+         if cl_runnable(full) != 0:
+            return full
+      s = s + n
+      if load8(s) == 58:
+         s = s + 1
+   return 0
+
+# JAVA_HOME's own tool first, then PATH
+fun cl_jdk(envp, name):
+   home = cl_env(envp, "JAVA_HOME")
+   if home != 0:
+      full = cl_join(cl_join(home, "/bin/"), name)
+      if cl_runnable(full) != 0:
+         return full
+   full = cl_which(envp, name)
+   if full == 0:
+      cl_halt("not found, install a JDK: ", name)
+   return full
+
+# ---- the drop-in: D8 from Google's Maven, one fixed file
+fun d8_file():
+   return "r8-9.1.57.jar"
+
+fun d8_url():
+   return "https://dl.google.com/dl/android/maven2/com/android/tools/r8/9.1.57/r8-9.1.57.jar"
+
+fun d8_sha256():
+   return "2c21870df0294bba3d5597a3de8f79e385650ea309d6dc55ffbeaa700bad18a5"
+
+# runs a program and waits; 0 when it ended well. Its output goes to out when given.
+fun cl_run(prog, argv, envp, out):
+   pid = syscall(220, 17, 0, 0, 0, 0)
+   if pid < 0:
+      cl_halt("cannot start ", prog)
+   if pid == 0:
+      if out != 0:
+         fd = syscall(56, 0 - 100, out, 577, 384)
+         if fd < 0:
+            syscall(94, 126)
+         syscall(24, fd, 1, 0)
+      syscall(221, prog, argv, envp)
+      syscall(94, 127)
+   status = cl_map(4096)
+   syscall(260, pid, status, 0, 0)
+   return load64(status) & 65535
+
+# proar_unpack, from the folder this tool is in, else from PATH
+fun cl_beside(self, envp, name):
+   cut = 0
+   i = 0
+   cyc load8(self + i) != 0:
+      if load8(self + i) == 47:
+         cut = i + 1
+      i = i + 1
+   if cut > 0:
+      dir = cl_map(4096)
+      i = 0
+      cyc (i < cut) & (i < 4000):
+         store8(dir + i, load8(self + i))
+         i = i + 1
+      full = cl_join(dir, name)
+   else:
+      full = cl_which(envp, self)
+      if full != 0:
+         return cl_beside(full, envp, name)
+      full = name
+   if cl_runnable(full) != 0:
+      return full
+   full = cl_which(envp, name)
+   if full == 0:
+      cl_halt("not found, run tools/install_proar.sh: ", name)
+   return full
+
+# 1 when the file's SHA-256 is the pinned one
+fun d8_right(self, envp, jar):
+   unpack = cl_beside(self, envp, "proar_unpack")
+   out = cl_join(jar, ".sha")
+   av = cl_map(4096)
+   store64(av, unpack)
+   store64(av + 8, "sha256")
+   store64(av + 16, jar)
+   store64(av + 24, 0)
+   if cl_run(unpack, av, envp, out) != 0:
+      cl_halt("cannot hash ", jar)
+   fd = syscall(56, 0 - 100, out, 0, 0)
+   if fd < 0:
+      cl_halt("cannot read ", out)
+   text = cl_map(4096)
+   n = syscall(63, fd, text, 4000)
+   syscall(57, fd)
+   syscall(35, 0 - 100, out, 0)
+   if n < 64:
+      return 0
+   want = d8_sha256()
+   i = 0
+   cyc i < 64:
+      if load8(text + i) != load8(want + i):
+         return 0
+      i = i + 1
+   return 1
+
+# the pinned jar, fetched once; checked against its hash on every run
+fun d8_jar(self, envp):
+   dir = cl_env(envp, "PROAR_DROPINS")
+   if dir == 0:
+      home = cl_env(envp, "HOME")
+      if home == 0:
+         cl_halt("HOME is not set", "")
+      top = cl_join(home, "/.proar")
+      syscall(34, 0 - 100, top, 448)
+      dir = cl_join(top, "/dropins")
+      syscall(34, 0 - 100, dir, 448)
+   jar = cl_join(cl_join(dir, "/"), d8_file())
+   if syscall(48, 0 - 100, jar, 0) != 0:
+      curl = cl_which(envp, "curl")
+      if curl == 0:
+         cl_halt("curl is not installed; put this file in the drop-in folder: ", d8_url())
+      part = cl_join(jar, ".part")
+      av = cl_map(4096)
+      store64(av, curl)
+      store64(av + 8, "-fsSL")
+      store64(av + 16, "-o")
+      store64(av + 24, part)
+      store64(av + 32, d8_url())
+      store64(av + 40, 0)
+      cl_say("proar_dex: fetching ")
+      cl_say(d8_url())
+      cl_say("\n")
+      if cl_run(curl, av, envp, 0) != 0:
+         syscall(35, 0 - 100, part, 0)
+         cl_halt("could not fetch ", d8_url())
+      if d8_right(self, envp, part) == 0:
+         syscall(35, 0 - 100, part, 0)
+         cl_halt("the fetched file has the wrong SHA-256, deleted: ", part)
+      if syscall(38, 0 - 100, part, 0 - 100, jar) != 0:
+         cl_halt("cannot keep ", jar)
+   else:
+      if d8_right(self, envp, jar) == 0:
+         cl_halt("wrong SHA-256, delete it and run again: ", jar)
+   return jar
+
+# proar_dex ARGS...: D8's own arguments. P-Roar's DEX writer is not written yet;
+# D8 stands in for it, and says so on every run.
 fun main():
-   syscall(64, 2, "proar_dex: not written yet, nothing was done\n", 45)
-   return 2
+   argv = cl_strings("/proc/self/cmdline")
+   envp = cl_strings("/proc/self/environ")
+   if load64(argv + 8) == 0:
+      cl_say("usage: proar_dex [D8 options] CLASSES.jar|FILE.class... --output FOLDER\n")
+      return 2
+   java = cl_jdk(envp, "java")
+   jar = d8_jar(load64(argv), envp)
+   av = cl_map(131072)
+   store64(av, java)
+   store64(av + 8, "-cp")
+   store64(av + 16, jar)
+   store64(av + 24, "com.android.tools.r8.D8")
+   i = 1
+   n = 4
+   cyc load64(argv + i * 8) != 0:
+      store64(av + n * 8, load64(argv + i * 8))
+      i = i + 1
+      n = n + 1
+   store64(av + n * 8, 0)
+   cl_say("proar_dex: drop-in D8 9.1.57 from Google Maven (not P-Roar's own code)\n")
+   syscall(221, java, av, envp)
+   cl_halt("cannot start ", java)
+   return 1
 
 syscall(94, main())

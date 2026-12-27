@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 Bl00mingR0se
 # SPDX-License-Identifier: Apache-2.0
-"""Run functions of proar_java and proar_dex, which have no command line yet.
+"""Run the functions of proar_java and proar_dex that their command lines do not reach yet.
 usage: check_java_dex.py INQ [--runner CMD]
 INQ is a command that compiles IN.inq to OUT (given as: INQ IN.inq OUT).
 The tool's own source is compiled with a main that calls the functions."""
@@ -16,7 +16,7 @@ def quoted(text):
 
 def build(inq, runner, tool, extra, scratch):
     source = open(os.path.join(ROOT, "tools", tool + ".inq"), encoding="utf-8").read()
-    source = source[:source.index("# No command line yet")] + extra
+    source = source[:source.index("# ---- command line")] + extra
     src, out = os.path.join(scratch, tool + ".inq"), os.path.join(scratch, tool)
     open(src, "w", encoding="utf-8").write(source)
     subprocess.run(inq + [src, out], check=True, capture_output=True)

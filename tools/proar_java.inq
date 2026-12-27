@@ -506,10 +506,130 @@ fun jvm_emit_code_attr_hdr(buf, off, name_idx, max_stack, max_locals, code_len):
    jvm_put_u32_be(buf, off + 10, code_len)
    return off + 14
 
-# No command line yet: only the functions above. Running it is a failure, so
-# that nothing can take it for a step that worked.
+# ---- command line
+fun cl_len(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
+
+fun cl_say(s):
+   syscall(64, 2, s, cl_len(s))
+   return 0
+
+fun cl_halt(why, detail):
+   cl_say("proar_java halt! ")
+   cl_say(why)
+   cl_say(detail)
+   cl_say("\n")
+   syscall(94, 1)
+   return 0
+
+fun cl_map(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if (p < 0) & (p > (0 - 4096)):
+      cl_halt("out of memory", "")
+   return p
+
+fun cl_join(a, b):
+   x = cl_len(a)
+   y = cl_len(b)
+   q = cl_map(x + y + 1)
+   i = 0
+   cyc i < x:
+      store8(q + i, load8(a + i))
+      i = i + 1
+   i = 0
+   cyc i < y:
+      store8(q + x + i, load8(b + i))
+      i = i + 1
+   return q
+
+# the NUL separated strings of a /proc file as a list that ends in 0
+fun cl_strings(path):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      cl_halt("cannot read ", path)
+   data = cl_map(1048576)
+   n = 0
+   r = 1
+   cyc r > 0:
+      r = syscall(63, fd, data + n, 1048574 - n)
+      if r > 0:
+         n = n + r
+   syscall(57, fd)
+   list = cl_map(65536)
+   count = 0
+   i = 0
+   cyc (i < n) & (count < 8000):
+      store64(list + count * 8, data + i)
+      count = count + 1
+      cyc load8(data + i) != 0:
+         i = i + 1
+      i = i + 1
+   store64(list + count * 8, 0)
+   return list
+
+fun cl_env(envp, name):
+   i = 0
+   cyc load64(envp + i * 8) != 0:
+      e = load64(envp + i * 8)
+      k = 0
+      cyc (load8(name + k) != 0) & (load8(e + k) == load8(name + k)):
+         k = k + 1
+      if (load8(name + k) == 0) & (load8(e + k) == 61):
+         return e + k + 1
+      i = i + 1
+   return 0
+
+fun cl_runnable(path):
+   return syscall(48, 0 - 100, path, 1) == 0
+
+# name in one of PATH's folders, or 0
+fun cl_which(envp, name):
+   s = cl_env(envp, "PATH")
+   if s == 0:
+      return 0
+   cyc load8(s) != 0:
+      n = 0
+      cyc (load8(s + n) != 0) & (load8(s + n) != 58):
+         n = n + 1
+      if (n > 0) & (n < 4000):
+         dir = cl_map(4096)
+         i = 0
+         cyc i < n:
+            store8(dir + i, load8(s + i))
+            i = i + 1
+         full = cl_join(cl_join(dir, "/"), name)
+         if cl_runnable(full) != 0:
+            return full
+      s = s + n
+      if load8(s) == 58:
+         s = s + 1
+   return 0
+
+# JAVA_HOME's own tool first, then PATH
+fun cl_jdk(envp, name):
+   home = cl_env(envp, "JAVA_HOME")
+   if home != 0:
+      full = cl_join(cl_join(home, "/bin/"), name)
+      if cl_runnable(full) != 0:
+         return full
+   full = cl_which(envp, name)
+   if full == 0:
+      cl_halt("not found, install a JDK: ", name)
+   return full
+
+# proar_java ARGS...: javac's own arguments. P-Roar's Java compiler is not
+# written; the JDK's javac stands in for it, and says so on every run.
 fun main():
-   syscall(64, 2, "proar_java: not written yet, nothing was done\n", 46)
-   return 2
+   argv = cl_strings("/proc/self/cmdline")
+   envp = cl_strings("/proc/self/environ")
+   javac = cl_jdk(envp, "javac")
+   cl_say("proar_java: drop-in javac from the JDK (not P-Roar's own code)\n")
+   store64(argv, javac)
+   syscall(221, javac, argv, envp)
+   cl_halt("cannot start ", javac)
+   return 1
 
 syscall(94, main())

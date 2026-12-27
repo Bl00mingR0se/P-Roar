@@ -427,9 +427,9 @@ fun p_modules(st, i):
    if i == 7:
       return "--kotlin kotlinc 0"
    if i == 8:
-      return "--java javac 0"
+      return "--java proar_java 2"
    if i == 9:
-      return "--dex d8 0"
+      return "--dex proar_dex 2"
    if i == 10:
       return "--rust proar_rust2inq 1"
    if i == 11:
@@ -462,7 +462,7 @@ fun p_word(row, k):
 
 fun p_resolve(st, row):
    prog = p_word(row, 1)
-   if load8(p_word(row, 2)) == 49:
+   if load8(p_word(row, 2)) != 48:
       return p_module(st, prog)
    return p_tool(st, prog, "pkg install aapt2 d8 kotlin openjdk-21")
 
@@ -474,13 +474,15 @@ fun p_list(st):
       p_out("  ")
       prog = p_word(row, 1)
       found = p_cat(load64(st + 8), "/", prog)
-      if load8(p_word(row, 2)) != 49 or p_runnable(found) == 0:
+      if load8(p_word(row, 2)) == 48 or p_runnable(found) == 0:
          found = p_which(st, prog)
       if found == 0:
          p_out(prog)
          p_out(" (not installed)")
       else:
          p_out(found)
+      if load8(p_word(row, 2)) == 50:
+         p_out("  (drop-in)")
       p_out("\n")
       i = i + 1
       row = p_modules(st, i)
@@ -1031,7 +1033,10 @@ fun p_dex(st):
    if n == 0:
       return 0
    jar = p_android_jar(st)
-   d8 = p_tool(st, "d8", "pkg install d8")
+   # an installed d8, else proar_dex, which fetches a pinned one
+   d8 = p_which(st, "d8")
+   if d8 == 0:
+      d8 = p_module(st, "proar_dex")
    kotlin = p_kotlin(st, jar)
    java = p_java(st, jar, kotlin)
    dex = p_cat(work, "/dex", "")
