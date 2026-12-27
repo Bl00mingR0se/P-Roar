@@ -70,6 +70,13 @@ def both(name, code):
         return fail(name, f"the g++ build did not run cleanly ({ref.returncode})")
     if r.returncode:
         return fail(name, "converter: " + r.stderr.decode()[:600])
+    # v1.3.7 accepts an empty block without a word and builds a wrong program from it
+    with open(out, encoding="utf-8") as f:
+        lines = [x for x in f.read().split("\n") if x.strip()]
+    for i, x in enumerate(lines):
+        deeper = lines[i + 1] if i + 1 < len(lines) else ""
+        if x.endswith(":") and len(deeper) - len(deeper.lstrip()) != len(x) - len(x.lstrip()) + 3:
+            return fail(name, f"the converter wrote an empty block: {x.strip()!r}")
     exe = os.path.join(WORK, name + ".bin")
     # plain names: the compile command runs from the work folder, as for rust
     c = run(INQC + [name + ".inq", name + ".bin"])
@@ -85,6 +92,79 @@ def both(name, code):
 
 
 HAND = {
+    "nothing_to_run": """
+int main() {
+    int n = 0;
+    while (n < 3) { n++; continue; {} }
+    while (n < 6) { n++; if (n) { continue; ; } }
+    for (int i = 0; i < 3; i) { i++; }
+    switch (n) { case 6: {} case 7: ; break; default: {} }
+    for (;;) { break; {} }
+    show(n);
+    return 0;
+}
+""",
+    "switch": """
+enum Color { RED, GREEN = 5, BLUE };
+constexpr int K = 40;
+int pick(int v) {
+    switch (v) {
+    case 0: return 10;
+    case 1:
+    case 2: return 20;
+    default: return 30;
+    case K + 2: return 40;
+    }
+    return 50;
+}
+int fall(int v) {
+    int n = 0;
+    switch (v) {
+    case 1: n += 1;
+    case 2: n += 2; if (v == 1) break; n += 100;
+    default: n += 4;
+    case 3: n += 8; break;
+    case 4: { int y = v * 3; n += y; } break;
+    case -1:;
+    }
+    return n;
+}
+int main() {
+    for (int i = -2; i < 45; i++) { show(pick(i)); show(fall(i)); }
+    char c = 'b';
+    switch (c) { case 'a': show(1); break; case 'b': show(2); break; }
+    uint8_t u = 200;
+    switch (u + 100) { case 300: show(3); break; default: show(4); }
+    switch (GREEN) { case RED: show(5); break; case GREEN: show(6); break; case BLUE: show(7); break; }
+    switch (7) {}
+    int total = 0;
+    for (int i = 0; i < 12; i++) {
+        switch (i % 4) {
+        case 0: continue;
+        case 1:
+            switch (i) {
+            case 1: total += 1; break;
+            case 5: continue;
+            default: total += 2;
+            }
+            total += 10;
+            break;
+        case 2:
+            for (int j = 0; j < 5; j++) { if (j == 3) break; if (j == 1) continue; total += 100; }
+            break;
+        default:
+            if (i > 6) { break; }
+            total += 1000;
+        }
+        total += 10000;
+        show(total);
+    }
+    int k = 0;
+    do { switch (++k) { case 3: continue; case 6: break; default: show(k); } } while (k < 8);
+    while (k < 100) { switch (k) { case 20: return 7; default: k++; continue; } }
+    return 0;
+}
+""",
     "types": """
 int main() {
     char c = 127; c++; show(c);
@@ -142,6 +222,12 @@ int main() {
 }
 
 REFUSED = {
+    "case_var": "int main() { int a = 1; switch (a) { case a: break; } return 0; }\n",
+    "case_twice": "int main() { switch (1) { case 2: break; case 2: break; } return 0; }\n",
+    "case_decl": "int main() { switch (1) { case 1: int x = 2; break; } return 0; }\n",
+    "case_nested": "int main() { switch (1) { { case 1: break; } } return 0; }\n",
+    "continue_in_switch": "int main() { switch (1) { case 1: continue; } return 0; }\n",
+    "before_case": "int main() { switch (1) { return 1; case 1: break; } return 0; }\n",
     "struct": "struct P { int x; };\nint main() { return 0; }\n",
     "pointer": "int main() { int x = 0; int *p = &x; return *p; }\n",
     "reference": "void f(int &x) {}\nint main() { return 0; }\n",
@@ -227,6 +313,22 @@ def statements(r, names, mut, funs, depth, ind, loops):
             out += statements(r, local, changeable, funs, depth - 1, ind + "    ", loops)
             out.append(f"{ind}}} else {{")
             out += statements(r, local, changeable, funs, depth - 1, ind + "    ", loops)
+            out.append(f"{ind}}}")
+        elif k < 0.82 and depth > 0:
+            values = r.sample(range(8), r.randrange(1, 6))
+            labels = [f"case {v}:" for v in values]
+            if r.random() < 0.6:
+                labels.insert(r.randrange(len(labels) + 1), "default:")
+            out.append(f"{ind}switch (({expr(r, local, funs, 3)}) & 7) {{")
+            for label in labels:
+                out.append(f"{ind}{label}")
+                if r.random() < 0.8:
+                    out.append(f"{ind}{{")
+                    out += statements(r, local, changeable, funs, depth - 1, ind + "    ", loops)
+                    out.append(f"{ind}}}")
+                if r.random() < 0.6:
+                    out.append(f"{ind}break;" if not loops or r.random() < 0.8 else f"{ind}continue;")
+            out.append(f"{ind}break;")
             out.append(f"{ind}}}")
         elif k < 0.9 and depth > 0:
             i = f"i{r.randrange(10**9)}"

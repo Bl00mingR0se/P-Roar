@@ -9,10 +9,10 @@
 # Supported: functions (up to 6 parameters) and prototypes, namespaces,
 # extern "C", enum and enum class, const and constexpr constants, bool, char and
 # all integer types, auto, casts, if, while, do, for, break, continue, return,
-# every integer operator, ?:, and putchar.
+# every integer operator, ?:, switch, and putchar.
 # Signed overflow wraps, as with -fwrapv. Plain char is unsigned, as on ARM64.
 # Anything else halts with the file, line, column and a hint. Nothing is written.
-# Not yet: structs, classes, references, pointers, arrays, switch, floats.
+# Not yet: structs, classes, references, pointers, arrays, floats.
 #
 # The source is read once and Inquisition is written as it is read.
 # Types: 0 void, 1 i8, 2 i16, 3 int, 4 long, 5 u8, 6 u16, 7 u32, 8 u64, 11 bool.
@@ -22,7 +22,8 @@
 # path, 12 constants, 13 constant count, 14 namespace prefix, 15 prefix length,
 # 16 indent, 17 temporaries, 18 variable slots, 19 loop, 20 loop count,
 # 21 a jump was made, 22 return type, 23 type of the last value, 24 local it
-# names (or -1), 25 name buffer, 32 line, 33 line start, 38 output path.
+# names (or -1), 25 name buffer, 32 line, 33 line start, 38 output path,
+# 40 innermost break target is a switch, 41 innermost loop, 42 a continue left a switch.
 
 # ---- small helpers ----------------------------------------------------------
 fun gs(st, i):
@@ -1566,32 +1567,195 @@ fun body(st):
    dedent(st)
    return 0
 
-# statements up to "}"; after a break or continue the rest runs behind a guard
-fun block(st):
-   locals = gs(st, 10)
-   slots = gs(st, 18)
+# 1 where a run of statements ends: "}", and in a switch also the next label
+fun run_ends(st, sw):
+   if at(st, "}") == 1:
+      return 1
+   if sw == 1:
+      if at(st, "case") == 1 or at(st, "default") == 1:
+         return 1
+   return 0
+
+# statements up to the end of the run; after a break or continue the rest runs behind a guard
+fun statements(st, sw):
    guards = 0
    outer = gs(st, 21)
    ps(st, 21, 0)
    any = 0
-   cyc take(st, "}") == 0:
+   opened = 0 - 1
+   cyc run_ends(st, sw) == 0:
       if kind_at(st, 0) == 0:
          nope(st, "the file ends inside a block", "add }")
+      if sw == 1 and at_type(st) == 1 and at2(st, 1, "(") == 0:
+         nope(st, "a variable is declared directly under a case", "put braces around that case")
       was = gs(st, 21)
       ps(st, 21, 0)
       statement(st)
       if gs(st, 21) == 1:
          any = 1
-         if at(st, "}") == 0:
+         if run_ends(st, sw) == 0:
             flag(st, "if ", "g", gs(st, 19), " == 1:\n")
             indent(st)
             guards = guards + 1
+            opened = gs(st, 8)
+   if gs(st, 8) == opened:
+      line(st, "z = 0")
    cyc guards > 0:
       dedent(st)
       guards = guards - 1
    ps(st, 21, outer | any)
+   return 0
+
+fun block(st):
+   locals = gs(st, 10)
+   slots = gs(st, 18)
+   statements(st, 0)
+   expect(st, "}")
    ps(st, 10, locals)
    ps(st, 18, slots)
+   return 0
+
+# the value of the constant after "case", as type ty
+fun case_value(st, ty):
+   ps(st, 17, 0)
+   x = ternary(st)
+   if (x & 7) != 3:
+      nope(st, "a case needs a constant", "use a number, an enum value or a const")
+   v = chop(value_of(st, x), ty)
+   expect(st, ":")
+   return v
+
+# read every case label of this switch: list[0] holds the count, the values follow
+fun case_list(st, ty):
+   list = alloc(257 * 8)
+   n = 0
+   depth = 0
+   cyc depth > 0 or at(st, "}") == 0:
+      if kind_at(st, 0) == 0:
+         nope(st, "the file ends inside switch", "add }")
+      if at(st, "switch") == 1:
+         cyc at(st, "{") == 0:
+            if kind_at(st, 0) == 0:
+               nope(st, "the file ends inside switch", "add }")
+            adv(st)
+         adv(st)
+         skip_braces(st)
+      else:
+         if at(st, "case") == 1 or at(st, "default") == 1:
+            if depth > 0:
+               nope(st, "a case label inside a block is not supported", "put the label directly in the switch")
+         if take(st, "case") == 1:
+            v = case_value(st, ty)
+            i = 0
+            cyc i < n:
+               if load64(list + 8 + i * 8) == v:
+                  nope(st, "this case value is used twice", "remove one")
+               i = i + 1
+            if n >= 256:
+               nope(st, "too many cases", "use if and a table")
+            store64(list + 8 + n * 8, v)
+            n = n + 1
+         else:
+            if at(st, "{") == 1:
+               depth = depth + 1
+            if at(st, "}") == 1:
+               depth = depth - 1
+            adv(st)
+   store64(list, n)
+   return list
+
+# <name><id> == v:  followed by  <name2><id> = v2
+fun when(st, name, id, v, name2, v2):
+   o_ind(st)
+   o(st, "if ")
+   o(st, name)
+   o_n(st, id)
+   o(st, " == ")
+   o_op(st, constant(st, v))
+   o(st, ":\n")
+   indent(st)
+   flag(st, "", name2, id, v2)
+   dedent(st)
+   return 0
+
+# s<n> the value, e<n> no case matches, h<n> a label was reached, g<n> no break yet
+fun switch_statement(st):
+   expect(st, "(")
+   ps(st, 17, 0)
+   x = expr(st)
+   ty = promote(gs(st, 23))
+   x = convert(st, x, gs(st, 23), ty)
+   expect(st, ")")
+   expect(st, "{")
+   id = gs(st, 20) + 1
+   if id > 20:
+      nope(st, "too many loops and switches in one function", "split the function")
+   ps(st, 20, id)
+   o_ind(st)
+   o(st, "s")
+   o_n(st, id)
+   o(st, " = ")
+   o_op(st, x)
+   o(st, "\n")
+   body_at = gs(st, 4)
+   list = case_list(st, ty)
+   ps(st, 4, body_at)
+   flag(st, "", "e", id, " = 1\n")
+   i = 0
+   cyc i < load64(list):
+      when(st, "s", id, load64(list + 8 + i * 8), "e", " = 0\n")
+      i = i + 1
+   flag(st, "", "h", id, " = 0\n")
+   flag(st, "", "g", id, " = 1\n")
+   old = gs(st, 19)
+   in_switch = gs(st, 40)
+   jumped = gs(st, 21)
+   escaped = gs(st, 42)
+   locals = gs(st, 10)
+   slots = gs(st, 18)
+   ps(st, 19, id)
+   ps(st, 40, 1)
+   ps(st, 42, 0)
+   labels = 0
+   cyc take(st, "}") == 0:
+      if take(st, "case") == 1:
+         v = case_value(st, ty)
+         when(st, "s", id, v, "h", " = 1\n")
+         labels = labels + 1
+      else:
+         if take(st, "default") == 1:
+            expect(st, ":")
+            when(st, "e", id, 1, "h", " = 1\n")
+            labels = labels + 1
+         else:
+            if labels == 0:
+               nope(st, "a statement before the first case never runs", "move it above the switch")
+            flag(st, "if ", "h", id, " == 1:\n")
+            indent(st)
+            flag(st, "if ", "g", id, " == 1:\n")
+            indent(st)
+            mark = gs(st, 8)
+            statements(st, 1)
+            if gs(st, 8) == mark:
+               line(st, "z = 0")
+            dedent(st)
+            dedent(st)
+   out = gs(st, 42)
+   ps(st, 19, old)
+   ps(st, 40, in_switch)
+   ps(st, 10, locals)
+   ps(st, 18, slots)
+   ps(st, 21, jumped)
+   ps(st, 42, escaped)
+   # a continue left the switch: what follows it in the enclosing code must not run
+   if out == 1:
+      ps(st, 21, 1)
+      if in_switch == 1:
+         ps(st, 42, 1)
+         flag(st, "if ", "g", gs(st, 41), " == 0:\n")
+         indent(st)
+         flag(st, "", "g", old, " = 0\n")
+         dedent(st)
    return 0
 
 fun if_statement(st):
@@ -1627,6 +1791,11 @@ fun loop(st, kind):
    ps(st, 20, id)
    old = gs(st, 19)
    ps(st, 19, id)
+   in_switch = gs(st, 40)
+   old_loop = gs(st, 41)
+   escaped = gs(st, 42)
+   ps(st, 40, 0)
+   ps(st, 41, id)
    jumped = gs(st, 21)
    locals = gs(st, 10)
    slots = gs(st, 18)
@@ -1668,7 +1837,10 @@ fun loop(st, kind):
       ps(st, 4, step)
       flag(st, "if ", "b", id, " == 0:\n")
       indent(st)
+      mark = gs(st, 8)
       simple(st)
+      if gs(st, 8) == mark:
+         line(st, "z = 0")
       dedent(st)
       if at(st, ")") == 0:
          nope(st, "unexpected text in the for step", "simplify it")
@@ -1688,19 +1860,36 @@ fun loop(st, kind):
       expect(st, ";")
    dedent(st)
    ps(st, 19, old)
+   ps(st, 40, in_switch)
+   ps(st, 41, old_loop)
+   ps(st, 42, escaped)
    ps(st, 21, jumped)
    ps(st, 10, locals)
    ps(st, 18, slots)
    return 0
 
+# break (out = 1) or continue. In a switch, break ends the switch and continue
+# ends both the switch and the round of the loop around it.
 fun jump(st, out):
    id = gs(st, 19)
-   if id == 0:
-      nope(st, "break and continue belong in a loop", "remove it")
+   in_switch = gs(st, 40)
+   loop_id = gs(st, 41)
+   if out == 1:
+      if id == 0:
+         nope(st, "break belongs in a loop or switch", "remove it")
+   else:
+      if loop_id == 0:
+         nope(st, "continue belongs in a loop", "remove it")
    adv(st)
    if out == 1:
-      flag(st, "", "b", id, " = 1\n")
-   flag(st, "", "g", id, " = 0\n")
+      if in_switch == 0:
+         flag(st, "", "b", id, " = 1\n")
+      flag(st, "", "g", id, " = 0\n")
+   else:
+      flag(st, "", "g", loop_id, " = 0\n")
+      if in_switch == 1:
+         flag(st, "", "g", id, " = 0\n")
+         ps(st, 42, 1)
    ps(st, 21, 1)
    expect(st, ";")
    return 0
@@ -1751,7 +1940,10 @@ fun statement(st):
    if take(st, "return") == 1:
       return_statement(st)
       return 0
-   if at(st, "switch") == 1 or at(st, "goto") == 1 or at(st, "try") == 1 or at(st, "throw") == 1:
+   if take(st, "switch") == 1:
+      switch_statement(st)
+      return 0
+   if at(st, "goto") == 1 or at(st, "try") == 1 or at(st, "throw") == 1:
       nope(st, "this statement is not supported", "use if, while or for")
    simple(st)
    expect(st, ";")
@@ -1862,6 +2054,9 @@ fun function(st, t, pass, ti):
    ps(st, 18, 0)
    ps(st, 19, 0)
    ps(st, 20, 0)
+   ps(st, 40, 0)
+   ps(st, 41, 0)
+   ps(st, 42, 0)
    ps(st, 22, t)
    o(st, "fun f_")
    o(st, load64(g))
