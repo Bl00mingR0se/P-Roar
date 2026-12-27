@@ -258,3 +258,1280 @@ fun aapt_resid_lo(entry_id):
 fun main():
    say("PROAR_AAPT CORE_1 READY")
    return 0
+
+# ---- binary AndroidManifest compiler ----
+# usage: proar_aapt IN.xml OUT.xml [android_public.tbl]
+# The table (attribute IDs, formats, public resources) comes from AOSP framework-res
+# and sits next to this program unless given. Anything that needs app resources
+# (res/, resources.arsc) halts: that is aapt2's job.
+#
+# st slots: 0 src, 8 src_len, 16 heap, 24 heap_len, 32 attrs, 40 nattr, 48 events,
+# 56 nev, 64 pool, 72 npool, 80 out, 88 out_len, 96 tbl, 104 tbl_len, 112 path,
+# 120 nmapped, 128 stack, 136 line_pos, 144 line_no, 152 has_ns, 160 tmp, 168 target_sdk
+# attribute record (80 bytes): 0 android?, 8 name, 16 value, 24 pos, 32 resid,
+# 40 type, 48 data, 56 raw_idx, 64 name_idx, 72 value_string
+# event record (48 bytes): 0 kind (1 start, 2 end), 8 line, 16 name, 24 first_attr,
+# 32 attr_count, 40 name_idx
+
+fun x_len(p):
+   n = 0
+   cyc load8(p + n) != 0:
+      n = n + 1
+   return n
+
+fun x_eq(a, b):
+   i = 0
+   cyc load8(a + i) == load8(b + i):
+      if load8(a + i) == 0:
+         return 1
+      i = i + 1
+   return 0
+
+fun x_prefix(p, pre):
+   i = 0
+   cyc load8(pre + i) != 0:
+      if load8(p + i) != load8(pre + i):
+         return 0
+      i = i + 1
+   return 1
+
+fun x_err(s):
+   syscall(64, 2, s, x_len(s))
+   return 0
+
+fun x_num(st, n):
+   buf = load64(st + 160) + 64
+   i = 31
+   done = 0
+   cyc done == 0:
+      store8(buf + i, 48 + n % 10)
+      n = n / 10
+      i = i - 1
+      if n == 0:
+         done = 1
+   syscall(64, 2, buf + i + 1, 31 - i)
+   return 0
+
+fun x_at(st, i):
+   if i >= load64(st + 8):
+      return 0
+   return load8(load64(st) + i)
+
+# 1-based line of pos, counted forward from the last asked position
+fun x_line(st, pos):
+   i = load64(st + 136)
+   line = load64(st + 144)
+   if pos < i:
+      i = 0
+      line = 1
+   cyc i < pos:
+      if x_at(st, i) == 10:
+         line = line + 1
+      i = i + 1
+   store64(st + 136, pos)
+   store64(st + 144, line)
+   return line
+
+fun x_halt(st, pos, why, hint):
+   bol = pos
+   cyc bol > 0 and x_at(st, bol - 1) != 10:
+      bol = bol - 1
+   e = bol
+   cyc e < load64(st + 8) and x_at(st, e) != 10:
+      e = e + 1
+   x_err("proar_aapt halt! ")
+   x_err(load64(st + 112))
+   x_err(":")
+   x_num(st, x_line(st, pos))
+   x_err(":")
+   x_num(st, pos - bol + 1)
+   x_err(" - ")
+   x_err(why)
+   x_err("\n   ")
+   syscall(64, 2, load64(st) + bol, e - bol)
+   x_err("\n   ")
+   i = bol
+   cyc i < pos:
+      x_err(" ")
+      i = i + 1
+   x_err("^\n  Hint: ")
+   x_err(hint)
+   x_err("\n")
+   syscall(94, 1)
+   return 0
+
+fun x_fail(why, detail, hint):
+   x_err("proar_aapt halt! ")
+   x_err(why)
+   x_err(detail)
+   x_err("\n  Hint: ")
+   x_err(hint)
+   x_err("\n")
+   syscall(94, 1)
+   return 0
+
+fun x_alloc(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if p < 0:
+      x_fail("out of memory", "", "close other programs")
+   return p
+
+fun x_read(path, buf, cap):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      x_fail("cannot open ", path, "check the path")
+   total = 0
+   done = 0
+   cyc done == 0:
+      n = syscall(63, fd, buf + total, cap - total)
+      if n <= 0:
+         done = 1
+      else:
+         total = total + n
+         if total >= cap:
+            x_fail("file too large: ", path, "a manifest and its table stay under 1 MB")
+   syscall(57, fd)
+   return total
+
+# ---- heap of NUL-terminated strings
+fun h_byte(st, b):
+   n = load64(st + 24)
+   if n >= 1048000:
+      x_fail("too many strings", "", "shrink the manifest")
+   store8(load64(st + 16) + n, b)
+   store64(st + 24, n + 1)
+   return 0
+
+fun h_start(st):
+   return load64(st + 16) + load64(st + 24)
+
+fun h_utf8(st, c):
+   if c < 128:
+      h_byte(st, c)
+      return 0
+   if c < 2048:
+      h_byte(st, 192 + c / 64)
+      h_byte(st, 128 + c % 64)
+      return 0
+   if c < 65536:
+      h_byte(st, 224 + c / 4096)
+      h_byte(st, 128 + (c / 64) % 64)
+      h_byte(st, 128 + c % 64)
+      return 0
+   h_byte(st, 240 + c / 262144)
+   h_byte(st, 128 + (c / 4096) % 64)
+   h_byte(st, 128 + (c / 64) % 64)
+   h_byte(st, 128 + c % 64)
+   return 0
+
+# ---- XML
+fun x_ws(c):
+   if c == 32 or c == 9 or c == 10 or c == 13:
+      return 1
+   return 0
+
+fun x_namec(c):
+   if c >= 128 or c == 95 or c == 45 or c == 46 or c == 58:
+      return 1
+   if c >= 48 and c <= 57:
+      return 1
+   if c >= 65 and c <= 90:
+      return 1
+   if c >= 97 and c <= 122:
+      return 1
+   return 0
+
+fun x_starts(st, i, lit):
+   k = 0
+   cyc load8(lit + k) != 0:
+      if x_at(st, i + k) != load8(lit + k):
+         return 0
+      k = k + 1
+   return 1
+
+fun x_after(st, i, lit, why):
+   s = i
+   n = load64(st + 8)
+   cyc i < n:
+      if x_starts(st, i, lit) == 1:
+         return i + x_len(lit)
+      i = i + 1
+   x_halt(st, s, why, "close it")
+   return n
+
+# skip whitespace, comments and <?...?>
+fun x_misc(st, i):
+   done = 0
+   cyc done == 0:
+      if x_ws(x_at(st, i)) == 1:
+         i = i + 1
+      else:
+         if x_starts(st, i, "<!--") == 1:
+            i = x_after(st, i + 4, "-->", "comment is never closed")
+         else:
+            if x_starts(st, i, "<?") == 1:
+               i = x_after(st, i + 2, "?>", "<? is never closed")
+            else:
+               done = 1
+   return i
+
+# name at i into the heap; returns the index after it
+fun x_name(st, i):
+   if x_namec(x_at(st, i)) == 0:
+      x_halt(st, i, "a name was expected", "check the tag or attribute")
+   cyc x_namec(x_at(st, i)) == 1:
+      h_byte(st, x_at(st, i))
+      i = i + 1
+   h_byte(st, 0)
+   return i
+
+fun x_hexval(c):
+   if c >= 48 and c <= 57:
+      return c - 48
+   if c >= 65 and c <= 70:
+      return c - 55
+   if c >= 97 and c <= 102:
+      return c - 87
+   return 0 - 1
+
+# &name; or &#n; at i: appends the character, returns the index after ;
+fun x_entity(st, i):
+   if x_starts(st, i, "&amp;") == 1:
+      h_byte(st, 38)
+      return i + 5
+   if x_starts(st, i, "&lt;") == 1:
+      h_byte(st, 60)
+      return i + 4
+   if x_starts(st, i, "&gt;") == 1:
+      h_byte(st, 62)
+      return i + 4
+   if x_starts(st, i, "&quot;") == 1:
+      h_byte(st, 34)
+      return i + 6
+   if x_starts(st, i, "&apos;") == 1:
+      h_byte(st, 39)
+      return i + 6
+   if x_starts(st, i, "&#") == 0:
+      x_halt(st, i, "unknown entity", "use &amp; for a literal &")
+   base = 10
+   j = i + 2
+   if x_at(st, j) == 120:
+      base = 16
+      j = j + 1
+   v = 0
+   digits = 0
+   cyc x_at(st, j) != 59:
+      d = x_hexval(x_at(st, j))
+      if d < 0 or d >= base or v > 1114111:
+         x_halt(st, i, "bad character reference", "write &#8217; or &#x2019;")
+      v = v * base + d
+      digits = digits + 1
+      j = j + 1
+   if digits == 0 or v == 0 or v > 1114111:
+      x_halt(st, i, "bad character reference", "write &#8217; or &#x2019;")
+   h_utf8(st, v)
+   return j + 1
+
+# quoted value into the heap (XML rules); returns the index after the quote
+fun x_value(st, i):
+   q = x_at(st, i)
+   if q != 34 and q != 39:
+      x_halt(st, i, "a quoted value was expected", "write name=\"value\"")
+   s = i
+   i = i + 1
+   cyc x_at(st, i) != q:
+      c = x_at(st, i)
+      if c == 0:
+         x_halt(st, s, "value is never closed", "add the closing quote")
+      if c == 60:
+         x_halt(st, i, "< inside a value", "write &lt;")
+      if c == 38:
+         i = x_entity(st, i)
+      else:
+         if x_ws(c) == 1:
+            if c != 13:
+               h_byte(st, 32)
+         else:
+            h_byte(st, c)
+         i = i + 1
+   h_byte(st, 0)
+   return i + 1
+
+fun x_event(st, kind, pos, name):
+   n = load64(st + 56)
+   if n >= 8192:
+      x_halt(st, pos, "too many elements", "split the app into modules")
+   e = load64(st + 48) + n * 48
+   store64(e, kind)
+   store64(e + 8, x_line(st, pos))
+   store64(e + 16, name)
+   store64(e + 24, load64(st + 40))
+   store64(e + 32, 0)
+   store64(st + 56, n + 1)
+   return e
+
+# one start tag at i; records it and its attributes
+# returns the index after >, or minus it when the tag closed itself
+fun x_start(st, i):
+   name = h_start(st)
+   j = x_name(st, i + 1)
+   k = 0
+   cyc load8(name + k) != 0:
+      if load8(name + k) == 58:
+         x_halt(st, i + 1, "element names take no prefix", "remove the prefix")
+      k = k + 1
+   ev = x_event(st, 1, i, name)
+   done = 0
+   cyc done == 0:
+      m = j
+      cyc x_ws(x_at(st, m)) == 1:
+         m = m + 1
+      c = x_at(st, m)
+      if c == 62:
+         return m + 1
+      if c == 47 and x_at(st, m + 1) == 62:
+         end = x_event(st, 2, m, name)
+         store64(end + 8, load64(ev + 8))
+         return 0 - (m + 2)
+      if c == 0:
+         x_halt(st, i, "tag is never closed", "add >")
+      if m == j:
+         x_halt(st, m, "a space was expected", "separate the attributes")
+      j = x_attr(st, ev, m)
+   return 0
+
+fun x_attr(st, ev, i):
+   name = h_start(st)
+   j = x_name(st, i)
+   cyc x_ws(x_at(st, j)) == 1:
+      j = j + 1
+   if x_at(st, j) != 61:
+      x_halt(st, j, "= was expected", "write name=\"value\"")
+   j = j + 1
+   cyc x_ws(x_at(st, j)) == 1:
+      j = j + 1
+   value = h_start(st)
+   j = x_value(st, j)
+   android = 0
+   if x_prefix(name, "xmlns") == 1:
+      if x_eq(name, "xmlns:android") == 1:
+         if x_eq(value, "http://schemas.android.com/apk/res/android") == 0:
+            x_halt(st, i, "wrong android namespace", "use http://schemas.android.com/apk/res/android")
+         store64(st + 152, 1)
+         return j
+      if x_eq(name, "xmlns:tools") == 1:
+         return j
+      x_halt(st, i, "unsupported namespace", "only android and tools are handled")
+   if x_prefix(name, "tools:") == 1:
+      return j
+   if x_prefix(name, "android:") == 1:
+      android = 1
+      name = name + 8
+      if load64(st + 152) == 0:
+         x_halt(st, i, "android: is not declared", "add xmlns:android to <manifest>")
+   else:
+      k = 0
+      cyc load8(name + k) != 0:
+         if load8(name + k) == 58:
+            x_halt(st, i, "unknown prefix", "only android: and tools: are handled")
+         k = k + 1
+   first = load64(ev + 24)
+   n = load64(st + 40)
+   k = first
+   cyc k < n:
+      a = load64(st + 32) + k * 80
+      if load64(a) == android and x_eq(load64(a + 8), name) == 1:
+         x_halt(st, i, "attribute given twice", "remove one")
+      k = k + 1
+   if n >= 16384:
+      x_halt(st, i, "too many attributes", "shrink the manifest")
+   a = load64(st + 32) + n * 80
+   store64(a, android)
+   store64(a + 8, name)
+   store64(a + 16, value)
+   store64(a + 24, i)
+   store64(st + 40, n + 1)
+   store64(ev + 32, load64(ev + 32) + 1)
+   return j
+
+fun x_parse(st):
+   i = 0
+   if x_at(st, 0) == 239 and x_at(st, 1) == 187 and x_at(st, 2) == 191:
+      i = 3
+   i = x_misc(st, i)
+   if x_at(st, i) != 60 or x_at(st, i + 1) == 33:
+      x_halt(st, i, "a root element was expected", "the file starts with <manifest>")
+   depth = 0
+   stack = load64(st + 128)
+   done = 0
+   cyc done == 0:
+      if x_starts(st, i, "</") == 1:
+         name = h_start(st)
+         j = x_name(st, i + 2)
+         if depth == 0 or x_eq(name, load64(stack + (depth - 1) * 8)) == 0:
+            x_halt(st, i, "closing tag does not match", "close tags in the order they opened")
+         end = x_event(st, 2, i, name)
+         store64(end + 8, load64(load64(stack + 512 + (depth - 1) * 8) + 8))
+         cyc x_ws(x_at(st, j)) == 1:
+            j = j + 1
+         if x_at(st, j) != 62:
+            x_halt(st, j, "> was expected", "end the closing tag")
+         i = j + 1
+         depth = depth - 1
+      else:
+         if x_at(st, i + 1) == 33:
+            x_halt(st, i, "DOCTYPE and CDATA are not used in manifests", "remove it")
+         r = x_start(st, i)
+         if r < 0:
+            i = 0 - r
+         else:
+            e = load64(st + 48) + (load64(st + 56) - 1) * 48
+            if depth >= 64:
+               x_halt(st, i, "elements nest too deeply", "flatten the manifest")
+            store64(stack + depth * 8, load64(e + 16))
+            store64(stack + 512 + depth * 8, e)
+            depth = depth + 1
+            i = r
+      if depth == 0:
+         done = 1
+      else:
+         j = x_misc(st, i)
+         if j >= load64(st + 8):
+            x_halt(st, i, "a closing tag is missing", "close every element")
+         if x_at(st, j) != 60:
+            x_halt(st, j, "text is not allowed here", "put values in attributes")
+         i = j
+   i = x_misc(st, i)
+   if i < load64(st + 8):
+      x_halt(st, i, "content after the root element", "keep one <manifest>")
+   return 0
+
+# ---- the table: find the line "kind name ..." and return what follows the name
+fun x_table(st, kind, name):
+   t = load64(st + 96)
+   n = load64(st + 104)
+   i = 0
+   cyc i < n:
+      k = 0
+      cyc load8(kind + k) != 0 and load8(t + i + k) == load8(kind + k):
+         k = k + 1
+      if load8(kind + k) == 0 and load8(t + i + k) == 32:
+         j = i + k + 1
+         m = 0
+         cyc load8(name + m) != 0 and load8(t + j + m) == load8(name + m):
+            m = m + 1
+         if load8(name + m) == 0 and load8(t + j + m) == 32:
+            return t + j + m + 1
+      cyc i < n and load8(t + i) != 10:
+         i = i + 1
+      i = i + 1
+   return 0
+
+fun x_dec(p):
+   v = 0
+   i = 0
+   cyc load8(p + i) >= 48 and load8(p + i) <= 57:
+      v = v * 10 + load8(p + i) - 48
+      i = i + 1
+   return v
+
+# format bits: reference 1 string 2 integer 4 boolean 8 color 16 float 32
+# dimension 64 fraction 128 enum 256 flags 512
+fun x_word(p, lit):
+   i = 0
+   cyc load8(lit + i) != 0:
+      if load8(p + i) != load8(lit + i):
+         return 0
+      i = i + 1
+   c = load8(p + i)
+   if c == 124 or c == 32 or c == 10 or c == 0:
+      return 1
+   return 0
+
+fun x_formats(p):
+   f = 0
+   done = 0
+   cyc done == 0:
+      if x_word(p, "reference") == 1:
+         f = f | 1
+      if x_word(p, "string") == 1:
+         f = f | 2
+      if x_word(p, "integer") == 1:
+         f = f | 4
+      if x_word(p, "boolean") == 1:
+         f = f | 8
+      if x_word(p, "color") == 1:
+         f = f | 16
+      if x_word(p, "float") == 1:
+         f = f | 32
+      if x_word(p, "dimension") == 1:
+         f = f | 64
+      if x_word(p, "fraction") == 1:
+         f = f | 128
+      if x_word(p, "enum") == 1:
+         f = f | 256
+      if x_word(p, "flags") == 1:
+         f = f | 512
+      cyc load8(p) != 124 and load8(p) != 32 and load8(p) != 10 and load8(p) != 0:
+         p = p + 1
+      if load8(p) == 124:
+         p = p + 1
+      else:
+         done = 1
+   return f
+
+# value of symbol v[0..len) in "a=1 b=2" up to the end of line, or minus 1
+fun x_symbol(p, v, len):
+   done = 0
+   cyc done == 0:
+      cyc load8(p) == 32:
+         p = p + 1
+      if load8(p) == 10 or load8(p) == 0:
+         return 0 - 1
+      k = 0
+      cyc k < len and load8(p + k) == load8(v + k):
+         k = k + 1
+      if k == len and load8(p + k) == 61:
+         return x_dec(p + k + 1)
+      cyc load8(p) != 32 and load8(p) != 10 and load8(p) != 0:
+         p = p + 1
+   return 0 - 1
+
+# integer in v[0..len): store data and type (16 dec, 17 hex) into the record
+fun x_int(a, v, len):
+   i = 0
+   neg = 0
+   if len > 0 and load8(v) == 45:
+      neg = 1
+      i = 1
+   base = 10
+   if len - i > 2 and load8(v + i) == 48 and (load8(v + i + 1) == 120 or load8(v + i + 1) == 88):
+      base = 16
+      i = i + 2
+   if i >= len:
+      return 0
+   n = 0
+   cyc i < len:
+      d = x_hexval(load8(v + i))
+      if d < 0 or d >= base:
+         return 0
+      n = n * base + d
+      if n > 4294967295:
+         return 0
+      i = i + 1
+   if base == 10:
+      if neg == 0 and n > 2147483647:
+         return 0
+      if neg == 1 and n > 2147483648:
+         return 0
+   if neg == 1:
+      if base == 16:
+         return 0
+      n = (4294967296 - n) & 4294967295
+   store64(a + 48, n)
+   if base == 16:
+      store64(a + 40, 17)
+   else:
+      store64(a + 40, 16)
+   return 1
+
+fun x_digit(c):
+   if c >= 48 and c <= 57:
+      return 1
+   return 0
+
+# n/d to IEEE-754 single, exactly rounded (half to even), into the record
+fun x_round(a, n, d, neg):
+   bits = 0
+   if n > 0:
+      e = 0
+      cyc n >= d * 16777216:
+         d = d * 2
+         e = e + 1
+      cyc n < d * 8388608:
+         n = n * 2
+         e = e - 1
+      q = n / d
+      r = n - q * d
+      if 2 * r > d or (2 * r == d and q % 2 == 1):
+         q = q + 1
+      if q == 16777216:
+         q = 8388608
+         e = e + 1
+      bits = ((e + 150) << 23) + (q - 8388608)
+   if neg == 1:
+      bits = bits + 2147483648
+   store64(a + 40, 4)
+   store64(a + 48, bits)
+   return 1
+
+fun x_float_halt(st, a, why):
+   x_halt(st, load64(a + 24), why, "write a plain decimal such as 1.5")
+   return 0
+
+fun x_hex_float(st, a, s, len):
+   n = 0
+   i = 0
+   cyc i < len:
+      c = load8(s + i)
+      h = x_hexval(c)
+      if h < 0:
+         if c == 46 or (c | 32) == 112:
+            x_float_halt(st, a, "hex float values are not supported")
+         return 0 - 1
+      if n > 62499999999999999:
+         x_float_halt(st, a, "number is too large")
+      n = n * 16 + h
+      i = i + 1
+   return n
+
+# what aapt2 reads as a float (C strtof): 1 when stored, 0 when it is just text
+fun x_float(st, a, s, len):
+   i = 0
+   neg = 0
+   if load8(s) == 45:
+      neg = 1
+   if len > 0 and (load8(s) == 45 or load8(s) == 43):
+      i = 1
+   c = load8(s + i) | 32
+   if i == 1 and (c == 105 or c == 110):
+      x_float_halt(st, a, "infinity and NaN are not supported")
+   if len - i > 2 and load8(s + i) == 48 and (load8(s + i + 1) | 32) == 120:
+      h = x_hex_float(st, a, s + i + 2, len - i - 2)
+      if h < 0:
+         return 0
+      return x_round(a, h, 1, neg)
+   n = 0
+   d = 1
+   digits = 0
+   dot = 0
+   zeros = 0
+   done = 0
+   cyc i < len and done == 0:
+      c = load8(s + i)
+      if c == 46 and dot == 0:
+         dot = 1
+         i = i + 1
+      else:
+         if x_digit(c) == 0:
+            done = 1
+         else:
+            digits = digits + 1
+            i = i + 1
+            if dot == 1 and c == 48:
+               zeros = zeros + 1
+            else:
+               cyc zeros > 0:
+                  if n > 99999999999999999 or d > 10000000000:
+                     x_float_halt(st, a, "too many digits for a float")
+                  n = n * 10
+                  d = d * 10
+                  zeros = zeros - 1
+               if n > 99999999999999999 or (dot == 1 and d > 10000000000):
+                  x_float_halt(st, a, "too many digits for a float")
+               n = n * 10 + c - 48
+               if dot == 1:
+                  d = d * 10
+   if digits == 0:
+      return 0
+   if i < len and (load8(s + i) | 32) == 101:
+      i = i + 1
+      eneg = 0
+      if load8(s + i) == 45:
+         eneg = 1
+      if i < len and (load8(s + i) == 45 or load8(s + i) == 43):
+         i = i + 1
+      e = 0
+      edigits = 0
+      cyc i < len and x_digit(load8(s + i)) == 1:
+         if e < 1000:
+            e = e * 10 + load8(s + i) - 48
+         edigits = edigits + 1
+         i = i + 1
+      if edigits == 0 or i < len:
+         return 0
+      if n == 0:
+         e = 0
+      cyc e > 0:
+         if eneg == 1:
+            if d > 10000000000:
+               x_float_halt(st, a, "too many digits for a float")
+            d = d * 10
+         else:
+            if d > 1:
+               d = d / 10
+            else:
+               if n > 99999999999999999:
+                  x_float_halt(st, a, "number is too large")
+               n = n * 10
+         e = e - 1
+   if i < len:
+      return 0
+   return x_round(a, n, d, neg)
+
+# "#rgb" "#argb" "#rrggbb" "#aarrggbb": 1 when stored, 0 when it is just text
+fun x_color(a, s, len):
+   n = len - 1
+   if load8(s) != 35 or (n != 3 and n != 4 and n != 6 and n != 8):
+      return 0
+   v = 0
+   i = 1
+   cyc i < len:
+      h = x_hexval(load8(s + i))
+      if h < 0:
+         return 0
+      v = v * 16 + h
+      if n < 5:
+         v = v * 16 + h
+      i = i + 1
+   type = 28
+   if n == 6:
+      type = 29
+   if n == 4:
+      type = 30
+   if n == 3:
+      type = 31
+   if n == 3 or n == 6:
+      v = v + 4278190080
+   store64(a + 40, type)
+   store64(a + 48, v)
+   return 1
+
+# Android string escapes, like aapt2; returns a new heap string
+fun x_unescape(st, a, v):
+   out = h_start(st)
+   i = 0
+   cyc load8(v + i) != 0:
+      c = load8(v + i)
+      if c == 92:
+         d = load8(v + i + 1)
+         if d == 0:
+            x_halt(st, load64(a + 24), "a \\ at the end of a value", "write \\\\")
+         if d == 110:
+            h_byte(st, 10)
+         else:
+            if d == 116:
+               h_byte(st, 9)
+            else:
+               if d == 117:
+                  u = 0
+                  k = 0
+                  cyc k < 4:
+                     h = x_hexval(load8(v + i + 2 + k))
+                     if h < 0:
+                        x_halt(st, load64(a + 24), "bad \\u escape", "write four hex digits")
+                     u = u * 16 + h
+                     k = k + 1
+                  h_utf8(st, u)
+                  i = i + 4
+               else:
+                  h_byte(st, d)
+         i = i + 2
+      else:
+         h_byte(st, c)
+         i = i + 1
+   h_byte(st, 0)
+   return out
+
+fun x_string(st, a, value):
+   store64(a + 40, 3)
+   store64(a + 72, x_unescape(st, a, value))
+   return 0
+
+# "@android:type/name" or "?android:attr/name" into the record
+fun x_reference(st, a, v):
+   pos = load64(a + 24)
+   if load8(v) == 64:
+      if x_eq(v, "@null") == 1:
+         store64(a + 40, 1)
+         store64(a + 48, 0)
+         return 0
+      if x_eq(v, "@empty") == 1:
+         store64(a + 40, 0)
+         store64(a + 48, 1)
+         return 0
+      p = v + 1
+      if load8(p) == 42:
+         x_halt(st, pos, "private framework resource", "use a public one")
+      if x_prefix(p, "android:") == 0:
+         x_halt(st, pos, "this needs app resources", "build with aapt2, or use a literal or @android: value")
+      p = p + 8
+      if x_prefix(p, "attr/") == 1:
+         q = x_table(st, "attr", p + 5)
+      else:
+         q = x_table(st, "res", p)
+      type = 1
+   else:
+      p = v + 1
+      if x_prefix(p, "android:") == 0:
+         x_halt(st, pos, "this needs app resources", "use ?android:attr/... or build with aapt2")
+      p = p + 8
+      if x_prefix(p, "attr/") == 1:
+         p = p + 5
+      q = x_table(st, "attr", p)
+      type = 2
+   if q == 0:
+      x_halt(st, pos, "not a public Android resource", "check the spelling")
+   store64(a + 40, type)
+   store64(a + 48, x_dec(q))
+   return 0
+
+# types an android: attribute the way aapt2 does
+fun x_typed(st, a):
+   pos = load64(a + 24)
+   line = x_table(st, "attr", load64(a + 8))
+   if line == 0:
+      x_halt(st, pos, "unknown android: attribute", "check the spelling, or the table is older than the attribute")
+   resid = x_dec(line)
+   store64(a + 32, resid)
+   p = line
+   cyc load8(p) != 32:
+      p = p + 1
+   p = p + 1
+   f = x_formats(p)
+   cyc load8(p) != 32 and load8(p) != 10 and load8(p) != 0:
+      p = p + 1
+   v = load64(a + 16)
+   if load8(v) == 64 or load8(v) == 63:
+      x_reference(st, a, v)
+      return 0
+   s = v
+   cyc load8(s) == 32:
+      s = s + 1
+   len = x_len(s)
+   cyc len > 0 and load8(s + len - 1) == 32:
+      len = len - 1
+   if (f & 8) != 0:
+      t = h_start(st)
+      k = 0
+      cyc k < len and k < 6:
+         h_byte(st, load8(s + k))
+         k = k + 1
+      h_byte(st, 0)
+      yes = x_eq(t, "true") | x_eq(t, "TRUE") | x_eq(t, "True")
+      no = x_eq(t, "false") | x_eq(t, "FALSE") | x_eq(t, "False")
+      if len <= 5 and (yes == 1 or no == 1):
+         store64(a + 40, 18)
+         store64(a + 48, yes * 4294967295)
+         return 0
+   if (f & 256) != 0:
+      e = x_symbol(p, s, len)
+      if e >= 0:
+         store64(a + 40, 16)
+         store64(a + 48, e)
+         return 0
+   if (f & 512) != 0:
+      bits = 0
+      i = 0
+      ok = 1
+      cyc i <= len and ok == 1:
+         j = i
+         cyc j < len and load8(s + j) != 124:
+            j = j + 1
+         b = i
+         cyc b < j and load8(s + b) == 32:
+            b = b + 1
+         w = j
+         cyc w > b and load8(s + w - 1) == 32:
+            w = w - 1
+         e = x_symbol(p, s + b, w - b)
+         if e < 0:
+            ok = 0
+         else:
+            bits = bits | e
+         i = j + 1
+      if ok == 1:
+         store64(a + 40, 17)
+         store64(a + 48, bits)
+         return 0
+   if (f & 772) != 0:
+      if x_int(a, s, len) == 1:
+         return 0
+   if (f & 16) != 0:
+      if x_color(a, s, len) == 1:
+         return 0
+   if (f & 32) != 0:
+      if x_float(st, a, s, len) == 1:
+         return 0
+   if (f & 2) != 0:
+      x_string(st, a, v)
+      return 0
+   x_halt(st, pos, "this value does not fit the attribute", "check the Android documentation for the allowed values")
+   return 0
+
+# ---- string pool: the android attribute names come first, ordered by resource ID
+fun x_intern(st, s):
+   pool = load64(st + 64)
+   n = load64(st + 72)
+   i = load64(st + 120)
+   cyc i < n:
+      if x_eq(load64(pool + i * 8), s) == 1:
+         return i
+      i = i + 1
+   if n >= 8192:
+      x_fail("too many strings", "", "shrink the manifest")
+   store64(pool + n * 8, s)
+   store64(st + 72, n + 1)
+   return n
+
+fun x_mapped(st, ids):
+   attrs = load64(st + 32)
+   na = load64(st + 40)
+   pool = load64(st + 64)
+   n = 0
+   last = 0
+   done = 0
+   cyc done == 0:
+      best = 0
+      bname = 0
+      i = 0
+      cyc i < na:
+         a = attrs + i * 80
+         r = load64(a + 32)
+         if load64(a) == 1 and r > last:
+            if best == 0 or r < best:
+               best = r
+               bname = load64(a + 8)
+         i = i + 1
+      if best == 0:
+         done = 1
+      else:
+         store64(pool + n * 8, bname)
+         store64(ids + n * 8, best)
+         n = n + 1
+         last = best
+   store64(st + 72, n)
+   store64(st + 120, n)
+   return n
+
+fun x_mapped_index(ids, n, r):
+   i = 0
+   cyc i < n:
+      if load64(ids + i * 8) == r:
+         return i
+      i = i + 1
+   return 0
+
+# ---- output
+fun o_u16(st, v):
+   n = load64(st + 88)
+   if n > 2097000:
+      x_fail("binary manifest too large", "", "shrink the manifest")
+   write_u16_le(load64(st + 80), n, v)
+   store64(st + 88, n + 2)
+   return 0
+
+fun o_u32(st, v):
+   o_u16(st, v & 65535)
+   o_u16(st, (v >> 16) & 65535)
+   return 0
+
+fun o_chunk(st, type, hdr, size):
+   o_u16(st, type)
+   o_u16(st, hdr)
+   o_u32(st, size)
+   return 0
+
+# next code point of the UTF-8 string at st tmp
+fun u_next(p, pos):
+   i = load64(pos)
+   c = load8(p + i)
+   if c < 128:
+      store64(pos, i + 1)
+      return c
+   if c >= 240:
+      v = (c & 7) * 262144 + (load8(p + i + 1) & 63) * 4096 + (load8(p + i + 2) & 63) * 64 + (load8(p + i + 3) & 63)
+      store64(pos, i + 4)
+      return v
+   if c >= 224:
+      v = (c & 15) * 4096 + (load8(p + i + 1) & 63) * 64 + (load8(p + i + 2) & 63)
+      store64(pos, i + 3)
+      return v
+   v = (c & 31) * 64 + (load8(p + i + 1) & 63)
+   store64(pos, i + 2)
+   return v
+
+fun u_units(st, s):
+   pos = load64(st + 160)
+   store64(pos, 0)
+   n = 0
+   cyc load8(s + load64(pos)) != 0:
+      c = u_next(s, pos)
+      n = n + 1
+      if c >= 65536:
+         n = n + 1
+   return n
+
+fun x_pool_chunk(st):
+   n = load64(st + 72)
+   pool = load64(st + 64)
+   start = load64(st + 88)
+   o_chunk(st, res_type_string_pool(), 28, 0)
+   o_u32(st, n)
+   o_u32(st, 0)
+   o_u32(st, 0)
+   o_u32(st, 28 + 4 * n)
+   o_u32(st, 0)
+   off = 0
+   i = 0
+   cyc i < n:
+      o_u32(st, off)
+      u = u_units(st, load64(pool + i * 8))
+      if u > 32767:
+         x_fail("string too long: ", load64(pool + i * 8), "shorten it")
+      off = off + 4 + 2 * u
+      i = i + 1
+   i = 0
+   cyc i < n:
+      s = load64(pool + i * 8)
+      o_u16(st, u_units(st, s))
+      pos = load64(st + 160)
+      store64(pos, 0)
+      cyc load8(s + load64(pos)) != 0:
+         c = u_next(s, pos)
+         if c >= 65536:
+            c = c - 65536
+            o_u16(st, 55296 + (c >> 10))
+            o_u16(st, 56320 + (c & 1023))
+         else:
+            o_u16(st, c)
+      o_u16(st, 0)
+      i = i + 1
+   cyc (load64(st + 88) - start) % 4 != 0:
+      o_u16(st, 0)
+   aapt_set_chunk_size(load64(st + 80), start, load64(st + 88) - start)
+   return 0
+
+fun x_attr_out(st, a, uri):
+   if load64(a) == 1:
+      o_u32(st, uri)
+   else:
+      o_u32(st, 4294967295)
+   o_u32(st, load64(a + 64))
+   o_u32(st, load64(a + 56))
+   o_u16(st, 8)
+   o_u16(st, load64(a + 40) * 256)
+   o_u32(st, load64(a + 48))
+   return 0
+
+fun x_start_out(st, e, uri):
+   cnt = load64(e + 32)
+   first = load64(e + 24)
+   o_chunk(st, 258, 16, 36 + 20 * cnt)
+   o_u32(st, load64(e + 8))
+   o_u32(st, 4294967295)
+   o_u32(st, 4294967295)
+   o_u32(st, load64(e + 40))
+   o_u16(st, 20)
+   o_u16(st, 20)
+   o_u16(st, cnt)
+   o_u16(st, 0)
+   o_u16(st, 0)
+   o_u16(st, 0)
+   attrs = load64(st + 32)
+   last = 0
+   done = 0
+   cyc done == 0:
+      best = 0
+      pick = 0
+      i = first
+      cyc i < first + cnt:
+         a = attrs + i * 80
+         r = load64(a + 32)
+         if load64(a) == 1 and r > last:
+            if best == 0 or r < best:
+               best = r
+               pick = a
+         i = i + 1
+      if best == 0:
+         done = 1
+      else:
+         x_attr_out(st, pick, uri)
+         last = best
+   i = first
+   cyc i < first + cnt:
+      a = attrs + i * 80
+      if load64(a) == 0:
+         x_attr_out(st, a, uri)
+      i = i + 1
+   return 0
+
+fun x_write(st, out):
+   ids = x_alloc(65536)
+   attrs = load64(st + 32)
+   na = load64(st + 40)
+   events = load64(st + 48)
+   ne = load64(st + 56)
+   i = 0
+   cyc i < na:
+      a = attrs + i * 80
+      if load64(a) == 1:
+         x_typed(st, a)
+      else:
+         x_string(st, a, load64(a + 16))
+      i = i + 1
+   nm = x_mapped(st, ids)
+   prefix = x_intern(st, "android")
+   uri = x_intern(st, "http://schemas.android.com/apk/res/android")
+   i = 0
+   cyc i < ne:
+      e = events + i * 48
+      store64(e + 40, x_intern(st, load64(e + 16)))
+      i = i + 1
+   i = 0
+   cyc i < na:
+      a = attrs + i * 80
+      if load64(a) == 1:
+         store64(a + 64, x_mapped_index(ids, nm, load64(a + 32)))
+      else:
+         store64(a + 64, x_intern(st, load64(a + 8)))
+      if load64(a + 40) == 3:
+         idx = x_intern(st, load64(a + 72))
+         store64(a + 56, idx)
+         store64(a + 48, idx)
+      else:
+         store64(a + 56, 4294967295)
+      i = i + 1
+   store64(st + 88, 0)
+   o_chunk(st, res_type_xml(), 8, 0)
+   x_pool_chunk(st)
+   o_chunk(st, 384, 8, 8 + 4 * nm)
+   i = 0
+   cyc i < nm:
+      o_u32(st, load64(ids + i * 8))
+      i = i + 1
+   rootline = load64(events + 8)
+   o_chunk(st, 256, 16, 24)
+   o_u32(st, rootline)
+   o_u32(st, 4294967295)
+   o_u32(st, prefix)
+   o_u32(st, uri)
+   i = 0
+   cyc i < ne:
+      e = events + i * 48
+      if load64(e) == 1:
+         x_start_out(st, e, uri)
+      else:
+         o_chunk(st, 259, 16, 24)
+         o_u32(st, load64(e + 8))
+         o_u32(st, 4294967295)
+         o_u32(st, 4294967295)
+         o_u32(st, x_intern(st, load64(e + 16)))
+      i = i + 1
+   o_chunk(st, 257, 16, 24)
+   o_u32(st, rootline)
+   o_u32(st, 4294967295)
+   o_u32(st, prefix)
+   o_u32(st, uri)
+   aapt_set_chunk_size(load64(st + 80), 0, load64(st + 88))
+   x_save(out, load64(st + 80), load64(st + 88))
+   return 0
+
+# write to OUT.tmp, then rename over OUT
+fun x_save(out, buf, n):
+   tmp = x_alloc(4096)
+   k = 0
+   cyc load8(out + k) != 0:
+      if k >= 4000:
+         x_fail("output path too long", "", "use a shorter path")
+      store8(tmp + k, load8(out + k))
+      k = k + 1
+   store8(tmp + k, 46)
+   store8(tmp + k + 1, 116)
+   store8(tmp + k + 2, 109)
+   store8(tmp + k + 3, 112)
+   store8(tmp + k + 4, 0)
+   fd = syscall(56, 0 - 100, tmp, 577, 420)
+   if fd < 0:
+      x_fail("cannot create ", tmp, "check the folder")
+   off = 0
+   cyc off < n:
+      w = syscall(64, fd, buf + off, n - off)
+      if w <= 0:
+         x_fail("write failed: ", tmp, "check free space")
+      off = off + w
+   syscall(57, fd)
+   if syscall(38, 0 - 100, tmp, 0 - 100, out) < 0:
+      x_fail("cannot rename onto ", out, "check the folder")
+   return 0
+
+# android_public.tbl beside this program
+fun x_default_table(buf):
+   n = syscall(78, 0 - 100, "/proc/self/exe", buf, 3900)
+   if n <= 0:
+      x_fail("cannot find my own folder", "", "pass the table as the third argument")
+   cyc n > 0 and load8(buf + n - 1) != 47:
+      n = n - 1
+   name = "android_public.tbl"
+   k = 0
+   cyc load8(name + k) != 0:
+      store8(buf + n + k, load8(name + k))
+      k = k + 1
+   store8(buf + n + k, 0)
+   return buf
+
+fun x_compile(path, out, table):
+   st = x_alloc(4096)
+   store64(st, x_alloc(1048576))
+   store64(st + 112, path)
+   store64(st + 160, x_alloc(4096))
+   store64(st + 144, 1)
+   store64(st + 8, x_read(path, load64(st), 1048576))
+   store64(st + 96, x_alloc(1048576))
+   store64(st + 104, x_read(table, load64(st + 96), 1048575))
+   store64(st + 16, x_alloc(1048576))
+   store64(st + 32, x_alloc(1310720))
+   store64(st + 48, x_alloc(393216))
+   store64(st + 64, x_alloc(65536))
+   store64(st + 80, x_alloc(2097152))
+   store64(st + 128, x_alloc(4096))
+   x_parse(st)
+   events = load64(st + 48)
+   if x_eq(load64(events + 16), "manifest") == 0:
+      x_fail("the root element is not <manifest>", "", "compile an AndroidManifest.xml")
+   x_write(st, out)
+   sdk = 0
+   attrs = load64(st + 32)
+   i = 0
+   cyc i < load64(st + 40):
+      if x_eq(load64(attrs + i * 80 + 8), "targetSdkVersion") == 1:
+         sdk = 1
+      i = i + 1
+   if sdk == 0:
+      x_err("proar_aapt: warning: no targetSdkVersion; Android 14+ refuses such installs\n")
+   return 0
+
+fun aapt_cli():
+   cmd = x_alloc(65536)
+   fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
+   total = 0
+   done = 0
+   cyc done == 0:
+      n = syscall(63, fd, cmd + total, 65535 - total)
+      if n <= 0:
+         done = 1
+      else:
+         total = total + n
+   syscall(57, fd)
+   args = x_alloc(4096)
+   argc = 0
+   i = 0
+   cyc i < total:
+      if argc < 8:
+         store64(args + argc * 8, cmd + i)
+         argc = argc + 1
+      cyc i < total and load8(cmd + i) != 0:
+         i = i + 1
+      i = i + 1
+   if argc != 3 and argc != 4:
+      main()
+      x_err("usage: proar_aapt IN.xml OUT.xml [android_public.tbl]\n")
+      return 2
+   if argc == 4:
+      table = load64(args + 24)
+   else:
+      table = x_default_table(x_alloc(4096))
+   x_compile(load64(args + 8), load64(args + 16), table)
+   return 0
+
+syscall(94, aapt_cli())

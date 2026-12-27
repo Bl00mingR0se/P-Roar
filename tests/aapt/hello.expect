@@ -1,0 +1,44 @@
+xmlns 3 android=http://schemas.android.com/apk/res/android
+<manifest line 3
+  android:versionCode 0x0101021b type=0x10 0x00000007 raw=None
+  android:versionName 0x0101021c type=0x03 '1.2 & more' raw='1.2 & more'
+  package - type=0x03 'org.proar.hello' raw='org.proar.hello'
+<uses-sdk line 5
+  android:minSdkVersion 0x0101020c type=0x10 0x00000018 raw=None
+  android:targetSdkVersion 0x01010270 type=0x10 0x00000022 raw=None
+>uses-sdk line 5
+<uses-permission line 6
+  android:name 0x01010003 type=0x03 'android.permission.INTERNET' raw='android.permission.INTERNET'
+>uses-permission line 6
+<uses-feature line 7
+  android:glEsVersion 0x01010281 type=0x11 0x00020000 raw=None
+  android:required 0x0101028e type=0x12 0x00000000 raw=None
+>uses-feature line 7
+<application line 8
+  android:theme 0x01010000 type=0x01 0x01030007 raw=None
+  android:label 0x01010001 type=0x03 'Héllo 😀' raw='Héllo 😀'
+  android:hasCode 0x0101000c type=0x12 0x00000000 raw=None
+  android:debuggable 0x0101000f type=0x12 0xffffffff raw=None
+  android:extractNativeLibs 0x010104ea type=0x12 0x00000000 raw=None
+<activity line 10
+  android:name 0x01010003 type=0x03 'android.app.NativeActivity' raw='android.app.NativeActivity'
+  android:exported 0x01010010 type=0x12 0xffffffff raw=None
+  android:launchMode 0x0101001d type=0x10 0x00000002 raw=None
+  android:screenOrientation 0x0101001e type=0x10 0x00000000 raw=None
+  android:configChanges 0x0101001f type=0x11 0x000004a0 raw=None
+<meta-data line 13
+  android:name 0x01010003 type=0x03 'android.app.lib_name' raw='android.app.lib_name'
+  android:value 0x01010024 type=0x03 'hello' raw='hello'
+>meta-data line 13
+<intent-filter line 14
+<action line 15
+  android:name 0x01010003 type=0x03 'android.intent.action.MAIN' raw='android.intent.action.MAIN'
+>action line 15
+<category line 16
+  android:name 0x01010003 type=0x03 'android.intent.category.LAUNCHER' raw='android.intent.category.LAUNCHER'
+>category line 16
+>intent-filter line 14
+>activity line 10
+>application line 8
+>manifest line 3
+/xmlns 3 android=http://schemas.android.com/apk/res/android

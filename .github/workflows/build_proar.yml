@@ -38,7 +38,17 @@ jobs:
             "$INQ" --emit-arm64 "tools/${tool}.inq" "out/${tool}-arm64"
             test -s "out/${tool}-arm64"
           done
+          cp tools/android/android_public.tbl out/
           ls -lh out/
+
+      - name: Test the manifest compiler against aapt2
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q aapt android-framework-res
+          chmod +x out/proar_aapt-arm64
+          python3 tests/check_precedence.py tools/proar_aapt.inq
+          python3 tests/aapt/check_aapt.py out/proar_aapt-arm64
 
       - name: Upload P-Roar ARM64 artifacts
         uses: actions/upload-artifact@v4

@@ -11,6 +11,10 @@ for t in inq_imgbuild proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb p
     echo "Installed $t"
   fi
 done
+if [ -f "$SRC/android_public.tbl" ]; then
+  cp -f "$SRC/android_public.tbl" "$PREFIX/bin/android_public.tbl"
+  echo "Installed the Android attribute table for proar_aapt"
+fi
 if [ -d "$SRC/include" ]; then
   mkdir -p "$PREFIX/lib/proar/include"
   cp -f "$SRC"/include/*.h "$PREFIX/lib/proar/include/"

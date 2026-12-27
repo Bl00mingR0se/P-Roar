@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.proar.newer">
+  <uses-sdk android:targetSdkVersion="35"/>
+  <application android:hasCode="false">
+    <service android:name="S" android:exported="false" android:foregroundServiceType="specialUse|dataSync|mediaProcessing"/>
+  </application>
+</manifest>

@@ -1,0 +1,16 @@
+xmlns 1 android=http://schemas.android.com/apk/res/android
+<manifest line 1
+  package - type=0x03 'org.proar.newer' raw='org.proar.newer'
+<uses-sdk line 2
+  android:targetSdkVersion 0x01010270 type=0x10 0x00000023 raw=None
+>uses-sdk line 2
+<application line 3
+  android:hasCode 0x0101000c type=0x12 0x00000000 raw=None
+<service line 4
+  android:name 0x01010003 type=0x03 'S' raw='S'
+  android:exported 0x01010010 type=0x12 0x00000000 raw=None
+  android:foregroundServiceType 0x01010599 type=0x11 0x40002001 raw=None
+>service line 4
+>application line 3
+>manifest line 1
+/xmlns 1 android=http://schemas.android.com/apk/res/android

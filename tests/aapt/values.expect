@@ -1,0 +1,175 @@
+xmlns 3 android=http://schemas.android.com/apk/res/android
+<manifest line 3
+  android:versionCode 0x0101021b type=0x10 0x7fffffff raw=None
+  android:versionName 0x0101021c type=0x03 "2.0 'rc'" raw="2.0 'rc'"
+  package - type=0x03 'org.proar.values' raw='org.proar.values'
+<uses-sdk line 5
+  android:minSdkVersion 0x0101020c type=0x10 0x00000018 raw=None
+  android:targetSdkVersion 0x01010270 type=0x10 0x00000022 raw=None
+>uses-sdk line 5
+<uses-permission line 6
+  android:name 0x01010003 type=0x03 'android.permission.INTERNET' raw='android.permission.INTERNET'
+>uses-permission line 6
+<uses-feature line 7
+  android:glEsVersion 0x01010281 type=0x11 0x00030000 raw=None
+  android:required 0x0101028e type=0x12 0x00000000 raw=None
+>uses-feature line 7
+<application line 8
+  android:hasCode 0x0101000c type=0x12 0x00000000 raw=None
+  android:allowBackup 0x01010280 type=0x12 0x00000000 raw=None
+  android:maxAspectRatio 0x01010560 type=0x04 0x40000000 raw=None
+<activity line 9
+  android:name 0x01010003 type=0x03 'android.app.NativeActivity' raw='android.app.NativeActivity'
+  android:exported 0x01010010 type=0x12 0xffffffff raw=None
+  android:launchMode 0x0101001d type=0x10 0x00000001 raw=None
+  android:screenOrientation 0x0101001e type=0x10 0x00000006 raw=None
+  android:configChanges 0x0101001f type=0x11 0x000004a0 raw=None
+  android:windowSoftInputMode 0x0101022b type=0x11 0x00000012 raw=None
+<intent-filter line 13
+<action line 13
+  android:name 0x01010003 type=0x03 'android.intent.action.MAIN' raw='android.intent.action.MAIN'
+>action line 13
+<category line 13
+  android:name 0x01010003 type=0x03 'android.intent.category.LAUNCHER' raw='android.intent.category.LAUNCHER'
+>category line 13
+>intent-filter line 13
+>activity line 9
+<meta-data line 15
+  android:name 0x01010003 type=0x03 'v0' raw='v0'
+  android:value 0x01010024 type=0x04 0x40400000 raw=None
+>meta-data line 15
+<meta-data line 16
+  android:name 0x01010003 type=0x03 'v1' raw='v1'
+  android:value 0x01010024 type=0x04 0xbfc00000 raw=None
+>meta-data line 16
+<meta-data line 17
+  android:name 0x01010003 type=0x03 'v2' raw='v2'
+  android:value 0x01010024 type=0x04 0x3f000000 raw=None
+>meta-data line 17
+<meta-data line 18
+  android:name 0x01010003 type=0x03 'v3' raw='v3'
+  android:value 0x01010024 type=0x04 0x40a00000 raw=None
+>meta-data line 18
+<meta-data line 19
+  android:name 0x01010003 type=0x03 'v4' raw='v4'
+  android:value 0x01010024 type=0x04 0x3a83126f raw=None
+>meta-data line 19
+<meta-data line 20
+  android:name 0x01010003 type=0x03 'v5' raw='v5'
+  android:value 0x01010024 type=0x11 0x00000010 raw=None
+>meta-data line 20
+<meta-data line 21
+  android:name 0x01010003 type=0x03 'v6' raw='v6'
+  android:value 0x01010024 type=0x04 0xc1800000 raw=None
+>meta-data line 21
+<meta-data line 22
+  android:name 0x01010003 type=0x03 'v7' raw='v7'
+  android:value 0x01010024 type=0x04 0x4f800000 raw=None
+>meta-data line 22
+<meta-data line 23
+  android:name 0x01010003 type=0x03 'v8' raw='v8'
+  android:value 0x01010024 type=0x04 0x4f800000 raw=None
+>meta-data line 23
+<meta-data line 24
+  android:name 0x01010003 type=0x03 'v9' raw='v9'
+  android:value 0x01010024 type=0x04 0x4f800000 raw=None
+>meta-data line 24
+<meta-data line 25
+  android:name 0x01010003 type=0x03 'v10' raw='v10'
+  android:value 0x01010024 type=0x10 0x80000000 raw=None
+>meta-data line 25
+<meta-data line 26
+  android:name 0x01010003 type=0x03 'v11' raw='v11'
+  android:value 0x01010024 type=0x10 0x00000007 raw=None
+>meta-data line 26
+<meta-data line 27
+  android:name 0x01010003 type=0x03 'v12' raw='v12'
+  android:value 0x01010024 type=0x12 0xffffffff raw=None
+>meta-data line 27
+<meta-data line 28
+  android:name 0x01010003 type=0x03 'v13' raw='v13'
+  android:value 0x01010024 type=0x12 0xffffffff raw=None
+>meta-data line 28
+<meta-data line 29
+  android:name 0x01010003 type=0x03 'v14' raw='v14'
+  android:value 0x01010024 type=0x03 'tRue' raw='tRue'
+>meta-data line 29
+<meta-data line 30
+  android:name 0x01010003 type=0x03 'v15' raw='v15'
+  android:value 0x01010024 type=0x1f 0xffffffff raw=None
+>meta-data line 30
+<meta-data line 31
+  android:name 0x01010003 type=0x03 'v16' raw='v16'
+  android:value 0x01010024 type=0x1e 0xff00aabb raw=None
+>meta-data line 31
+<meta-data line 32
+  android:name 0x01010003 type=0x03 'v17' raw='v17'
+  android:value 0x01010024 type=0x1d 0xff12ab34 raw=None
+>meta-data line 32
+<meta-data line 33
+  android:name 0x01010003 type=0x03 'v18' raw='v18'
+  android:value 0x01010024 type=0x1c 0x80ffffff raw=None
+>meta-data line 33
+<meta-data line 34
+  android:name 0x01010003 type=0x03 'v19' raw='v19'
+  android:value 0x01010024 type=0x03 '#12345' raw='#12345'
+>meta-data line 34
+<meta-data line 35
+  android:name 0x01010003 type=0x03 'v20' raw='v20'
+  android:value 0x01010024 type=0x03 '1.2.3' raw='1.2.3'
+>meta-data line 35
+<meta-data line 36
+  android:name 0x01010003 type=0x03 'v21' raw='v21'
+  android:value 0x01010024 type=0x03 '5dp' raw='5dp'
+>meta-data line 36
+<meta-data line 37
+  android:name 0x01010003 type=0x03 'v22' raw='v22'
+  android:value 0x01010024 type=0x03 '50%' raw='50%'
+>meta-data line 37
+<meta-data line 38
+  android:name 0x01010003 type=0x03 'v23' raw='v23'
+  android:value 0x01010024 type=0x01 0x00000000 raw=None
+>meta-data line 38
+<meta-data line 39
+  android:name 0x01010003 type=0x03 'v24' raw='v24'
+  android:value 0x01010024 type=0x00 0x00000001 raw=None
+>meta-data line 39
+<meta-data line 40
+  android:name 0x01010003 type=0x03 'v25' raw='v25'
+  android:value 0x01010024 type=0x01 0x0106000b raw=None
+>meta-data line 40
+<meta-data line 41
+  android:name 0x01010003 type=0x03 'v26' raw='v26'
+  android:value 0x01010024 type=0x02 0x01010433 raw=None
+>meta-data line 41
+<meta-data line 42
+  android:name 0x01010003 type=0x03 'v27' raw='v27'
+  android:value 0x01010024 type=0x03 'say "hi"' raw='say "hi"'
+>meta-data line 42
+<meta-data line 43
+  android:name 0x01010003 type=0x03 'v28' raw='v28'
+  android:value 0x01010024 type=0x03 'a\nb' raw='a\nb'
+>meta-data line 43
+<meta-data line 44
+  android:name 0x01010003 type=0x03 'v29' raw='v29'
+  android:value 0x01010024 type=0x03 'A@?' raw='A@?'
+>meta-data line 44
+<meta-data line 45
+  android:name 0x01010003 type=0x03 'v30' raw='v30'
+  android:value 0x01010024 type=0x03 '  spaced  ' raw='  spaced  '
+>meta-data line 45
+<meta-data line 46
+  android:name 0x01010003 type=0x03 'v31' raw='v31'
+  android:value 0x01010024 type=0x03 'Héllo 😀' raw='Héllo 😀'
+>meta-data line 46
+<meta-data line 47
+  android:name 0x01010003 type=0x03 'v32' raw='v32'
+  android:value 0x01010024 type=0x03 'x & y < z ’ ’' raw='x & y < z ’ ’'
+>meta-data line 47
+<meta-data line 48
+  android:name 0x01010003 type=0x03 'v33' raw='v33'
+  android:value 0x01010024 type=0x03 '' raw=''
+>meta-data line 48
+>application line 8
+>manifest line 3
+/xmlns 3 android=http://schemas.android.com/apk/res/android
