@@ -11,11 +11,12 @@
 # all integer types, auto, casts, if, while, do, for, break, continue, return,
 # every integer operator, ?:, switch, and putchar; arrays of any depth, pointers
 # and pointer arithmetic, references, global variables, character and string
-# literals, sizeof.
+# literals, sizeof, float and double (no fused multiply-add).
 # The output needs Inquisition v2.0.0-preview or newer.
 # Signed overflow wraps, as with -fwrapv. Plain char is unsigned, as on ARM64.
 # Anything else halts with the file, line, column and a hint. Nothing is written.
-# Not yet: structs, classes, floats, function pointers, pointers to whole arrays.
+# Not yet: structs, classes, long double, function pointers, pointers to whole
+# arrays.
 #
 # Objects that need an address live in one region mapped at a fixed address:
 # its first word is the stack pointer, then come the global objects, then the
@@ -23,7 +24,8 @@
 #
 # The source is read once and Inquisition is written as it is read.
 # Types: 0 void, 1 i8, 2 i16, 3 int, 4 long, 5 u8, 6 u16, 7 u32, 8 u64,
-# 9 auto, 10 nullptr, 11 bool; from 16 up, a row of the type table. A reference
+# 9 auto, 10 nullptr, 11 bool, 12 float, 13 double; from 16 up, a row of the
+# type table. A reference
 # parameter is its type plus 1048576.
 # An operand is value * 8 + kind: 1 temporary, 2 variable, 3 constant.
 # State slots: 0 source, 1 length, 2 tokens, 3 token count, 4 cursor, 5 names,
@@ -39,7 +41,8 @@
 # function being written, 52 static bytes in use, 53 static address per literal
 # token, 54 literal bytes, 55 literal tokens, 56 most variable slots, 57 most
 # temporaries, 58 the memory region is used, 59 the last value was read,
-# 60 literal count, 61 global code, 62 its length, 63 writing global code.
+# 60 literal count, 61 global code, 62 its length, 63 writing global code,
+# 64 big number limbs, 65 their count.
 
 # ---- small helpers ----------------------------------------------------------
 fun gs(st, i):
@@ -242,6 +245,190 @@ fun same(p, s, n):
       i = i + 1
    return 1
 
+# ---- floating literals -------------------------------------------------------
+# A literal becomes its IEEE bit pattern here, rounded once to its own type
+# (nearest, ties to even) with whole numbers of any size: gs(st, 64) holds the
+# limbs, 32 bits each, and gs(st, 65) their number.
+fun big_times(st, m, a):
+   big = gs(st, 64)
+   n = gs(st, 65)
+   carry = a
+   i = 0
+   cyc i < n:
+      v = load64(big + i * 8) * m + carry
+      store64(big + i * 8, v & 4294967295)
+      carry = v >> 32
+      i = i + 1
+   cyc carry != 0:
+      if n >= 4000:
+         nope(st, "this floating literal is too long", "shorten it")
+      store64(big + n * 8, carry & 4294967295)
+      carry = carry >> 32
+      n = n + 1
+   ps(st, 65, n)
+   return 0
+
+# divide by ten; the remainder comes back
+fun big_tenth(st):
+   big = gs(st, 64)
+   n = gs(st, 65)
+   rest = 0
+   i = n - 1
+   cyc i >= 0:
+      v = (rest << 32) | load64(big + i * 8)
+      q = v / 10
+      store64(big + i * 8, q)
+      rest = v - q * 10
+      i = i - 1
+   cyc n > 0 and load64(big + (n - 1) * 8 * (n > 0)) == 0:
+      n = n - 1
+   ps(st, 65, n)
+   return rest
+
+fun big_bit(st, i):
+   if i < 0 or i >= gs(st, 65) * 32:
+      return 0
+   w = load64(gs(st, 64) + (i / 32) * 8)
+   return (w >> (i & 31)) & 1
+
+fun big_length(st):
+   n = gs(st, 65)
+   if n == 0:
+      return 0
+   w = load64(gs(st, 64) + (n - 1) * 8)
+   b = 0
+   cyc w != 0:
+      w = w >> 1
+      b = b + 1
+   return (n - 1) * 32 + b
+
+fun lex_float(st, i):
+   src = gs(st, 0)
+   j = i
+   ps(st, 65, 0)
+   digits = 0
+   after = 0
+   point = 0
+   more = 1
+   cyc more == 1:
+      c = load8(src + j)
+      if is_digit(c) == 1:
+         big_times(st, 10, c - 48)
+         if gs(st, 65) > 0:
+            digits = digits + 1
+         if point == 1:
+            after = after + 1
+         j = j + 1
+         if digits > 900:
+            lex_halt(st, i, "this floating literal is too long", "shorten it")
+      else:
+         if c == 39:
+            j = j + 1
+         else:
+            if c == 46 and point == 0:
+               point = 1
+               j = j + 1
+            else:
+               more = 0
+   ex = 0
+   if (load8(src + j) | 32) == 101:
+      j = j + 1
+      down = 0
+      if load8(src + j) == 43:
+         j = j + 1
+      else:
+         if load8(src + j) == 45:
+            down = 1
+            j = j + 1
+      if is_digit(load8(src + j)) == 0:
+         lex_halt(st, i, "this exponent has no digits", "write 1e10 or 1e-10")
+      cyc is_digit(load8(src + j)) == 1:
+         if ex < 100000:
+            ex = ex * 10 + load8(src + j) - 48
+         j = j + 1
+      if down == 1:
+         ex = 0 - ex
+   kind = 13
+   c = load8(src + j) | 32
+   if c == 102:
+      kind = 12
+      j = j + 1
+   else:
+      if c == 108:
+         lex_halt(st, i, "long double is not supported", "use double")
+   if is_word(load8(src + j)) == 1 or load8(src + j) == 46:
+      lex_halt(st, i, "this number is not supported", "use 1.5, 1e-3 or 1.5f")
+   v = float_bits(st, i, ex - after, digits, kind)
+   t = push_tok(st, 2, i, j - i)
+   store64(t + 40, v)
+   store64(t + 48, kind)
+   return j
+
+# the digits are in the big number; the value is that times ten to the tens
+fun float_bits(st, i, tens, digits, kind):
+   p = 53
+   low = 0 - 1022
+   high = 1023
+   if kind == 12:
+      p = 24
+      low = 0 - 126
+      high = 127
+   if gs(st, 65) == 0:
+      return 0
+   if digits + tens > 310:
+      lex_halt(st, i, "this floating literal is out of range", "use a smaller number")
+   if digits + tens < 0 - 330:
+      return 0
+   scale = 0
+   sticky = 0
+   if tens > 0:
+      k = 0
+      cyc k < tens:
+         big_times(st, 10, 0)
+         k = k + 1
+   if tens < 0:
+      scale = (0 - tens) * 4 + 1200
+      k = 0
+      cyc k < scale:
+         big_times(st, 2, 0)
+         k = k + 1
+      k = 0
+      cyc k < 0 - tens:
+         if big_tenth(st) != 0:
+            sticky = 1
+         k = k + 1
+   len = big_length(st)
+   top = len - 1 - scale
+   if top > high:
+      lex_halt(st, i, "this floating literal is out of range", "use a smaller number")
+   keep = p
+   if top < low:
+      keep = p - (low - top)
+   if keep < 0:
+      return 0
+   drop = len - keep
+   m = 0
+   k = len - 1
+   cyc k >= drop:
+      m = m * 2 + big_bit(st, k)
+      k = k - 1
+   if drop > 0:
+      half = big_bit(st, drop - 1)
+      k = 0
+      cyc k < drop - 1:
+         if big_bit(st, k) == 1:
+            sticky = 1
+         k = k + 1
+      if half == 1:
+         if sticky == 1 or (m & 1) == 1:
+            m = m + 1
+   if top < low:
+      return m
+   bits_ = ((top + high) << (p - 1)) + m - (1 << (p - 1))
+   if (bits_ >> (p - 1)) >= high * 2 + 1:
+      lex_halt(st, i, "this floating literal is out of range", "use a smaller number")
+   return bits_
+
 fun lex_number(st, i):
    src = gs(st, 0)
    base = 10
@@ -255,6 +442,12 @@ fun lex_number(st, i):
       if d == 98:
          base = 2
          j = i + 2
+   if base == 10 or base == 8:
+      k = i
+      cyc is_digit(load8(src + k)) == 1 or load8(src + k) == 39:
+         k = k + 1
+      if load8(src + k) == 46 or (load8(src + k) | 32) == 101:
+         return lex_float(st, i)
    v = 0
    more = 1
    cyc more == 1:
@@ -305,7 +498,7 @@ fun lex_number(st, i):
          more = 1
    c = load8(src + j)
    if is_word(c) == 1 or c == 46:
-      lex_halt(st, i, "this number is not supported", "floating point is not converted yet")
+      lex_halt(st, i, "this number is not supported", "hexadecimal floating literals are not converted")
    t = push_tok(st, 2, i, j - i)
    store64(t + 40, v)
    store64(t + 48, literal_type(v, base, u, l))
@@ -455,6 +648,10 @@ fun lex(st):
       if done == 0:
          if is_digit(c) == 1:
             i = lex_number(st, i)
+            done = 1
+      if done == 0:
+         if c == 46 and is_digit(d) == 1:
+            i = lex_float(st, i)
             done = 1
       if done == 0:
          if c == 39:
@@ -696,6 +893,8 @@ fun new_memory(st, ti, ty, at_off):
 
 # ---- types ------------------------------------------------------------------
 fun width(t):
+   if t == 12:
+      return 32
    if t == 1 or t == 5 or t == 11:
       return 8
    if t == 2 or t == 6:
@@ -737,7 +936,7 @@ fun at_type(st):
       return 0
    words = at(st, "void") + at(st, "bool") + at(st, "char") + at(st, "short") + at(st, "int")
    words = words + at(st, "long") + at(st, "signed") + at(st, "unsigned") + at(st, "auto")
-   words = words + at(st, "const") + at(st, "constexpr")
+   words = words + at(st, "const") + at(st, "constexpr") + at(st, "float") + at(st, "double")
    if words > 0:
       return 1
    if at(st, "std") == 1:
@@ -751,6 +950,10 @@ fun at_type(st):
 fun parse_type(st):
    if take(st, "std") == 1:
       expect(st, "::")
+   if take(st, "float") == 1:
+      return 12
+   if take(st, "double") == 1:
+      return 13
    longs = 0
    uns = 0
    sig = 0
@@ -799,6 +1002,8 @@ fun parse_type(st):
          nope(st, "this type is not supported", "use bool, char or an integer type")
       adv(st)
       return f
+   if at(st, "double") == 1 or at(st, "float") == 1:
+      nope(st, "long double and signed or unsigned floats are not supported", "use float or double")
    t = 3
    if base == 1:
       # plain char is unsigned on ARM64
@@ -1434,12 +1639,236 @@ fun chop(v, t):
       r = (r ^ h) - h
    return r
 
+# ---- floating point ----------------------------------------------------------
+# A float or double is kept as its bit pattern in a whole-number variable and
+# read as a float only inside an operation.
+fun is_float(t):
+   if t == 12 or t == 13:
+      return 1
+   return 0
+
+fun o_float(st, x, t):
+   if t == 12:
+      o(st, "as_f32(")
+   else:
+      o(st, "as_f64(")
+   o_op(st, x)
+   o(st, ")")
+   return 0
+
+# 1.0 as a bit pattern
+fun one_of(t):
+   if t == 12:
+      return 1065353216
+   return 4607182418800017408
+
+# the same operation done here, on two constants
+fun fold_float(op, a, b, t):
+   if t == 12:
+      x = as_f32(a)
+      y = as_f32(b)
+      z = x
+      if op == 1:
+         z = x + y
+      if op == 2:
+         z = x - y
+      if op == 3:
+         z = x * y
+      if op == 4:
+         z = x / y
+      if op == 11:
+         return x == y
+      if op == 12:
+         return x != y
+      if op == 13:
+         return x < y
+      if op == 14:
+         return x > y
+      if op == 15:
+         return x <= y
+      if op == 16:
+         return x >= y
+      return bits(z)
+   u = as_f64(a)
+   v = as_f64(b)
+   w = u
+   if op == 1:
+      w = u + v
+   if op == 2:
+      w = u - v
+   if op == 3:
+      w = u * v
+   if op == 4:
+      w = u / v
+   if op == 11:
+      return u == v
+   if op == 12:
+      return u != v
+   if op == 13:
+      return u < v
+   if op == 14:
+      return u > v
+   if op == 15:
+      return u <= v
+   if op == 16:
+      return u >= v
+   return bits(w)
+
+# a op b where both are of the floating type t
+fun float_operate(st, op, a, b, t):
+   if op > 4 and op < 11:
+      nope(st, "this operator needs whole numbers", "convert to an integer type first")
+   if (a & 7) == 3 and (b & 7) == 3:
+      return constant(st, fold_float(op, value_of(st, a), value_of(st, b), t))
+   d = newtmp(st)
+   o_ind(st)
+   o_op(st, d)
+   o(st, " = ")
+   if op < 11:
+      o(st, "bits(")
+   o_float(st, a, t)
+   if op == 1:
+      o(st, " + ")
+   if op == 2:
+      o(st, " - ")
+   if op == 3:
+      o(st, " * ")
+   if op == 4:
+      o(st, " / ")
+   if op == 11:
+      o(st, " == ")
+   if op == 12:
+      o(st, " != ")
+   if op == 13:
+      o(st, " < ")
+   if op == 14:
+      o(st, " > ")
+   if op == 15:
+      o(st, " <= ")
+   if op == 16:
+      o(st, " >= ")
+   o_float(st, b, t)
+   if op < 11:
+      o(st, ")")
+   o(st, "\n")
+   return d
+
+# an unsigned 64-bit value as a float: halve a large one, keeping its low bit
+fun from_u64(v, t):
+   if v >= 0:
+      if t == 12:
+         return bits(f32(v))
+      return bits(f64(v))
+   h = (v >> 1) | (v & 1)
+   if t == 12:
+      x = f32(h)
+      return bits(x + x)
+   y = f64(h)
+   return bits(y + y)
+
+# one line "d = HEAD x TAIL"
+fun e_wrap(st, d, head, x, tail):
+   o_ind(st)
+   o_op(st, d)
+   o(st, " = ")
+   o(st, head)
+   o_op(st, x)
+   o(st, tail)
+   o(st, "\n")
+   return 0
+
+# x of type from, as type to, when one of them is floating
+fun float_convert(st, x, from, to):
+   if from == to:
+      return x
+   if pointerish(from) == 1 or pointerish(to) == 1:
+      nope(st, "a pointer does not convert to or from a floating number", "use whole numbers with pointers")
+   d = newtmp(st)
+   if is_float(from) == 1:
+      if to == 11:
+         o_ind(st)
+         o_op(st, d)
+         o(st, " = ")
+         o_float(st, x, from)
+         o(st, " != 0.0\n")
+         return d
+      if to == 12:
+         if (x & 7) == 3:
+            return constant(st, bits(f32(as_f64(value_of(st, x)))))
+         e_wrap(st, d, "bits(f32(as_f64(", x, ")))")
+         return d
+      if to == 13:
+         if (x & 7) == 3:
+            return constant(st, bits(f64(as_f32(value_of(st, x)))))
+         e_wrap(st, d, "bits(f64(as_f32(", x, ")))")
+         return d
+      # to a whole number: toward zero
+      wide = x
+      if from == 12:
+         wide = float_convert(st, x, 12, 13)
+      if to == 8:
+         if (wide & 7) == 3:
+            u = as_f64(value_of(st, wide))
+            if u >= 9223372036854775808.0:
+               return constant(st, int(u - 9223372036854775808.0) ^ (1 << 63))
+            return constant(st, int(u))
+         e_wrap(st, d, "int(as_f64(", wide, "))")
+         e_wrap(st, d, "", d, "")
+         o_ind(st)
+         o(st, "if as_f64(")
+         o_op(st, wide)
+         o(st, ") >= 9223372036854775808.0:\n")
+         indent(st)
+         e_wrap(st, d, "int(as_f64(", wide, ") - 9223372036854775808.0) ^ (1 << 63)")
+         dedent(st)
+         return d
+      if (wide & 7) == 3:
+         return constant(st, chop(int(as_f64(value_of(st, wide))), to))
+      e_wrap(st, d, "int(as_f64(", wide, "))")
+      return trunc(st, d, to)
+   # from a whole number
+   if from == 0:
+      nope(st, "a void value is used", "this function returns nothing")
+   if (x & 7) == 3:
+      v = value_of(st, x)
+      if from == 8:
+         return constant(st, from_u64(v, to))
+      if to == 12:
+         return constant(st, bits(f32(v)))
+      return constant(st, bits(f64(v)))
+   head = "bits(f64("
+   if to == 12:
+      head = "bits(f32("
+   e_wrap(st, d, head, x, "))")
+   if from == 8:
+      o_ind(st)
+      o(st, "if ")
+      o_op(st, x)
+      o(st, " < 0:\n")
+      indent(st)
+      h = newtmp(st)
+      o_ind(st)
+      o_op(st, h)
+      o(st, " = (")
+      o_op(st, x)
+      o(st, " >> 1) | (")
+      o_op(st, x)
+      o(st, " & 1)\n")
+      half = newtmp(st)
+      e_wrap(st, half, head, h, "))")
+      sum = float_operate(st, 1, half, half, to)
+      e_set(st, d, sum)
+      dedent(st)
+   return d
+
 # x of type from, as type to; values are kept sign or zero extended to 64 bits
 fun convert(st, x, from, to):
    if from == 0 or to == 0:
       nope(st, "a void value is used", "this function returns nothing")
    if from == to:
       return x
+   if is_float(from) == 1 or is_float(to) == 1:
+      return float_convert(st, x, from, to)
    if to == 11:
       if (x & 7) == 3:
          v = 0
@@ -1495,6 +1924,10 @@ fun promote(t):
 
 # the usual arithmetic conversions
 fun common(a, b):
+   if a == 13 or b == 13:
+      return 13
+   if a == 12 or b == 12:
+      return 12
    a = promote(a)
    b = promote(b)
    if a == b:
@@ -1800,6 +2233,14 @@ fun apply(st, op, a, ta, b, tb):
       return pointer_op(st, op, a, ta, b, tb)
    ty = common(ta, tb)
    out = ty
+   if is_float(ty) == 1:
+      if op > 4 and op < 11:
+         nope(st, "this operator needs whole numbers", "convert to an integer type first")
+      if op >= 11:
+         out = 11
+      a = convert(st, a, ta, ty)
+      b = convert(st, b, tb, ty)
+      return value(st, float_operate(st, op, a, b, ty), out)
    if op == 6 or op == 7:
       ty = promote(ta)
       out = ty
@@ -1890,6 +2331,17 @@ fun logical(st, op, left, lv):
    dedent(st)
    return value(st, d, 11)
 
+# old plus (op 1) or minus the step n
+fun stepped(st, op, old, n, ty):
+   if is_float(ty) == 1:
+      return float_operate(st, op, old, constant(st, one_of(ty)), ty)
+   d = newtmp(st)
+   if op == 1:
+      e_op(st, d, old, " + ", constant(st, n))
+   else:
+      e_op(st, d, old, " - ", constant(st, n))
+   return trunc(st, d, ty)
+
 # x++ and ++x; post keeps the old value
 fun step_memory(st, op, post):
    a = gs(st, 43)
@@ -1900,12 +2352,7 @@ fun step_memory(st, op, post):
    n = 1
    if is_ptr(st, ty) == 1:
       n = size_of(st, elem_of(st, ty))
-   d = newtmp(st)
-   if op == 1:
-      e_op(st, d, old, " + ", constant(st, n))
-   else:
-      e_op(st, d, old, " - ", constant(st, n))
-   next = trunc(st, d, ty)
+   next = stepped(st, op, old, n, ty)
    store_at(st, a, next, ty)
    if post == 1:
       return value(st, old, ty)
@@ -1931,12 +2378,7 @@ fun step_var(st, op, post):
    n = 1
    if is_ptr(st, ty) == 1:
       n = size_of(st, elem_of(st, ty))
-   d = newtmp(st)
-   if op == 1:
-      e_op(st, d, var, " + ", constant(st, n))
-   else:
-      e_op(st, d, var, " - ", constant(st, n))
-   e_set(st, var, trunc(st, d, ty))
+   e_set(st, var, stepped(st, op, var, n, ty))
    value(st, old, ty)
    if post == 0:
       ps(st, 24, l)
@@ -1957,6 +2399,12 @@ fun unary(st):
       x = unary(st)
       t = promote(gs(st, 23))
       x = convert(st, x, gs(st, 23), t)
+      if is_float(t) == 1:
+         # a minus turns over the sign bit, zeros and NaN included
+         bit = 1 << 63
+         if t == 12:
+            bit = 2147483648
+         return value(st, operate(st, 9, x, constant(st, bit), 8), t)
       return value(st, operate(st, 2, constant(st, 0), x, t), t)
    if take(st, "+") == 1:
       x = unary(st)
@@ -1965,6 +2413,8 @@ fun unary(st):
    if take(st, "~") == 1:
       x = unary(st)
       t = promote(gs(st, 23))
+      if is_float(t) == 1:
+         nope(st, "~ needs a whole number", "convert to an integer type first")
       x = convert(st, x, gs(st, 23), t)
       return value(st, operate(st, 9, x, constant(st, chop(0 - 1, t)), t), t)
    if take(st, "*") == 1:
@@ -1995,7 +2445,11 @@ fun cast_to(st, x, t):
    if is_ptr(st, t) == 1:
       if from == 0:
          nope(st, "a void value is used", "this function returns nothing")
+      if is_float(from) == 1:
+         nope(st, "a floating number is not an address", "use a whole number")
       return value(st, x, t)
+   if pointerish(from) == 1 and is_float(t) == 1:
+      nope(st, "a pointer does not convert to a floating number", "use a whole number")
    if pointerish(from) == 1 and t != 11:
       from = 4
    return value(st, convert(st, x, from, t), t)
@@ -2388,7 +2842,7 @@ fun block(st):
 fun case_value(st, ty):
    ps(st, 17, 0)
    x = ternary(st)
-   if (x & 7) != 3:
+   if (x & 7) != 3 or is_float(gs(st, 23)) == 1:
       nope(st, "a case needs a constant", "use a number, an enum value or a const")
    v = chop(value_of(st, x), ty)
    expect(st, ":")
@@ -2453,6 +2907,8 @@ fun switch_statement(st):
    ps(st, 17, 0)
    x = expr(st)
    ty = promote(gs(st, 23))
+   if is_float(ty) == 1:
+      nope(st, "switch needs a whole number", "use if for floating numbers")
    x = convert(st, x, gs(st, 23), ty)
    expect(st, ")")
    expect(st, "{")
@@ -2920,6 +3376,9 @@ fun constant_value(st, t):
    if (x & 7) != 3 or gs(st, 8) != mark:
       halt(st, ti, "not a constant value", "use numbers and earlier constants")
    if t != 9:
+      if is_float(t) == 0 and is_float(gs(st, 23)) == 1:
+         halt(st, ti, "a whole number is needed here", "use an integer constant")
+   if t != 9:
       x = convert(st, x, gs(st, 23), t)
    return value_of(st, x)
 
@@ -3267,6 +3726,13 @@ fun put_bytes(sc, p, n):
 fun put_word(sc, s):
    return put_bytes(sc, s, slen(s))
 
+# with a NaN both a < b and a >= b are false, so these cannot be turned round
+fun ordered_float(p, n, at_):
+   c = load8(p + at_)
+   if c != 60 and c != 62:
+      return 0
+   return has(p, n, "as_f")
+
 # write "A OP B" with OP turned round when flip is 1
 fun put_compare(sc, p, n, at_, len, flip):
    if flip == 0:
@@ -3387,7 +3853,7 @@ fun tidy_line(sc, ls, i, count):
          put_bytes(sc, xp, xn)
          put_word(sc, ":")
          done = 1
-      if starts(p + end, n - end, " == 0:") == 1:
+      if starts(p + end, n - end, " == 0:") == 1 and ordered_float(xp, xn, at_) == 0:
          put_word(sc, "if ")
          put_compare(sc, xp, xn, at_, load64(sc + 24), 1)
          put_word(sc, ":")
@@ -3438,6 +3904,8 @@ fun tidy_loop(sc, ls, i, count):
             return 0
    at_ = split_compare(p + 3, n - 4, sc + 24)
    if at_ < 0:
+      return 0
+   if ordered_float(p + 3, n - 4, at_) == 1:
       return 0
    out = load64(sc + 8)
    put_word(sc, "cyc ")
@@ -3560,6 +4028,7 @@ fun run(st, argc):
    ps(st, 54, alloc(65536))
    ps(st, 55, alloc(8016 * 8))
    ps(st, 61, alloc(2100000))
+   ps(st, 64, alloc(4016 * 8))
    ps(st, 32, 1)
    ps(st, 33, 0)
    lex(st)

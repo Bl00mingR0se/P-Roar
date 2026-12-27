@@ -6,14 +6,17 @@ usage: check_cpp.py CONVERTER INQC [--random N]
   INQC       a command that compiles: INQC SRC.inq OUT
 PROAR_EMU (optional) runs ARM64 binaries, e.g. "qemu-aarch64 -L sysroot".
 
-Each program is built twice, with g++ -fno-exceptions -fno-rtti -fwrapv and
+Each program is built twice, with g++ -fno-exceptions -fno-rtti -fwrapv
+-ffp-contract=off -fno-strict-aliasing and
 through the converter plus Inquisition. -funsigned-char gives every host the
 ARM64 rule for plain char, which is what the converter targets. Both must start and give the same
 output and exit code.
 """
+import decimal
 import os
 import random
 import shlex
+import struct
 import subprocess
 import sys
 import tempfile
@@ -62,7 +65,8 @@ def convert(name, code):
 def both(name, code):
     src, out, r = convert(name, code)
     host = os.path.join(WORK, name + ".host")
-    g = run(["g++", "-std=c++20", "-fno-exceptions", "-fno-rtti", "-fwrapv", "-funsigned-char", "-w", "-o", host, src])
+    g = run(["g++", "-std=c++20", "-fno-exceptions", "-fno-rtti", "-fwrapv", "-funsigned-char", "-ffp-contract=off",
+             "-fno-strict-aliasing", "-w", "-o", host, src])
     if g.returncode:
         return fail(name, "the test program does not compile with g++:\n" + g.stderr.decode()[:600])
     ref = run([host])
@@ -340,6 +344,31 @@ int main() {
     return 0;
 }
 """,
+    "floats": """
+void bd(double d) { show(*reinterpret_cast<unsigned long*>(&d)); }
+void bf(float f) { show(*reinterpret_cast<unsigned*>(&f)); }
+double gd = 1.0 / 3.0;
+const float PI = 3.14159265f;
+float arr[3] = {1, 2.5f};
+int main() {
+    bd(0.1); bd(1e300); bd(4.9e-324); bd(2.2250738585072011e-308); bd(.5); bd(3.); bd(123456789012345678901234567890.0);
+    bf(0.1f); bf(16777217.0f); bf(1.00000005960464477539f); bf(1.4e-45f); bf(3.4028235e38f);
+    bd(gd); bf(PI); bf(arr[0] + arr[1] + arr[2]);
+    double x = 2; x += 3; x *= 1.5f; x++; --x; x /= 7; bd(x); bd(-x); show(x < 1.0); show(x >= 1); show(x != x);
+    float y = static_cast<float>(x) * 3; bf(y); bf(-y); show(static_cast<int>(y * 1000)); show(!y);
+    unsigned long big = 18446744073709551615UL; bd(big); bf(big); big = 9223372036854775809UL; bd(static_cast<double>(big));
+    double h = 1.5e19; show(static_cast<unsigned long>(h)); int n = -7; bd(n); unsigned u = 4000000000u; bd(u); bf(u);
+    double z = 0.0; double nan = z / z; show(nan == nan); show(nan != nan); show(nan < 1); show(nan >= 1);
+    if (nan < 1) show(1); else show(2);
+    if (!(nan < 1)) show(3);
+    int k = 0; while (!(k >= 2.5)) k++; show(k);
+    auto q = 7 / 2.0; bd(q); show(sizeof(float) * 10 + sizeof q);
+    double *p = &x; *p += 1; bd(x);
+    bd(n > 0 ? 1 : 2.5);
+    int m = 10; m += 2.9; show(m); m *= 0.5; show(m);
+    return 0;
+}
+""",
     "globals": """
 namespace cfg { int width = 5; int cells[4][5]; long grand; }
 int fib_memo[64];
@@ -428,7 +457,18 @@ REFUSED = {
     "range_for": "int main() { int a[2] = {}; for (int v : a) {} return 0; }\n",
     "members": "int main() { int x = 0; return x.y; }\n",
     "template": "template <class T> T f(T x) { return x; }\nint main() { return 0; }\n",
-    "float": "int main() { double d = 1.5; return 0; }\n",
+    "long_double": "int main() { long double d = 1; return 0; }\n",
+    "long_double_literal": "int main() { double d = 1.5L; return 0; }\n",
+    "hex_float": "int main() { double d = 0x1.8p3; return 0; }\n",
+    "float_remainder": "int main() { double d = 1.5; d = d % 2; return 0; }\n",
+    "float_shift": "int main() { float f = 1; int x = 1 << f; return 0; }\n",
+    "float_not": "int main() { double d = 1; int x = ~d; return 0; }\n",
+    "float_switch": "int main() { double d = 1; switch (d) { case 1: break; } return 0; }\n",
+    "float_index": "int main() { int a[3] = {}; return a[1.0]; }\n",
+    "float_size": "int main() { int a[2.5]; return 0; }\n",
+    "float_address": "int main() { double d = 1; int *p = reinterpret_cast<int *>(d); return 0; }\n",
+    "float_range": "int main() { double d = 1e400; return 0; }\n",
+    "float_range_small_type": "int main() { float f = 1e39f; return 0; }\n",
     "overload": "int f(int x) { return x; }\nint f(long x) { return 1; }\nint main() { return 0; }\n",
     "throw": "int main() { throw 1; }\n",
     "stl": "int main() { std::vector<int> v; return 0; }\n",
@@ -675,6 +715,144 @@ def memory_program(seed):
     return HEAD + PRINT + "\n".join(code) + "\n"
 
 
+# floating point: results are printed as bit patterns, so one wrong bit shows.
+# Which NaN comes out differs between processors, so every NaN prints alike.
+FLOATS = """void bd(double d) { if (d != d) { show(77); return; } show(*reinterpret_cast<long *>(&d)); }
+void bf(float f) { if (f != f) { show(78); return; } show(*reinterpret_cast<unsigned *>(&f)); }
+long sl(double d) { if (!(d > -1e18 && d < 1e18)) return 7; return static_cast<long>(d); }
+int si(double d) { if (!(d > -2e9 && d < 2e9)) return 7; return static_cast<int>(d); }
+unsigned su(double d) { if (!(d > -0.9 && d < 4e9)) return 7; return static_cast<unsigned>(d); }
+unsigned long sul(double d) { if (!(d > -0.9 && d < 1.8e19)) return 7; return static_cast<unsigned long>(d); }
+"""
+FLOAT_TYPES = ["float", "double"]
+WHOLE_TYPES = ["int", "long", "unsigned", "unsigned long", "int8_t", "uint16_t", "char", "bool"]
+
+
+def float_literal(r):
+    k = r.random()
+    if k < 0.3:
+        return r.choice(["0.0", "1.0", "0.5f", "2.0f", ".1", ".1f", "3.", "100.0", "1e10", "1e-10", "1e38f", "1e308",
+                         "4.9e-324", "1.4e-45f", "2.2250738585072014e-308", "1.17549435e-38f", "16777217.0f",
+                         "9007199254740993.0", "4294967295.0", "9223372036854775808.0", "0.1", "1'000.5"])
+    digits = "".join(r.choice("0123456789") for _ in range(r.randrange(1, 25)))
+    cut = r.randrange(0, len(digits) + 1)
+    text = (digits[:cut] or "0") + "." + digits[cut:]
+    single = r.random() < 0.4
+    if r.random() < 0.5:
+        text += f"e{r.randrange(-30, 12) if single else r.randrange(-330, 280)}"
+    return text + ("f" if single else "")
+
+
+def float_expr(r, names, depth):
+    if depth <= 0 or r.random() < 0.25:
+        k = r.random()
+        if names and k < 0.65:
+            return r.choice(names)
+        if k < 0.85:
+            return float_literal(r)
+        return str(r.choice([0, 1, 2, 3, 7, 100, 16777217, 4294967295, -1, -9]))
+    k = r.random()
+    if k < 0.08:
+        return f"(-({float_expr(r, names, depth - 1)}))"
+    if k < 0.18:
+        return f"static_cast<{r.choice(FLOAT_TYPES)}>({float_expr(r, names, depth - 1)})"
+    if k < 0.28:
+        return f"{r.choice(['sl', 'si', 'su', 'sul'])}({float_expr(r, names, depth - 1)})"
+    if k < 0.34:
+        return f"(({float_expr(r, names, depth - 1)}) ? ({float_expr(r, names, depth - 1)}) : ({float_expr(r, names, depth - 1)}))"
+    a, b = float_expr(r, names, depth - 1), float_expr(r, names, depth - 1)
+    op = r.choice(["+", "-", "*", "/", "+", "*", "==", "!=", "<", ">", "<=", ">=", "&&", "||"])
+    if op == "/":
+        # a whole number over zero is undefined; over a float zero it is not
+        return f"(static_cast<double>({a}) / ({b}))"
+    return f"(({a}) {op} ({b}))"
+
+
+def float_program(seed):
+    r = random.Random(seed)
+    code = ["double gd[4] = {1.5, -0.0, 1e300};", "float gf[5] = {0.1f, 3, -2.5f};", "const double CD = 1.0 / 3.0;",
+            "const float CF = 10 / 4.0f;",
+            "double mix(double a, float b, int c, unsigned long d) { return a * b + c - d; }",
+            "float half(float &x) { x /= 2; return x; }"]
+    names = ["CD", "CF", "gd[0]", "gd[1]", "gd[2]", "gd[3]", "gf[0]", "gf[1]", "gf[2]", "gf[4]"]
+    body, floats, wholes = [], [], []
+    for v in range(r.randrange(3, 8)):
+        t = r.choice(FLOAT_TYPES + FLOAT_TYPES + WHOLE_TYPES)
+        n = f"v{v}"
+        value = float_expr(r, names, 2)
+        if t not in FLOAT_TYPES:
+            if t != "bool":
+                value = f"{r.choice(['si', 'sl'])}({value})"
+            wholes.append(n)
+        else:
+            floats.append((n, t))
+        body.append(f"    {t} {n} = {value};")
+        names.append(n)
+    if not floats:
+        body.append("    double w = 2.5;")
+        floats.append(("w", "double"))
+        names.append("w")
+
+    def show_one(n, t):
+        return f"b{t[0]}({n});"
+
+    for _ in range(r.randrange(4, 16)):
+        k = r.random()
+        n, t = r.choice(floats)
+        if k < 0.35:
+            body.append(f"    {n} {r.choice(['=', '+=', '-=', '*=', '/='])} {float_expr(r, names, 3)}; {show_one(n, t)}")
+        elif k < 0.45:
+            body.append(f"    {show_one(n + r.choice(['++', '--']), t)} {show_one(n, t)}")
+        elif k < 0.55:
+            body.append(f"    {show_one(r.choice(['++', '--']) + n, t)}")
+        elif k < 0.65 and wholes:
+            w = r.choice(wholes)
+            body.append(f"    {w} {r.choice(['=', '+=', '-=', '*='])} {r.choice(['si', 'sl'])}({float_expr(r, names, 2)}); show({w});")
+        elif k < 0.75:
+            body.append(f"    if ({float_expr(r, names, 2)} {r.choice(['<', '>', '<=', '>=', '==', '!='])} {float_expr(r, names, 2)}) show(1); else show(0);")
+        elif k < 0.8:
+            body.append(f"    {{ int i = 0; while (i < 6 && !({n} {r.choice(['<', '>='])} {float_literal(r)})) {{ i++; {n} += {float_literal(r)}; }} show(i); }}")
+        elif k < 0.85:
+            body.append(f"    {{ double m = mix({float_expr(r, names, 2)}, {float_expr(r, names, 2)}, si({float_expr(r, names, 1)}), sul({float_expr(r, names, 1)})); bd(m); }}")
+        elif k < 0.9:
+            body.append(f"    {{ float x = {float_expr(r, names, 2)}; bf(half(x)); bf(x); float *p = &x; *p += {float_expr(r, names, 1)}; bf(x); }}")
+        else:
+            slot = r.choice(["gd[0]", "gd[1]", "gd[3]", "gf[1]", "gf[3]"])
+            body.append(f"    {slot} {r.choice(['=', '+=', '*='])} {float_expr(r, names, 2)}; {show_one(slot, 'double' if slot[1] == 'd' else 'float')}")
+    for n, t in floats:
+        body.append("    " + show_one(n, t))
+    for n in wholes:
+        body.append(f"    show({n});")
+    code += ["int main() {"] + body + [f"    return {r.randrange(200)};", "}"]
+    return HEAD + PRINT + FLOATS + "\n".join(code) + "\n"
+
+
+def literal_program(seed):
+    """Literals at and beside the points where rounding turns."""
+    r = random.Random(seed)
+    decimal.getcontext().prec = 1200
+    body = []
+    for _ in range(60):
+        single = r.random() < 0.5
+        if single:
+            word = r.randrange(0, 0x7F7FFFFF) if r.random() < 0.8 else r.randrange(0, 0x01000000)
+            a, b = (struct.unpack("<f", struct.pack("<I", w))[0] for w in (word, word + 1))
+        else:
+            word = r.randrange(0, 0x7FEFFFFFFFFFFFFF) if r.random() < 0.8 else r.randrange(0, 0x0020000000000000)
+            a, b = (struct.unpack("<d", struct.pack("<Q", w))[0] for w in (word, word + 1))
+        mid = (decimal.Decimal(a) + decimal.Decimal(b)) / 2
+        digits, exponent = mid.as_tuple().digits, mid.as_tuple().exponent
+        number = int("".join(map(str, digits)))
+        number, exponent = number * 100000 + r.choice([0, 0, 1, -1]), exponent - 5
+        if r.random() < 0.25:
+            text = str(number)
+            keep = r.randrange(1, 22)
+            number, exponent = int(text[:keep]), exponent + max(0, len(text) - keep)
+        text = f"{number}.e{exponent}" if r.random() < 0.3 else f"{number}e{exponent}"
+        body.append(f"    b{'f' if single else 'd'}({text}{'f' if single else ''});")
+    return HEAD + PRINT + FLOATS + "int main() {\n" + "\n".join(body) + "\n    return 0;\n}\n"
+
+
 def main():
     for name, code in HAND.items():
         both(name, HEAD + PRINT + code)
@@ -686,7 +864,11 @@ def main():
         both(f"random{seed}", program(seed))
     for seed in range(1, RANDOM + 1):
         both(f"memory{seed}", memory_program(seed))
-    print(f"CPP {'OK' if BAD == 0 else 'FAILED'} bad={BAD} ({len(HAND)} hand-written, {len(REFUSED)} refused, {RANDOM}+{RANDOM} random)")
+    for seed in range(1, RANDOM + 1):
+        both(f"float{seed}", float_program(seed))
+    for seed in range(1, RANDOM // 10 + 2):
+        both(f"literal{seed}", literal_program(seed))
+    print(f"CPP {'OK' if BAD == 0 else 'FAILED'} bad={BAD} ({len(HAND)} hand-written, {len(REFUSED)} refused, {RANDOM}+{RANDOM}+{RANDOM} random and {RANDOM // 10 + 1} literal)")
     sys.exit(1 if BAD else 0)
 
 

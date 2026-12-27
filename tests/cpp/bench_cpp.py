@@ -48,8 +48,8 @@ def bench(name, work):
     shutil.copy(src, os.path.join(work, name + ".cpp"))
     builds = {
         "inq": [EMU + [CONV, name + ".cpp", name + ".inq"], INQC + [name + ".inq", name + ".inqbin"]],
-        "O0": [CXX + ["-O0", "-fno-exceptions", "-fno-rtti", "-fwrapv", "-funsigned-char", "-o", name + ".O0", name + ".cpp"]],
-        "O2": [CXX + ["-O2", "-fno-exceptions", "-fno-rtti", "-fwrapv", "-funsigned-char", "-o", name + ".O2", name + ".cpp"]],
+        "O0": [CXX + ["-O0", "-fno-exceptions", "-fno-rtti", "-fwrapv", "-funsigned-char", "-ffp-contract=off", "-o", name + ".O0", name + ".cpp"]],
+        "O2": [CXX + ["-O2", "-fno-exceptions", "-fno-rtti", "-fwrapv", "-funsigned-char", "-ffp-contract=off", "-o", name + ".O2", name + ".cpp"]],
     }
     exe = {"inq": name + ".inqbin", "O0": name + ".O0", "O2": name + ".O2"}
     row, outputs = {}, {}
