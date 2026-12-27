@@ -321,8 +321,13 @@ def t_errors():
     if rc != 0:
         open(d + "/a32.o", "wb").write(b"\x7fELF\x01\x01\x01" + b"\0" * 80)
     expect_fail("32-bit object refused", d, ["-o", "out", "a32.o"], "32-bit objects are not supported")
-    rc, out = run(["gcc", "-c", "a.c", "-o", "x86.o"], d)
-    assert rc == 0, out
+    # an object for x86-64 on any host: a real object with only e_machine (offset 18) changed.
+    # The host's own gcc makes AArch64 objects on an ARM machine.
+    gcc(d, "a.c", "x86.o")
+    obj = bytearray(open(d + "/x86.o", "rb").read())
+    assert struct.unpack_from("<H", obj, 18)[0] == 183, "not an AArch64 object to begin with"
+    struct.pack_into("<H", obj, 18, 62)          # EM_X86_64
+    open(d + "/x86.o", "wb").write(obj)
     expect_fail("x86 object refused", d, ["-o", "out", "x86.o"], "not an AArch64 object")
     open(d + "/junk.o", "wb").write(b"hello world, this is not an object file at all........................")
     expect_fail("junk input refused", d, ["-o", "out", "junk.o"], "not an ELF file")
