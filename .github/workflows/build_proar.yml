@@ -377,6 +377,29 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q ninja-build
           python3 tests/cc1/pmanifest_test.py
+      # ---- memory overruns: the same tests with locked pages around every buffer ----
+      - name: Repeat with guard pages (reads or writes outside a buffer crash)
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -q ninja-build
+          for mode in end start; do
+            g="out/guard-$mode"
+            mkdir -p "$g"
+            cp -r out/cc1/. "$g/"
+            for spec in proar_cc1: proar_psembly: proar_plinker:alloc proar_pmanifest:alloc proar_ninja:; do
+              t="${spec%:*}"; a="${spec#*:}"
+              python3 tests/guard_pages.py "tools/$t.inq" "$g/$t.guard.inq" "$mode" $a
+              (cd inq-new && cp "../$g/$t.guard.inq" in.inq && rm -f tok.tmp ir.tmp out.elf && ./inq_driver && cp out.elf "../$g/$t")
+              chmod +x "$g/$t"
+            done
+            for f in psembly/*.s; do "$g/proar_psembly" -o "$g/psembly/$(basename "$f" .s).o" "$f"; done
+            export PROAR_BUILD="$PWD/$g"
+            python3 tests/cc1/cc1_test.py
+            python3 tests/cc1/fp_test.py --seeds 2
+            python3 tests/cc1/plinker_test.py
+            python3 tests/cc1/pmanifest_test.py
+            unset PROAR_BUILD
+          done
       # ---- Soong + Ninja: build a project and compare its programs with gcc ----
       - name: Build a project with proar_soong and proar_ninja
         run: |

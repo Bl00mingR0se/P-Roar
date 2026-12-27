@@ -121,6 +121,20 @@ for f in ("pfp_double", "pfp_float", "pfp_convert", "pfp_varargs"):
         names.append(sorted(out.split("\n")))
     check("psembly " + f, len(one_text) > 0 and one_text == two_text and names[0] == names[1],
           f"text {len(one_text)}/{len(two_text)} symbols {set(names[0]) ^ set(names[1])}")
+# the first line decides where the reader first looks: it must not look before the file
+for name, source in (("empty file", ""), ("blank first line", "\n  ret\n"), ("comment first line", "// c\n  ret\n"),
+                     ("spaces only", "   \n"), ("no final newline", ".text\n  ret")):
+    with open(work + "/edge.s", "w") as h:
+        h.write(source)
+    a = run([*EMU, ASM, "-o", "edge.our.o", "edge.s"])
+    b = run([PRE + "as", "-o", "edge.gas.o", "edge.s"])
+    for who in ("our", "gas"):
+        run([PRE + "objcopy", "-O", "binary", "--only-section=.text", f"edge.{who}.o", f"edge.{who}.bin"])
+    same = a[0] == 0 and b[0] == 0
+    if same:
+        with open(work + "/edge.our.bin", "rb") as x, open(work + "/edge.gas.bin", "rb") as y:
+            same = x.read() == y.read()
+    check("psembly " + name, same, f"rc={a[0]} {(a[1] + a[2]).decode(errors='replace')}")
 for name, message, line, flags in (("unknown instruction", "instruction is not supported", "  madd x0, x1, x2, x3", []),
                                    ("float in a kernel object", "general-regs-only", "  fadd d0, d0, d1", ["--general-regs-only"])):
     open(work + "/bad.s", "w").write(".text\n" + line + "\n")

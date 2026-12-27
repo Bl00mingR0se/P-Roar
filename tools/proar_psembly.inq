@@ -76,6 +76,28 @@ fun is_word(p, n, s):
 fun is_space(c):
    return (c == 32) | (c == 9) | (c == 13)
 
+# these read p only when n > 0 (& and | always evaluate both sides, so the
+# range test cannot share a condition with the load)
+fun first_is_space(p, n):
+   if n > 0:
+      return is_space(load8(p))
+   return 0
+
+fun last_is_space(p, n):
+   if n > 0:
+      return is_space(load8(p + n - 1))
+   return 0
+
+fun first_is(p, n, c):
+   if n > 0:
+      return load8(p) == c
+   return 0
+
+fun last_is(p, n, c):
+   if n > 0:
+      return load8(p + n - 1) == c
+   return 0
+
 fun is_name_char(c):
    if (c >= 97) & (c <= 122):
       return 1
@@ -184,7 +206,7 @@ fun num(r):
 # "#N" or "N"
 fun imm_of(st, p, n):
    i = 0
-   if (n > 0) & (load8(p) == 35):
+   if first_is(p, n, 35):
       i = 1
    if i >= n:
       fail(st, "expected a number")
@@ -293,15 +315,18 @@ fun enc_mem(st, kind):
    t = reg_in(st, 0, 1, 2)
    p = op_at(st, 1)
    n = op_len(st, 1)
-   if (n < 4) | (load8(p) != 91) | (load8(p + n - 1) != 93):
+   ok = 0
+   if n >= 4:
+      ok = first_is(p, n, 91) & last_is(p, n, 93)
+   if ok == 0:
       fail(st, "expected [register] or [register, #number]")
    p = p + 1
    n = n - 2
    i = 0
-   cyc (i < n) & (load8(p + i) != 44):
+   cyc (i < n) & (first_is(p + i, n - i, 44) == 0):
       i = i + 1
    e = i
-   cyc (e > 0) & is_space(load8(p + e - 1)):
+   cyc last_is_space(p, e):
       e = e - 1
    base = reg_of(st, p, e)
    if (base / 100) != 1:
@@ -309,7 +334,7 @@ fun enc_mem(st, kind):
    off = 0
    if i < n:
       j = i + 1
-      cyc (j < n) & is_space(load8(p + j)):
+      cyc first_is_space(p + j, n - j):
          j = j + 1
       off = imm_of(st, p + j, n - j)
    size = 8
@@ -430,7 +455,7 @@ fun encode_more(st, m, n):
 fun split_operands(st, p, n):
    store64(st + 208, 0)
    i = 0
-   cyc (i < n) & is_space(load8(p + i)):
+   cyc first_is_space(p + i, n - i):
       i = i + 1
    if i >= n:
       return 0
@@ -447,9 +472,9 @@ fun split_operands(st, p, n):
       if (c == 44) & ((depth == 0) | (i == n)):
          a = start
          b = i
-         cyc (a < b) & is_space(load8(p + a)):
+         cyc first_is_space(p + a, b - a):
             a = a + 1
-         cyc (b > a) & is_space(load8(p + b - 1)):
+         cyc last_is_space(p + a, b - a):
             b = b - 1
          k = load64(st + 208)
          if (b == a) | (k >= 8):
@@ -492,17 +517,21 @@ fun do_line(st, p, n):
       if (load8(p + i) == 47) & (load8(p + i + 1) == 47):
          n = i
       i = i + 1
-   cyc (n > 0) & is_space(load8(p + n - 1)):
+   cyc last_is_space(p, n):
       n = n - 1
-   cyc (n > 0) & is_space(load8(p)):
+   cyc first_is_space(p, n):
       p = p + 1
       n = n - 1
    if n == 0:
       return 0
    m = 0
-   cyc (m < n) & (is_space(load8(p + m)) == 0):
-      m = m + 1
-   if (m == n) & (load8(p + n - 1) == 58):
+   found = 0
+   cyc (m < n) & (found == 0):
+      if is_space(load8(p + m)):
+         found = 1
+      else:
+         m = m + 1
+   if (m == n) & last_is(p, n, 58):
       k = 0
       cyc k < n - 1:
          if is_name_char(load8(p + k)) == 0:
@@ -539,7 +568,7 @@ fun run_pass(st, pass):
    i = 0
    cyc i < size:
       e = i
-      cyc (e < size) & (load8(src + e) != 10):
+      cyc (e < size) & (first_is(src + e, size - e, 10) == 0):
          e = e + 1
       store64(st + 24, load64(st + 24) + 1)
       do_line(st, src + i, e - i)
