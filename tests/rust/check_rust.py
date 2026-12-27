@@ -23,6 +23,8 @@ EMU = shlex.split(os.environ.get("PROAR_EMU", ""))
 RANDOM = int(sys.argv[sys.argv.index("--random") + 1]) if "--random" in sys.argv else 60
 WORK = tempfile.mkdtemp()
 BAD = 0
+ENDED = {}
+LINES = []
 
 
 def fail(name, why):
@@ -45,6 +47,10 @@ def both(name, rust, want=None):
     if r.returncode:
         return fail(name, "the test program does not compile with rustc:\n" + r.stderr.decode()[:600])
     ref = run([os.path.join(WORK, name + ".host")])
+    if ref.returncode not in (0, 7, 101):
+        return fail(name, f"the rustc build did not run cleanly ({ref.returncode})")
+    ENDED[ref.returncode] = ENDED.get(ref.returncode, 0) + 1
+    LINES.append(ref.stdout.count(b"\n"))
     if want is not None and ref.returncode != want:
         return fail(name, f"rustc build ended with {ref.returncode}, the test expects {want}")
     r = run(EMU + [CONV, src, name + ".inq"])
@@ -308,6 +314,100 @@ def random_program(rng):
     return "fn main() {\n    " + "\n    ".join(body) + "\n}\n"
 
 
+
+def flow_program(rng):
+    """Random control flow: nested loops and ifs, break, continue, early
+    return, if values, && and || with side effects, calls."""
+    t = rng.choice(TYPES)
+    count = [0]
+
+    def expr(vs, depth=0):
+        k = rng.randrange(6 if depth < 2 else 2)
+        if k == 0:
+            return rng.choice(vs)
+        if k == 1:
+            return str(rng.randrange(0, 20))
+        if k == 2:
+            return f"{rng.choice(vs)}.wrapping_{rng.choice(['add', 'sub', 'mul'])}({expr(vs, depth + 1)})"
+        if k == 3:
+            return f"(if {cond(vs, depth + 1)} {{ {expr(vs, depth + 1)} }} else {{ {expr(vs, depth + 1)} }})"
+        if k == 4:
+            return f"helper({expr(vs, depth + 1)}, {expr(vs, depth + 1)})"
+        return f"({{ let q: {t} = {expr(vs, depth + 1)}; q ^ {rng.choice(vs)} }})"
+
+    def cond(vs, depth=0):
+        k = rng.randrange(5 if depth < 2 else 1)
+        if k <= 1:
+            return f"{rng.choice(vs)} % 7 {rng.choice(['<', '>', '==', '!=', '<=', '>='])} {rng.randrange(5)}"
+        if k == 2:
+            return f"({cond(vs, depth + 1)} && noisy({rng.randrange(9)}, {cond(vs, depth + 1)}))"
+        if k == 3:
+            return f"({cond(vs, depth + 1)} || noisy({rng.randrange(9)}, {cond(vs, depth + 1)}))"
+        return f"!({cond(vs, depth + 1)})"
+
+    def block(vs, depth, in_loop, pad):
+        out = []
+        for _ in range(rng.randrange(1, 4)):
+            k = rng.randrange(10)
+            count[0] += 1
+            n = count[0]
+            if k == 0 and depth < 3:
+                op = rng.choice(["..", "..="])
+                lo = rng.randrange(0, 3)
+                out.append(f"for i{n} in {lo}{op}{lo + rng.randrange(0, 4)} {{")
+                out.append(f"    let w{n}: {t} = i{n};")
+                out += block(vs + [f"w{n}"], depth + 1, True, "    ")
+                out.append("}")
+            elif k == 1 and depth < 3:
+                out.append(f"let mut c{n} = 0u32;")
+                out.append(f"while c{n} < {rng.randrange(1, 5)} {{")
+                out.append(f"    c{n} += 1;")
+                out += block(vs, depth + 1, True, "    ")
+                out.append("}")
+            elif k == 2 and depth < 3:
+                out.append(f"let mut c{n} = 0u32;")
+                out.append("loop {")
+                out.append(f"    c{n} += 1;")
+                out.append(f"    if c{n} > {rng.randrange(1, 4)} {{ break; }}")
+                out += block(vs, depth + 1, True, "    ")
+                out.append("}")
+            elif k == 3 and depth < 4:
+                out.append(f"if {cond(vs)} {{")
+                out += block(vs, depth + 1, in_loop, "    ")
+                out.append("} else {")
+                out += block(vs, depth + 1, in_loop, "    ")
+                out.append("}")
+            elif k == 4 and in_loop:
+                out.append(f"if {cond(vs)} {{ {rng.choice(['break', 'continue'])}; }}")
+            elif k == 5 and depth > 0 and rng.random() < 0.3:
+                out.append(f"if {cond(vs)} {{ return {expr(vs)}; }}")
+            elif k == 6:
+                out.append(f"{rng.choice(['a', 'b'])} ^= {expr(vs)};")
+            elif k == 7:
+                out.append(f'println!("{n} {{}} {{}}", {expr(vs)}, {cond(vs)});')
+            else:
+                out.append(f"{rng.choice(['a', 'b', 'c'])} = {expr(vs)};")
+        return [pad + line for line in out]
+
+    body = "\n".join(block(["a", "b", "c"], 0, False, "    ") + block(["a", "b", "c"], 0, False, "    "))
+    return f"""fn helper(x: {t}, y: {t}) -> {t} {{
+    if x > y {{ return x.wrapping_sub(y); }}
+    y ^ x
+}}
+fn noisy(n: u32, v: bool) -> bool {{ print!("<{{n}}>"); v }}
+fn work(mut a: {t}, mut b: {t}) -> {t} {{
+    let mut c: {t} = 1;
+{body}
+    println!("end {{a}} {{b}} {{c}}");
+    a ^ b ^ c
+}}
+fn main() {{
+    println!("{{}}", work({rng.randrange(0, 100)}, {rng.randrange(0, 100)}));
+    println!("{{}}", work({rng.randrange(0, 100)}, {rng.randrange(0, 100)}));
+}}
+"""
+
+
 for name, text in PROGRAMS.items():
     if both(name, text, 0):
         print("ok  ", name)
@@ -323,11 +423,16 @@ for name, text, needle in HALTS:
     halts("halt_" + name, text, needle)
 print(f"halts checked: {len(HALTS)}, wrong: {BAD - before}")
 good = 0
-ended = {0: 0, 101: 0}
 for seed in range(RANDOM):
     rng = random.Random(seed)
     if both(f"rand{seed}", random_program(rng)):
         good += 1
 print(f"random programs matched: {good}/{RANDOM}")
+good = 0
+for seed in range(RANDOM):
+    if both(f"flow{seed}", flow_program(random.Random(100000 + seed)), 0):
+        good += 1
+print(f"control-flow programs matched: {good}/{RANDOM}")
+print(f"exit codes seen: {dict(sorted(ENDED.items()))}, output lines compared: {sum(LINES)}")
 print("RUST OK bad=0" if BAD == 0 else f"RUST FAIL bad={BAD}  (files in {WORK})")
 sys.exit(1 if BAD else 0)
