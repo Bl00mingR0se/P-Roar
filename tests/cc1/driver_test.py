@@ -166,6 +166,16 @@ def program():
     return d
 
 
+def null_copy(path):
+    """A private copy of /dev/null, so a driver that replaces its output cannot harm the real one.
+    Only root may make device nodes; anyone else needs sudo without a password (CI runners have it).
+    With neither, this raises: the check is never skipped."""
+    if os.geteuid() == 0:
+        os.mknod(path, stat.S_IFCHR | 0o666, os.makedev(1, 3))
+    else:
+        subprocess.run(["sudo", "-n", "mknod", "-m", "666", path, "c", "1", "3"], check=True)
+
+
 def t_link():
     tmp = tempfile.mkdtemp(dir=work)
     env = dict(os.environ, TMPDIR=tmp)
@@ -205,7 +215,7 @@ def t_link():
         check(f"{flag} is refused in link mode", r[0] != 0 and needle in r[2], r)
     # a device as output must be written to, never replaced (a copy of /dev/null)
     d = program()
-    os.mknod(d + "/nul", stat.S_IFCHR | 0o666, os.makedev(1, 3))
+    null_copy(d + "/nul")
     r = run(CC + ["main.c", "lib/x.c", "more/x.c", "putc.o", "-o", "nul"], d, env=env)
     st = os.stat(d + "/nul")
     check("linking into a device keeps the device", r[0] == 0 and stat.S_ISCHR(st.st_mode)
