@@ -1,0 +1,2261 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
+# P-Roar Block Linker (pure Inquisition, aarch64 Linux syscalls, 64-bit only)
+#
+# One object at a time becomes a block: a raw .blk file (text, rodata and data
+# rooms, natural alignment only) and a small .man manifest. The link reads one
+# manifest at a time into a reused buffer, matches every male joint (relocation)
+# to a female joint (exported symbol), then streams each block from disk into the
+# image, patching only the joint slots. 16 KiB alignment is used only between the
+# permission rooms of the final image.
+#
+# usage: proar_blklink [-o out] [-s] [--block-dir dir] [--reach bytes] [@file] inputs...
+#        proar_blklink --blockify in.o -o out.blk
+#        inputs: AArch64 ELF64 .o files, or .blk files with their .man beside them
+#
+# manifest, little-endian:
+#     0 magic "PRBLK01\n"   8 abi (1 = aarch64 LP64 little-endian Linux)
+#    12 female count   16 male count   20 string table size
+#    24 four rooms (text, rodata, data, bss), 24 bytes each:
+#         0 head: offset in the .blk, the zero-size __head mark
+#         8 tail: the zero-size __tail mark
+#        16 alignment (u32)   20 permissions (u32: 5 R+X, 4 R, 6 R+W, 14 R+W no bytes)
+#   120 .blk size   128 SHA-256 of the .blk
+#   160 female records, 24 bytes: 0 name, 4 room, 8 offset in room,
+#         16 flags (1 weak, 2 function), 20 size
+#       male records, 24 bytes: 0 name (NONE = inside this block), 4 offset in the
+#         patched room, 8 addend, 16 type, 18 patched room, 19 target room,
+#         20 width, 21 flags (1 weak reference)
+#       string table, then SHA-256 of everything before it
+# rooms: 1 text, 2 rodata, 3 data, 4 bss, 0 absolute value
+#
+# st slots (8 bytes each):
+#     0 name pool   8 pool used   16 symbols (40 B)   24 symbol count   32 hash table
+#    40 hash mask   48 blocks (256 B)   56 block count   64 manifest buffer
+#    72 manifest size   80 io buffer   88 output fd   96 end of text
+#   104 veneers (32 B)   112 veneer count   120 error count   128 reported names
+#   136 reported count   144 sha state   152 scratch   160 zero buffer   168 branch reach
+#   176 strip   184 output path   192 block dir   200 inputs   208 input count
+#   216 total text size   224 entry block   232 use start stub   240 stub offset
+#   248 rodata start   256 rodata end   264 data start   272 data end   280 bss end
+#   288 main address   296 keep blocks   304 male cursor
+# block record: 0 blk path, 8 man path, 16 name, 24+8(r-1) room size,
+#   56+8(r-1) room alignment, 88+8(r-1) room address (file offset; bss: address),
+#   120 females, 128 males, 136+8(r-1) room head in .blk, 160 .blk size,
+#   168 veneer list, 176 veneer count, 184 island offset, 192 string table size
+
+fun slen(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
+
+fun eput(s):
+   return syscall(64, 2, s, slen(s))
+
+fun quit():
+   return syscall(94, 1)
+
+fun die(msg):
+   eput("proar_blklink: error: ")
+   eput(msg)
+   eput("\n")
+   return quit()
+
+fun die2(msg, a):
+   eput("proar_blklink: error: ")
+   eput(msg)
+   eput(": ")
+   eput(a)
+   eput("\n")
+   return quit()
+
+fun seq(a, b):
+   i = 0
+   cyc load8(a + i) == load8(b + i):
+      if load8(a + i) == 0:
+         return 1
+      i = i + 1
+   return 0
+
+fun ends_with(s, suf):
+   n = slen(s)
+   m = slen(suf)
+   if m > n:
+      return 0
+   return seq(s + n - m, suf)
+
+fun mcopy(d, s, n):
+   i = 0
+   cyc i + 8 <= n:
+      store64(d + i, load64(s + i))
+      i = i + 8
+   cyc i < n:
+      store8(d + i, load8(s + i))
+      i = i + 1
+   return 0
+
+fun same_bytes(a, b, n):
+   i = 0
+   cyc i < n:
+      if load8(a + i) != load8(b + i):
+         return 0
+      i = i + 1
+   return 1
+
+fun map_big(n):
+   p = syscall(222, 0, n, 3, 16418, 0 - 1, 0)
+   if (p <= 0) & (p > (0 - 4096)):
+      die("out of memory")
+   return p
+
+fun unmap(p, n):
+   return syscall(215, p, n)
+
+fun align_up(v, a):
+   return ((v + a - 1) / a) * a
+
+fun rd16(p):
+   return load8(p) + load8(p + 1) * 256
+
+fun rd32(p):
+   return load8(p) | (load8(p + 1) << 8) | (load8(p + 2) << 16) | (load8(p + 3) << 24)
+
+fun rd64(p):
+   return rd32(p) | (rd32(p + 4) << 32)
+
+fun wr16(p, v):
+   store8(p, v & 255)
+   store8(p + 1, (v >> 8) & 255)
+   return 0
+
+fun wr32(p, v):
+   store8(p, v & 255)
+   store8(p + 1, (v >> 8) & 255)
+   store8(p + 2, (v >> 16) & 255)
+   store8(p + 3, (v >> 24) & 255)
+   return 0
+
+fun wr64(p, v):
+   wr32(p, v & 4294967295)
+   wr32(p + 4, (v >> 32) & 4294967295)
+   return 0
+
+fun pread_all(fd, p, n, off):
+   done = 0
+   cyc done < n:
+      r = syscall(67, fd, p + done, n - done, off + done)
+      if r <= 0:
+         die("read failed (file shorter than its manifest says?)")
+      done = done + r
+   return 0
+
+fun pwrite_all(fd, p, n, off):
+   done = 0
+   cyc done < n:
+      w = syscall(68, fd, p + done, n - done, off + done)
+      if w <= 0:
+         die("write failed (disk full?)")
+      done = done + w
+   return 0
+
+fun write_all(fd, p, n):
+   done = 0
+   cyc done < n:
+      w = syscall(64, fd, p + done, n - done)
+      if w <= 0:
+         die("write failed (disk full?)")
+      done = done + w
+   return 0
+
+fun open_read(path):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      die2("cannot open", path)
+   return fd
+
+fun open_new(path, mode):
+   fd = syscall(56, 0 - 100, path, 577, mode)
+   if fd < 0:
+      die2("cannot create", path)
+   return fd
+
+fun file_size(fd):
+   return syscall(62, fd, 0, 2)
+
+fun pool_dup(st, s):
+   n = slen(s)
+   if load64(st + 8) + n + 1 > 536870912:
+      die("too many names")
+   p = load64(st) + load64(st + 8)
+   mcopy(p, s, n + 1)
+   store64(st + 8, load64(st + 8) + n + 1)
+   return p
+
+fun pool_join(st, a, b):
+   n = slen(a)
+   m = slen(b)
+   if load64(st + 8) + n + m + 1 > 536870912:
+      die("too many names")
+   p = load64(st) + load64(st + 8)
+   mcopy(p, a, n)
+   mcopy(p + n, b, m + 1)
+   store64(st + 8, load64(st + 8) + n + m + 1)
+   return p
+
+# decimal digits of a non-negative number into buf; returns the length
+fun num_into(buf, v):
+   n = 1
+   t = v
+   cyc t >= 10:
+      t = t / 10
+      n = n + 1
+   i = n - 1
+   cyc i >= 0:
+      store8(buf + i, 48 + v % 10)
+      v = v / 10
+      i = i - 1
+   store8(buf + n, 0)
+   return n
+
+# ---------------------------------------------------------------- SHA-256
+# s: 0..56 state, 64 bytes buffered at 160, 128 fill, 136 total, 256 schedule, 768 constants
+fun sha_constants(k):
+   store64(k + 0, 1116352408)
+   store64(k + 8, 1899447441)
+   store64(k + 16, 3049323471)
+   store64(k + 24, 3921009573)
+   store64(k + 32, 961987163)
+   store64(k + 40, 1508970993)
+   store64(k + 48, 2453635748)
+   store64(k + 56, 2870763221)
+   store64(k + 64, 3624381080)
+   store64(k + 72, 310598401)
+   store64(k + 80, 607225278)
+   store64(k + 88, 1426881987)
+   store64(k + 96, 1925078388)
+   store64(k + 104, 2162078206)
+   store64(k + 112, 2614888103)
+   store64(k + 120, 3248222580)
+   store64(k + 128, 3835390401)
+   store64(k + 136, 4022224774)
+   store64(k + 144, 264347078)
+   store64(k + 152, 604807628)
+   store64(k + 160, 770255983)
+   store64(k + 168, 1249150122)
+   store64(k + 176, 1555081692)
+   store64(k + 184, 1996064986)
+   store64(k + 192, 2554220882)
+   store64(k + 200, 2821834349)
+   store64(k + 208, 2952996808)
+   store64(k + 216, 3210313671)
+   store64(k + 224, 3336571891)
+   store64(k + 232, 3584528711)
+   store64(k + 240, 113926993)
+   store64(k + 248, 338241895)
+   store64(k + 256, 666307205)
+   store64(k + 264, 773529912)
+   store64(k + 272, 1294757372)
+   store64(k + 280, 1396182291)
+   store64(k + 288, 1695183700)
+   store64(k + 296, 1986661051)
+   store64(k + 304, 2177026350)
+   store64(k + 312, 2456956037)
+   store64(k + 320, 2730485921)
+   store64(k + 328, 2820302411)
+   store64(k + 336, 3259730800)
+   store64(k + 344, 3345764771)
+   store64(k + 352, 3516065817)
+   store64(k + 360, 3600352804)
+   store64(k + 368, 4094571909)
+   store64(k + 376, 275423344)
+   store64(k + 384, 430227734)
+   store64(k + 392, 506948616)
+   store64(k + 400, 659060556)
+   store64(k + 408, 883997877)
+   store64(k + 416, 958139571)
+   store64(k + 424, 1322822218)
+   store64(k + 432, 1537002063)
+   store64(k + 440, 1747873779)
+   store64(k + 448, 1955562222)
+   store64(k + 456, 2024104815)
+   store64(k + 464, 2227730452)
+   store64(k + 472, 2361852424)
+   store64(k + 480, 2428436474)
+   store64(k + 488, 2756734187)
+   store64(k + 496, 3204031479)
+   store64(k + 504, 3329325298)
+   return 0
+
+fun sha_init(s):
+   store64(s, 1779033703)
+   store64(s + 8, 3144134277)
+   store64(s + 16, 1013904242)
+   store64(s + 24, 2773480762)
+   store64(s + 32, 1359893119)
+   store64(s + 40, 2600822924)
+   store64(s + 48, 528734635)
+   store64(s + 56, 1541459225)
+   store64(s + 128, 0)
+   store64(s + 136, 0)
+   return 0
+
+fun sha_schedule(w, p):
+   i = 0
+   cyc i < 16:
+      q = p + i * 4
+      store64(w + i * 8, (load8(q) << 24) | (load8(q + 1) << 16) | (load8(q + 2) << 8) | load8(q + 3))
+      i = i + 1
+   wp = w + 128
+   stop_at = w + 512
+   cyc wp < stop_at:
+      x = load64(wp - 120)
+      y = load64(wp - 16)
+      u = x | (x << 32)
+      v = y | (y << 32)
+      store64(wp, (load64(wp - 128) + ((u >> 7) ^ (u >> 18) ^ (x >> 3)) + load64(wp - 56) + ((v >> 17) ^ (v >> 19) ^ (y >> 10))) & 4294967295)
+      wp = wp + 8
+   return 0
+
+# eight rounds per turn, renaming the working variables instead of moving them
+fun sha_compress(s, p):
+   w = s + 256
+   sha_schedule(w, p)
+   a = load64(s)
+   b = load64(s + 8)
+   c = load64(s + 16)
+   d = load64(s + 24)
+   e = load64(s + 32)
+   f = load64(s + 40)
+   g = load64(s + 48)
+   h = load64(s + 56)
+   kp = s + 768
+   wp = w
+   end_at = w + 512
+   cyc wp < end_at:
+      x = e | (e << 32)
+      t = h + ((x >> 6) ^ (x >> 11) ^ (x >> 25)) + (g ^ (e & (f ^ g))) + load64(kp) + load64(wp)
+      d = (d + t) & 4294967295
+      x = a | (a << 32)
+      h = (t + ((x >> 2) ^ (x >> 13) ^ (x >> 22)) + ((a & b) ^ (c & (a ^ b)))) & 4294967295
+      x = d | (d << 32)
+      t = g + ((x >> 6) ^ (x >> 11) ^ (x >> 25)) + (f ^ (d & (e ^ f))) + load64(kp + 8) + load64(wp + 8)
+      c = (c + t) & 4294967295
+      x = h | (h << 32)
+      g = (t + ((x >> 2) ^ (x >> 13) ^ (x >> 22)) + ((h & a) ^ (b & (h ^ a)))) & 4294967295
+      x = c | (c << 32)
+      t = f + ((x >> 6) ^ (x >> 11) ^ (x >> 25)) + (e ^ (c & (d ^ e))) + load64(kp + 16) + load64(wp + 16)
+      b = (b + t) & 4294967295
+      x = g | (g << 32)
+      f = (t + ((x >> 2) ^ (x >> 13) ^ (x >> 22)) + ((g & h) ^ (a & (g ^ h)))) & 4294967295
+      x = b | (b << 32)
+      t = e + ((x >> 6) ^ (x >> 11) ^ (x >> 25)) + (d ^ (b & (c ^ d))) + load64(kp + 24) + load64(wp + 24)
+      a = (a + t) & 4294967295
+      x = f | (f << 32)
+      e = (t + ((x >> 2) ^ (x >> 13) ^ (x >> 22)) + ((f & g) ^ (h & (f ^ g)))) & 4294967295
+      x = a | (a << 32)
+      t = d + ((x >> 6) ^ (x >> 11) ^ (x >> 25)) + (c ^ (a & (b ^ c))) + load64(kp + 32) + load64(wp + 32)
+      h = (h + t) & 4294967295
+      x = e | (e << 32)
+      d = (t + ((x >> 2) ^ (x >> 13) ^ (x >> 22)) + ((e & f) ^ (g & (e ^ f)))) & 4294967295
+      x = h | (h << 32)
+      t = c + ((x >> 6) ^ (x >> 11) ^ (x >> 25)) + (b ^ (h & (a ^ b))) + load64(kp + 40) + load64(wp + 40)
+      g = (g + t) & 4294967295
+      x = d | (d << 32)
+      c = (t + ((x >> 2) ^ (x >> 13) ^ (x >> 22)) + ((d & e) ^ (f & (d ^ e)))) & 4294967295
+      x = g | (g << 32)
+      t = b + ((x >> 6) ^ (x >> 11) ^ (x >> 25)) + (a ^ (g & (h ^ a))) + load64(kp + 48) + load64(wp + 48)
+      f = (f + t) & 4294967295
+      x = c | (c << 32)
+      b = (t + ((x >> 2) ^ (x >> 13) ^ (x >> 22)) + ((c & d) ^ (e & (c ^ d)))) & 4294967295
+      x = f | (f << 32)
+      t = a + ((x >> 6) ^ (x >> 11) ^ (x >> 25)) + (h ^ (f & (g ^ h))) + load64(kp + 56) + load64(wp + 56)
+      e = (e + t) & 4294967295
+      x = b | (b << 32)
+      a = (t + ((x >> 2) ^ (x >> 13) ^ (x >> 22)) + ((b & c) ^ (d & (b ^ c)))) & 4294967295
+      kp = kp + 64
+      wp = wp + 64
+   store64(s, (load64(s) + a) & 4294967295)
+   store64(s + 8, (load64(s + 8) + b) & 4294967295)
+   store64(s + 16, (load64(s + 16) + c) & 4294967295)
+   store64(s + 24, (load64(s + 24) + d) & 4294967295)
+   store64(s + 32, (load64(s + 32) + e) & 4294967295)
+   store64(s + 40, (load64(s + 40) + f) & 4294967295)
+   store64(s + 48, (load64(s + 48) + g) & 4294967295)
+   store64(s + 56, (load64(s + 56) + h) & 4294967295)
+   return 0
+
+fun sha_update(s, p, n):
+   store64(s + 136, load64(s + 136) + n)
+   fill = load64(s + 128)
+   if fill > 0:
+      take = 64 - fill
+      if take > n:
+         take = n
+      mcopy(s + 160 + fill, p, take)
+      fill = fill + take
+      p = p + take
+      n = n - take
+      if fill == 64:
+         sha_compress(s, s + 160)
+         fill = 0
+   cyc n >= 64:
+      sha_compress(s, p)
+      p = p + 64
+      n = n - 64
+   if n > 0:
+      mcopy(s + 160, p, n)
+      fill = n
+   store64(s + 128, fill)
+   return 0
+
+fun sha_final(s, out):
+   total = load64(s + 136)
+   fill = load64(s + 128)
+   store8(s + 160 + fill, 128)
+   fill = fill + 1
+   if fill > 56:
+      cyc fill < 64:
+         store8(s + 160 + fill, 0)
+         fill = fill + 1
+      sha_compress(s, s + 160)
+      fill = 0
+   cyc fill < 56:
+      store8(s + 160 + fill, 0)
+      fill = fill + 1
+   bits = total * 8
+   i = 0
+   cyc i < 8:
+      store8(s + 160 + 56 + i, (bits >> (56 - 8 * i)) & 255)
+      i = i + 1
+   sha_compress(s, s + 160)
+   i = 0
+   cyc i < 32:
+      v = load64(s + (i / 4) * 8)
+      store8(out + i, (v >> (24 - 8 * (i % 4))) & 255)
+      i = i + 1
+   return 0
+
+# ---------------------------------------------------------------- joints
+# bytes patched by a relocation type, 0 if the type is not supported
+fun reloc_width(t):
+   if (t == 257) | (t == 260):
+      return 8
+   if (t == 258) | (t == 261) | ((t >= 273) & (t <= 280)) | ((t >= 282) & (t <= 286)) | (t == 299) | (t == 311) | (t == 312):
+      return 4
+   return 0
+
+fun set_imm12(p, v):
+   return wr32(p, (rd32(p) & 4290774015) | (v << 10))
+
+# patch at p for target value sa (S+A) and place address at; 0 ok, 2 out of range or misaligned
+fun reloc_a64(p, type, sa, at):
+   if type == 257:
+      return wr64(p, sa)
+   if type == 260:
+      return wr64(p, sa - at)
+   if type == 258:
+      if (sa < 0) | (sa > 4294967295):
+         return 2
+      return wr32(p, sa)
+   if type == 261:
+      v = sa - at
+      if (v < (0 - 2147483648)) | (v > 2147483647):
+         return 2
+      return wr32(p, v)
+   if (type == 275) | (type == 276) | (type == 311):
+      # GOT loads are relaxed to direct addresses (static link, no GOT needed)
+      d = (sa & (0 - 4096)) - (at & (0 - 4096))
+      if (d < (0 - 4294967296)) | (d >= 4294967296):
+         return 2
+      imm = (d >> 12) & 2097151
+      return wr32(p, (rd32(p) & 2667577375) | ((imm & 3) << 29) | ((imm >> 2) << 5))
+   return reloc_a64_short(p, type, sa, at)
+
+fun reloc_a64_short(p, type, sa, at):
+   v = sa - at
+   if (type == 282) | (type == 283):
+      if (v < (0 - 134217728)) | (v >= 134217728) | ((v & 3) != 0):
+         return 2
+      return wr32(p, (rd32(p) & 4227858432) | ((v >> 2) & 67108863))
+   if type == 274:
+      if (v < (0 - 1048576)) | (v >= 1048576):
+         return 2
+      return wr32(p, (rd32(p) & 2667577375) | ((v & 3) << 29) | (((v >> 2) & 524287) << 5))
+   if (type == 280) | (type == 273):
+      if (v < (0 - 1048576)) | (v >= 1048576) | ((v & 3) != 0):
+         return 2
+      return wr32(p, (rd32(p) & 4278190111) | (((v >> 2) & 524287) << 5))
+   if type == 279:
+      if (v < (0 - 32768)) | (v >= 32768) | ((v & 3) != 0):
+         return 2
+      return wr32(p, (rd32(p) & 4294443039) | (((v >> 2) & 16383) << 5))
+   return reloc_a64_lo12(p, type, sa)
+
+fun reloc_a64_lo12(p, type, sa):
+   if type == 312:
+      insn = rd32(p)
+      if insn != 0:
+         if (insn & 4290772992) != 4181721088:
+            return 2
+      return wr32(p, 2432696320 | ((sa & 4095) << 10) | (insn & 1023))
+   if (type == 277) | (type == 278):
+      return set_imm12(p, sa & 4095)
+   sh = 0
+   if type == 284:
+      sh = 1
+   if type == 285:
+      sh = 2
+   if type == 286:
+      sh = 3
+   if type == 299:
+      sh = 4
+   if sh == 0:
+      return 2
+   if (sa & ((1 << sh) - 1)) != 0:
+      return 2
+   return set_imm12(p, (sa & 4095) >> sh)
+
+fun room_name(r):
+   if r == 1:
+      return "text"
+   if r == 2:
+      return "rodata"
+   if r == 3:
+      return "data"
+   return "bss"
+
+fun room_perm(r):
+   if r == 1:
+      return 5
+   if r == 2:
+      return 4
+   if r == 3:
+      return 6
+   return 14
+
+fun base_name(p):
+   i = slen(p)
+   cyc (i > 0) & (load8(p + i) != 47):
+      i = i - 1
+   if load8(p + i) == 47:
+      return p + i + 1
+   return p
+
+# ---------------------------------------------------------------- blockify
+# ob: 0 object, 8 size, 16 section headers, 24 section count, 32 section names,
+#     40 names size, 48 section map (class, base), 56 symbols, 64 symbol count,
+#     72 strings, 80 strings size, 88+8(c-1) room size, 120+8(c-1) room alignment,
+#     152+8(c-1) room head, 176 females, 184 female count, 192 males, 200 male count,
+#     208 manifest strings, 216 strings length, 224 name offset per symbol (+1),
+#     232 males already sorted, 240 last male key, 248 object path, 256 .blk size
+
+fun need(ob, off, len):
+   size = load64(ob + 8)
+   if (off < 0) | (len < 0) | (off > size):
+      die2("corrupt object", load64(ob + 248))
+   if len > size - off:
+      die2("corrupt object", load64(ob + 248))
+   return 0
+
+fun obj_open(ob, path):
+   store64(ob + 248, path)
+   fd = open_read(path)
+   size = file_size(fd)
+   if size < 64:
+      die2("not an object file", path)
+   p = syscall(222, 0, size, 1, 2, fd, 0)
+   syscall(57, fd)
+   if (p <= 0) & (p > (0 - 4096)):
+      die2("cannot map", path)
+   store64(ob, p)
+   store64(ob + 8, size)
+   if (load8(p) != 127) | (load8(p + 1) != 69) | (load8(p + 2) != 76) | (load8(p + 3) != 70):
+      die2("not an ELF file", path)
+   if load8(p + 4) != 2:
+      die2("32-bit objects are not supported (64-bit only, by design)", path)
+   if (load8(p + 5) != 1) | (rd16(p + 16) != 1):
+      die2("not a little-endian relocatable object", path)
+   if rd16(p + 18) != 183:
+      die2("not an AArch64 object", path)
+   return 0
+
+fun obj_headers(ob):
+   p = load64(ob)
+   shoff = rd64(p + 40)
+   shnum = rd16(p + 60)
+   shstr = rd16(p + 62)
+   if (shnum == 0) | (rd16(p + 58) != 64) | (shstr >= shnum):
+      die2("unsupported section header layout", load64(ob + 248))
+   need(ob, shoff, shnum * 64)
+   store64(ob + 16, p + shoff)
+   store64(ob + 24, shnum)
+   names = p + shoff + shstr * 64
+   nsize = rd64(names + 32)
+   need(ob, rd64(names + 24), nsize)
+   if nsize == 0:
+      die2("empty section name table", load64(ob + 248))
+   if load8(p + rd64(names + 24) + nsize - 1) != 0:
+      die2("unterminated section name table", load64(ob + 248))
+   store64(ob + 32, p + rd64(names + 24))
+   store64(ob + 40, nsize)
+   store64(ob + 48, map_big(shnum * 16 + 16))
+   return 0
+
+fun starts(s, pre):
+   i = 0
+   cyc load8(pre + i) != 0:
+      if load8(s + i) != load8(pre + i):
+         return 0
+      i = i + 1
+   return 1
+
+# which room a section goes to; 0 means it is not loaded
+fun section_room(ob, sh):
+   type = rd32(sh + 4)
+   flags = rd64(sh + 8)
+   if (flags & 2) == 0:
+      return 0
+   if rd32(sh) >= load64(ob + 40):
+      die2("bad section name", load64(ob + 248))
+   name = load64(ob + 32) + rd32(sh)
+   if starts(name, ".eh_frame") | starts(name, ".note"):
+      return 0
+   if (flags & 1024) != 0:
+      die2("thread-local sections are not supported", name)
+   if type == 1:
+      if (flags & 4) != 0:
+         if (flags & 1) != 0:
+            die2("writable code section is not allowed (W^X)", name)
+         return 1
+      if (flags & 1) != 0:
+         return 3
+      return 2
+   if type == 8:
+      return 4
+   if (type == 14) | (type == 15) | (type == 16):
+      die2("constructor and destructor arrays are not supported", name)
+   die2("unsupported section", name)
+   return 0
+
+fun obj_sections(ob):
+   shnum = load64(ob + 24)
+   map = load64(ob + 48)
+   c = 0
+   cyc c < 4:
+      store64(ob + 88 + c * 8, 0)
+      store64(ob + 120 + c * 8, 1)
+      c = c + 1
+   i = 0
+   cyc i < shnum:
+      sh = load64(ob + 16) + i * 64
+      cls = section_room(ob, sh)
+      store64(map + i * 16, cls)
+      if cls != 0:
+         al = rd64(sh + 48)
+         if al < 1:
+            al = 1
+         if (al > 16384) | ((al & (al - 1)) != 0):
+            die2("unsupported section alignment", load64(ob + 248))
+         size = rd64(sh + 32)
+         if (size < 0) | (size > 1073741824):
+            die2("section too large", load64(ob + 248))
+         if cls != 4:
+            need(ob, rd64(sh + 24), size)
+         base = align_up(load64(ob + 80 + cls * 8), al)
+         store64(map + i * 16 + 8, base)
+         store64(ob + 80 + cls * 8, base + size)
+         if base + size > 1073741824:
+            die2("program is larger than 1 GiB", load64(ob + 248))
+         if al > load64(ob + 112 + cls * 8):
+            store64(ob + 112 + cls * 8, al)
+      i = i + 1
+   return 0
+
+# write n zero bytes (n may exceed the zero buffer) and hash them
+fun pad_out(st, fd, n):
+   cyc n > 0:
+      k = n
+      if k > 16384:
+         k = 16384
+      write_all(fd, load64(st + 160), k)
+      sha_update(load64(st + 144), load64(st + 160), k)
+      n = n - k
+   return 0
+
+# rooms 1..3 one after another in the .blk; bss takes no bytes
+fun write_rooms(st, ob, path):
+   fd = open_new(path, 420)
+   sha_init(load64(st + 144))
+   pos = 0
+   c = 1
+   cyc c <= 3:
+      size = load64(ob + 80 + c * 8)
+      head = pos
+      if size > 0:
+         head = align_up(pos, load64(ob + 112 + c * 8))
+      pad_out(st, fd, head - pos)
+      store64(ob + 144 + c * 8, head)
+      pos = write_room(st, ob, fd, c)
+      c = c + 1
+   syscall(57, fd)
+   store64(ob + 256, pos)
+   return 0
+
+fun write_room(st, ob, fd, cls):
+   head = load64(ob + 144 + cls * 8)
+   map = load64(ob + 48)
+   done = 0
+   i = 0
+   cyc i < load64(ob + 24):
+      if load64(map + i * 16) == cls:
+         sh = load64(ob + 16) + i * 64
+         base = load64(map + i * 16 + 8)
+         size = rd64(sh + 32)
+         pad_out(st, fd, base - done)
+         write_all(fd, load64(ob) + rd64(sh + 24), size)
+         sha_update(load64(st + 144), load64(ob) + rd64(sh + 24), size)
+         done = base + size
+      i = i + 1
+   return head + done
+
+fun obj_symbols(ob):
+   store64(ob + 56, 0)
+   store64(ob + 64, 0)
+   store64(ob + 80, 0)
+   i = 0
+   cyc i < load64(ob + 24):
+      sh = load64(ob + 16) + i * 64
+      if rd32(sh + 4) == 2:
+         if load64(ob + 56) != 0:
+            die2("more than one symbol table", load64(ob + 248))
+         need(ob, rd64(sh + 24), rd64(sh + 32))
+         store64(ob + 56, load64(ob) + rd64(sh + 24))
+         store64(ob + 64, rd64(sh + 32) / 24)
+         link = rd32(sh + 40)
+         if link >= load64(ob + 24):
+            die2("bad symbol string table", load64(ob + 248))
+         strh = load64(ob + 16) + link * 64
+         need(ob, rd64(strh + 24), rd64(strh + 32))
+         store64(ob + 72, load64(ob) + rd64(strh + 24))
+         store64(ob + 80, rd64(strh + 32))
+      i = i + 1
+   if load64(ob + 80) > 0:
+      if load8(load64(ob + 72) + load64(ob + 80) - 1) != 0:
+         die2("unterminated symbol string table", load64(ob + 248))
+   return 0
+
+fun sym_name(ob, sy):
+   off = rd32(sy)
+   if off >= load64(ob + 80):
+      die2("bad symbol name", load64(ob + 248))
+   return load64(ob + 72) + off
+
+# room and offset of a defined symbol, into out and out+8
+fun sym_place(ob, sy, out):
+   shndx = rd16(sy + 6)
+   val = rd64(sy + 8)
+   if shndx == 65521:
+      store64(out, 0)
+      store64(out + 8, val)
+      return 0
+   if shndx == 65522:
+      die2("common symbols are not supported (compile with -fno-common)", sym_name(ob, sy))
+   if (shndx == 0) | (shndx >= load64(ob + 24)):
+      die2("unsupported symbol section", sym_name(ob, sy))
+   map = load64(ob + 48)
+   cls = load64(map + shndx * 16)
+   if cls == 0:
+      die2("symbol in a section that is not loaded", sym_name(ob, sy))
+   store64(out, cls)
+   store64(out + 8, load64(map + shndx * 16 + 8) + val)
+   return 0
+
+# offset of this symbol's name in the manifest strings, adding it once
+fun man_name(ob, idx):
+   cache = load64(ob + 224) + idx * 8
+   if load64(cache) != 0:
+      return load64(cache) - 1
+   name = sym_name(ob, load64(ob + 56) + idx * 24)
+   if load8(name) == 0:
+      die2("relocation against an unnamed global symbol", load64(ob + 248))
+   off = load64(ob + 216)
+   n = slen(name)
+   if off + n + 1 > 268435456:
+      die2("too many names", load64(ob + 248))
+   mcopy(load64(ob + 208) + off, name, n + 1)
+   store64(ob + 216, off + n + 1)
+   store64(cache, off + 1)
+   return off
+
+fun collect_females(st, ob):
+   n = load64(ob + 64)
+   place = load64(st + 152) + 6000
+   k = 1
+   cyc k < n:
+      sy = load64(ob + 56) + k * 24
+      bind = load8(sy + 4) >> 4
+      if (bind != 0) & (rd16(sy + 6) != 0):
+         sym_place(ob, sy, place)
+         note_female(ob, k, place)
+      k = k + 1
+   return 0
+
+fun note_female(ob, k, place):
+   sy = load64(ob + 56) + k * 24
+   i = load64(ob + 184)
+   if i >= 2000000:
+      die2("too many symbols", load64(ob + 248))
+   r = load64(ob + 176) + i * 24
+   wr32(r, man_name(ob, k))
+   wr32(r + 4, load64(place))
+   wr64(r + 8, load64(place + 8))
+   flags = 0
+   if (load8(sy + 4) >> 4) == 2:
+      flags = 1
+   if (load8(sy + 4) & 15) == 2:
+      flags = flags | 2
+   wr32(r + 16, flags)
+   size = rd64(sy + 16)
+   if (size < 0) | (size > 4294967295):
+      size = 0
+   wr32(r + 20, size)
+   store64(ob + 184, i + 1)
+   return 0
+
+fun collect_males(st, ob):
+   shnum = load64(ob + 24)
+   i = 0
+   cyc i < shnum:
+      sh = load64(ob + 16) + i * 64
+      type = rd32(sh + 4)
+      if (type == 4) | (type == 9):
+         target = rd32(sh + 44)
+         if target < shnum:
+            cls = load64(load64(ob + 48) + target * 16)
+            if cls != 0:
+               if type == 9:
+                  die2("REL relocations are not supported", load64(ob + 248))
+               if cls == 4:
+                  die2("relocation in bss", load64(ob + 248))
+               rela_section(st, ob, sh, target)
+      i = i + 1
+   return 0
+
+fun rela_section(st, ob, sh, target):
+   need(ob, rd64(sh + 24), rd64(sh + 32))
+   n = rd64(sh + 32) / 24
+   i = 0
+   cyc i < n:
+      one_male(st, ob, load64(ob) + rd64(sh + 24) + i * 24, target)
+      i = i + 1
+   return 0
+
+fun one_male(st, ob, re, target):
+   info = rd64(re + 8)
+   type = info & 4294967295
+   idx = info >> 32
+   if (type == 0) | (type == 256):
+      return 0
+   width = reloc_width(type)
+   if width == 0:
+      die2("unsupported relocation type in", load64(ob + 248))
+   sh = load64(ob + 16) + target * 64
+   off = rd64(re)
+   if (off < 0) | (off + width > rd64(sh + 32)):
+      die2("relocation outside its section", load64(ob + 248))
+   if idx >= load64(ob + 64):
+      die2("bad relocation symbol", load64(ob + 248))
+   map = load64(ob + 48)
+   patch = load64(map + target * 16 + 8) + off
+   room = load64(map + target * 16)
+   i = load64(ob + 200)
+   if i >= 8000000:
+      die2("too many relocations", load64(ob + 248))
+   r = load64(ob + 192) + i * 24
+   wr32(r + 4, patch)
+   wr16(r + 16, type)
+   store8(r + 18, room)
+   store8(r + 20, width)
+   store8(r + 22, 0)
+   store8(r + 23, 0)
+   male_target(st, ob, r, idx, rd64(re + 16))
+   key = (room << 40) + patch
+   if key < load64(ob + 240):
+      store64(ob + 232, 0)
+   store64(ob + 240, key)
+   store64(ob + 200, i + 1)
+   return 0
+
+fun male_target(st, ob, r, idx, addend):
+   sy = load64(ob + 56) + idx * 24
+   bind = load8(sy + 4) >> 4
+   store8(r + 21, 0)
+   if bind == 0:
+      place = load64(st + 152) + 6100
+      if rd16(sy + 6) == 0:
+         if idx != 0:
+            die2("undefined local symbol", sym_name(ob, sy))
+         store64(place, 0)
+         store64(place + 8, 0)
+      else:
+         sym_place(ob, sy, place)
+      wr32(r, 4294967295)
+      wr64(r + 8, load64(place + 8) + addend)
+      store8(r + 19, load64(place))
+      return 0
+   wr32(r, man_name(ob, idx))
+   wr64(r + 8, addend)
+   store8(r + 19, 0)
+   if (bind == 2) & (rd16(sy + 6) == 0):
+      store8(r + 21, 1)
+   return 0
+
+fun male_key(r):
+   return (load8(r + 18) << 40) + rd32(r + 4)
+
+# bottom-up merge sort of the male records by (patched room, offset)
+fun sort_males(ob):
+   n = load64(ob + 200)
+   src = load64(ob + 192)
+   tmp = map_big(n * 24 + 24)
+   dst = tmp
+   w = 1
+   cyc w < n:
+      lo = 0
+      cyc lo < n:
+         merge_run(src, dst, lo, w, n)
+         lo = lo + 2 * w
+      t = src
+      src = dst
+      dst = t
+      w = w * 2
+   if src != load64(ob + 192):
+      mcopy(load64(ob + 192), src, n * 24)
+   unmap(tmp, n * 24 + 24)
+   return 0
+
+fun merge_run(src, dst, lo, w, n):
+   mid = lo + w
+   if mid > n:
+      mid = n
+   hi = mid + w
+   if hi > n:
+      hi = n
+   a = lo
+   b = mid
+   k = lo
+   cyc k < hi:
+      take_a = 0
+      if a < mid:
+         take_a = 1
+         if b < hi:
+            if male_key(src + b * 24) < male_key(src + a * 24):
+               take_a = 0
+      if take_a == 1:
+         mcopy(dst + k * 24, src + a * 24, 24)
+         a = a + 1
+      else:
+         mcopy(dst + k * 24, src + b * 24, 24)
+         b = b + 1
+      k = k + 1
+   return 0
+
+fun write_manifest(st, ob, path):
+   nf = load64(ob + 184)
+   nm = load64(ob + 200)
+   strsz = load64(ob + 216)
+   total = 160 + nf * 24 + nm * 24 + strsz + 32
+   m = map_big(total + 8)
+   mcopy(m, "PRBLK01\n", 8)
+   wr32(m + 8, 1)
+   wr32(m + 12, nf)
+   wr32(m + 16, nm)
+   wr32(m + 20, strsz)
+   c = 1
+   cyc c <= 4:
+      r = m + 24 + (c - 1) * 24
+      head = 0
+      if c < 4:
+         head = load64(ob + 144 + c * 8)
+      wr64(r, head)
+      wr64(r + 8, head + load64(ob + 80 + c * 8))
+      wr32(r + 16, load64(ob + 112 + c * 8))
+      wr32(r + 20, room_perm(c))
+      c = c + 1
+   wr64(m + 120, load64(ob + 256))
+   sha_final(load64(st + 144), m + 128)
+   mcopy(m + 160, load64(ob + 176), nf * 24)
+   mcopy(m + 160 + nf * 24, load64(ob + 192), nm * 24)
+   mcopy(m + 160 + nf * 24 + nm * 24, load64(ob + 208), strsz)
+   sha_init(load64(st + 144))
+   sha_update(load64(st + 144), m, total - 32)
+   sha_final(load64(st + 144), m + total - 32)
+   fd = open_new(path, 420)
+   write_all(fd, m, total)
+   syscall(57, fd)
+   unmap(m, total + 8)
+   return 0
+
+fun blockify(st, obj, blk, man):
+   ob = map_big(4096)
+   obj_open(ob, obj)
+   obj_headers(ob)
+   obj_sections(ob)
+   write_rooms(st, ob, blk)
+   obj_symbols(ob)
+   store64(ob + 208, map_big(268435456))
+   store64(ob + 224, map_big(load64(ob + 64) * 8 + 8))
+   store64(ob + 176, map_big(48000000))
+   store64(ob + 192, map_big(192000000))
+   store64(ob + 216, 0)
+   store64(ob + 184, 0)
+   store64(ob + 200, 0)
+   store64(ob + 232, 1)
+   store64(ob + 240, 0)
+   collect_females(st, ob)
+   collect_males(st, ob)
+   if load64(ob + 232) == 0:
+      sort_males(ob)
+   write_manifest(st, ob, man)
+   release(st, ob)
+   return 0
+
+# drop everything this object used before the next one is read
+fun release(st, ob):
+   unmap(load64(ob + 208), 268435456)
+   unmap(load64(ob + 224), load64(ob + 64) * 8 + 8)
+   unmap(load64(ob + 176), 48000000)
+   unmap(load64(ob + 192), 192000000)
+   unmap(load64(ob + 48), load64(ob + 24) * 16 + 16)
+   unmap(load64(ob), load64(ob + 8))
+   unmap(ob, 4096)
+   return 0
+
+# ---------------------------------------------------------------- symbols and blocks
+fun hash_name(s):
+   h = 5381
+   i = 0
+   cyc load8(s + i) != 0:
+      h = h * 33 + load8(s + i)
+      i = i + 1
+   return h
+
+fun find_slot(st, name):
+   table = load64(st + 32)
+   mask = load64(st + 40)
+   i = hash_name(name) & mask
+   cyc load64(table + i * 8) != 0:
+      rec = load64(st + 16) + (load64(table + i * 8) - 1) * 40
+      if seq(load64(rec), name):
+         return table + i * 8
+      i = (i + 1) & mask
+   return table + i * 8
+
+# symbol record: 0 name, 8 block, 16 room, 24 offset, 32 flags + size * 256
+fun sym_lookup(st, name):
+   slot = find_slot(st, name)
+   if load64(slot) == 0:
+      return 0
+   return load64(st + 16) + (load64(slot) - 1) * 40
+
+fun table_grow(st):
+   old = load64(st + 32)
+   osize = load64(st + 40) + 1
+   size = osize * 2
+   store64(st + 32, map_big(size * 8))
+   store64(st + 40, size - 1)
+   i = 0
+   cyc i < load64(st + 24):
+      rec = load64(st + 16) + i * 40
+      store64(find_slot(st, load64(rec)), i + 1)
+      i = i + 1
+   unmap(old, osize * 8)
+   return 0
+
+fun sym_new(st, name, bi, room, off, flags):
+   n = load64(st + 24)
+   if n >= 4000000:
+      die("too many symbols")
+   if (n + 1) * 2 > load64(st + 40) + 1:
+      table_grow(st)
+   rec = load64(st + 16) + n * 40
+   store64(rec, pool_dup(st, name))
+   store64(rec + 8, bi)
+   store64(rec + 16, room)
+   store64(rec + 24, off)
+   store64(rec + 32, flags)
+   store64(find_slot(st, name), n + 1)
+   store64(st + 24, n + 1)
+   return 0
+
+fun blk_rec(st, i):
+   return load64(st + 48) + i * 256
+
+fun add_block(st, blk, man, name):
+   n = load64(st + 56)
+   if n >= 200000:
+      die("too many blocks")
+   b = blk_rec(st, n)
+   store64(b, blk)
+   store64(b + 8, man)
+   store64(b + 16, name)
+   store64(st + 56, n + 1)
+   return 0
+
+# ---------------------------------------------------------------- manifests
+fun read_manifest(st, bi):
+   path = load64(blk_rec(st, bi) + 8)
+   fd = open_read(path)
+   size = file_size(fd)
+   if (size < 192) | (size > 536000000):
+      die2("bad manifest size", path)
+   m = load64(st + 64)
+   pread_all(fd, m, size, 0)
+   syscall(57, fd)
+   store64(st + 72, size)
+   check_manifest(st, path)
+   return m
+
+# give the pages of the last manifest back to the system
+fun drop_manifest(st):
+   return syscall(233, load64(st + 64), align_up(load64(st + 72), 4096), 4)
+
+fun check_manifest(st, path):
+   m = load64(st + 64)
+   size = load64(st + 72)
+   if same_bytes(m, "PRBLK01\n", 8) == 0:
+      die2("not a P-Roar block manifest", path)
+   if rd32(m + 8) != 1:
+      die2("block was built for a different ABI", path)
+   nf = rd32(m + 12)
+   nm = rd32(m + 16)
+   strsz = rd32(m + 20)
+   if 160 + nf * 24 + nm * 24 + strsz + 32 != size:
+      die2("manifest size does not match its counts", path)
+   s = load64(st + 144)
+   sha_init(s)
+   sha_update(s, m, size - 32)
+   out = load64(st + 152) + 6200
+   sha_final(s, out)
+   if same_bytes(out, m + size - 32, 32) == 0:
+      die2("manifest checksum does not match", path)
+   if strsz > 0:
+      if load8(m + 160 + (nf + nm) * 24 + strsz - 1) != 0:
+         die2("manifest strings are not terminated", path)
+   return check_marks(m, path)
+
+# every room: the head and tail marks, alignment, permissions and .blk size must agree
+fun check_marks(m, path):
+   prev = 0
+   c = 1
+   cyc c <= 4:
+      if room_ok(m, c, prev) == 0:
+         die2("head/tail marks do not match the manifest", path)
+      if c < 4:
+         prev = rd64(m + 24 + (c - 1) * 24 + 8)
+      c = c + 1
+   if prev != rd64(m + 120):
+      die2("block size does not end at the last tail mark", path)
+   return 0
+
+fun room_ok(m, c, prev):
+   r = m + 24 + (c - 1) * 24
+   head = rd64(r)
+   tail = rd64(r + 8)
+   al = rd32(r + 16)
+   if (head < 0) | (tail < head) | (tail - head > 1073741824):
+      return 0
+   if (al < 1) | (al > 16384):
+      return 0
+   if (al & (al - 1)) != 0:
+      return 0
+   if rd32(r + 20) != room_perm(c):
+      return 0
+   if c == 4:
+      return head == 0
+   want = prev
+   if tail > head:
+      want = align_up(prev, al)
+   return head == want
+
+fun room_size(st, bi, c):
+   return load64(blk_rec(st, bi) + 16 + c * 8)
+
+# one joint record must point inside its block
+fun check_male(st, bi, r):
+   m = load64(st + 64)
+   pr = load8(r + 18)
+   w = load8(r + 20)
+   if (pr < 1) | (pr > 3) | (load8(r + 19) > 4):
+      die2("bad joint room in", load64(blk_rec(st, bi) + 8))
+   if (w == 0) | (w != reloc_width(rd16(r + 16))):
+      die2("unsupported joint type in", load64(blk_rec(st, bi) + 8))
+   if rd32(r + 4) + w > room_size(st, bi, pr):
+      die2("joint outside its room in", load64(blk_rec(st, bi) + 8))
+   name = rd32(r)
+   if name != 4294967295:
+      if name >= rd32(m + 20):
+         die2("bad joint name in", load64(blk_rec(st, bi) + 8))
+   return 0
+
+fun man_string(st, off):
+   m = load64(st + 64)
+   return m + 160 + (rd32(m + 12) + rd32(m + 16)) * 24 + off
+
+# ---------------------------------------------------------------- pass A: blocks and females
+fun collect(st, bi):
+   m = read_manifest(st, bi)
+   b = blk_rec(st, bi)
+   c = 1
+   cyc c <= 4:
+      r = m + 24 + (c - 1) * 24
+      store64(b + 16 + c * 8, rd64(r + 8) - rd64(r))
+      store64(b + 48 + c * 8, rd32(r + 16))
+      if c < 4:
+         store64(b + 128 + c * 8, rd64(r))
+      c = c + 1
+   store64(b + 160, rd64(m + 120))
+   store64(b + 120, rd32(m + 12))
+   store64(b + 128, rd32(m + 16))
+   fd = open_read(load64(b))
+   if file_size(fd) != load64(b + 160):
+      die2("block size does not match its manifest", load64(b))
+   syscall(57, fd)
+   i = 0
+   cyc i < rd32(m + 12):
+      add_female(st, bi, m + 160 + i * 24)
+      i = i + 1
+   return drop_manifest(st)
+
+fun add_female(st, bi, f):
+   m = load64(st + 64)
+   if rd32(f) >= rd32(m + 20):
+      die2("bad symbol name in", load64(blk_rec(st, bi) + 8))
+   name = man_string(st, rd32(f))
+   room = rd32(f + 4)
+   off = rd64(f + 8)
+   flags = rd32(f + 16)
+   if room > 4:
+      die2("bad symbol room", name)
+   if room > 0:
+      if (off < 0) | (off > room_size(st, bi, room)):
+         die2("symbol outside its room", name)
+   packed = flags + rd32(f + 20) * 256
+   rec = sym_lookup(st, name)
+   if rec == 0:
+      return sym_new(st, name, bi, room, off, packed)
+   if (flags & 1) != 0:
+      return 0
+   if (load64(rec + 32) & 1) != 0:
+      store64(rec + 8, bi)
+      store64(rec + 16, room)
+      store64(rec + 24, off)
+      store64(rec + 32, packed)
+      return 0
+   return duplicate(st, name, load64(rec + 8), bi)
+
+fun duplicate(st, name, a, b):
+   eput("proar_blklink: error: duplicate symbol: ")
+   eput(name)
+   eput(" (in ")
+   eput(load64(blk_rec(st, a) + 16))
+   eput(" and ")
+   eput(load64(blk_rec(st, b) + 16))
+   eput(")\n")
+   store64(st + 120, load64(st + 120) + 1)
+   return 0
+
+fun find_entry(st):
+   rec = sym_lookup(st, "_start")
+   if rec != 0:
+      if load64(rec + 16) != 1:
+         die("_start is not in a code room")
+      store64(st + 232, 0)
+      return 0
+   rec = sym_lookup(st, "main")
+   if rec == 0:
+      die("no main or _start symbol")
+   if load64(rec + 16) != 1:
+      die("main is not a function")
+   store64(st + 232, 1)
+   return 0
+
+# ---------------------------------------------------------------- layout
+# place room c of every block from pos; returns the end
+fun place_room(st, c, pos):
+   i = 0
+   cyc i < load64(st + 56):
+      b = blk_rec(st, i)
+      size = load64(b + 16 + c * 8)
+      al = load64(b + 48 + c * 8)
+      if (c == 1) & (al < 4):
+         al = 4
+      if size > 0:
+         pos = align_up(pos, al)
+      store64(b + 80 + c * 8, pos)
+      pos = pos + size
+      if c == 1:
+         n = load64(b + 176)
+         if n > 0:
+            pos = align_up(pos, 16)
+            store64(b + 184, pos)
+            pos = pos + n * 16
+      i = i + 1
+   return pos
+
+fun room_total(st, c):
+   total = 0
+   i = 0
+   cyc i < load64(st + 56):
+      total = total + room_size(st, i, c)
+      i = i + 1
+   return total
+
+# file: headers, text, [16 KiB] rodata, [16 KiB] data; bss only in memory
+fun layout(st):
+   pos = place_room(st, 1, 512)
+   pos = align_up(pos, 16)
+   store64(st + 240, pos)
+   if load64(st + 232) == 1:
+      pos = pos + 48
+   store64(st + 96, pos)
+   ro = pos
+   if room_total(st, 2) > 0:
+      ro = align_up(pos, 16384)
+   store64(st + 248, ro)
+   pos = place_room(st, 2, ro)
+   store64(st + 256, pos)
+   da = pos
+   if room_total(st, 3) + room_total(st, 4) > 0:
+      da = align_up(pos, 16384)
+   store64(st + 264, da)
+   pos = place_room(st, 3, da)
+   store64(st + 272, pos)
+   store64(st + 280, place_room(st, 4, 4194304 + pos))
+   if load64(st + 280) - 4194304 > 1073741824:
+      die("program is larger than 1 GiB")
+   return 0
+
+# address of offset off in room c of block bi
+fun room_addr(st, bi, c, off):
+   if c == 0:
+      return off
+   a = load64(blk_rec(st, bi) + 80 + c * 8)
+   if c != 4:
+      a = a + 4194304
+   return a + off
+
+# ---------------------------------------------------------------- joints and trampolines
+# out: 0 target (S+A), 8 target room, 16 symbol index+1 (0 = local), 24 addend
+# 1 resolved, 2 unresolved weak reference, 0 undefined
+fun resolve(st, bi, r, out):
+   add = rd64(r + 8)
+   store64(out + 24, add)
+   if rd32(r) == 4294967295:
+      tr = load8(r + 19)
+      store64(out, room_addr(st, bi, tr, 0) + add)
+      store64(out + 8, tr)
+      store64(out + 16, 0)
+      return 1
+   rec = sym_lookup(st, man_string(st, rd32(r)))
+   if rec == 0:
+      store64(out, add)
+      store64(out + 8, 0)
+      store64(out + 16, 0)
+      if (load8(r + 21) & 1) != 0:
+         return 2
+      return 0
+   tr = load64(rec + 16)
+   store64(out, room_addr(st, load64(rec + 8), tr, load64(rec + 24)) + add)
+   store64(out + 8, tr)
+   store64(out + 16, (rec - load64(st + 16)) / 40 + 1)
+   return 1
+
+fun is_branch(t):
+   return (t == 282) | (t == 283)
+
+fun needs_veneer(st, at, to):
+   v = to - at
+   reach = load64(st + 168)
+   return (v < (0 - reach)) | (v >= reach)
+
+# veneer record: 0 next (index+1), 8 symbol index+1, 16 target room, 24 addend, 32 slot
+fun find_veneer(st, bi, out):
+   sym = load64(out + 16)
+   tr = load64(out + 8)
+   if sym != 0:
+      tr = 0
+   add = load64(out + 24)
+   k = load64(blk_rec(st, bi) + 168)
+   cyc k != 0:
+      v = load64(st + 104) + (k - 1) * 40
+      if (load64(v + 8) == sym) & (load64(v + 16) == tr) & (load64(v + 24) == add):
+         return load64(v + 32)
+      k = load64(v)
+   return 0 - 1
+
+fun add_veneer(st, bi, out):
+   n = load64(st + 112)
+   if n >= 400000:
+      die("too many trampolines")
+   b = blk_rec(st, bi)
+   v = load64(st + 104) + n * 40
+   tr = load64(out + 8)
+   if load64(out + 16) != 0:
+      tr = 0
+   store64(v, load64(b + 168))
+   store64(v + 8, load64(out + 16))
+   store64(v + 16, tr)
+   store64(v + 24, load64(out + 24))
+   store64(v + 32, load64(b + 176))
+   store64(b + 168, n + 1)
+   store64(b + 176, load64(b + 176) + 1)
+   store64(st + 112, n + 1)
+   return 0
+
+fun veneer_address(st, bi, out):
+   slot = find_veneer(st, bi, out)
+   if slot < 0:
+      die("internal: missing trampoline")
+   return 4194304 + load64(blk_rec(st, bi) + 184) + slot * 16
+
+# add trampolines for branches that cannot reach; returns how many were added
+fun scan_block(st, bi):
+   m = read_manifest(st, bi)
+   out = load64(st + 152) + 6300
+   added = 0
+   k = 0
+   cyc k < rd32(m + 16):
+      r = m + 160 + (rd32(m + 12) + k) * 24
+      check_male(st, bi, r)
+      if is_branch(rd16(r + 16)):
+         if resolve(st, bi, r, out) == 1:
+            at = room_addr(st, bi, load8(r + 18), rd32(r + 4))
+            if needs_veneer(st, at, load64(out)):
+               if find_veneer(st, bi, out) < 0:
+                  add_veneer(st, bi, out)
+                  added = added + 1
+      k = k + 1
+   drop_manifest(st)
+   return added
+
+fun grow_veneers(st):
+   if room_total(st, 1) + 48 < load64(st + 168):
+      return 0
+   added = 1
+   rounds = 0
+   cyc added > 0:
+      added = 0
+      i = 0
+      cyc i < load64(st + 56):
+         added = added + scan_block(st, i)
+         i = i + 1
+      if added > 0:
+         layout(st)
+      rounds = rounds + 1
+      if rounds > 64:
+         die("trampolines did not settle")
+   i = 0
+   cyc i < load64(st + 56):
+      if room_size(st, i, 1) + load64(blk_rec(st, i) + 176) * 16 >= load64(st + 168):
+         die2("code block is too large for the branch range", load64(blk_rec(st, i) + 16))
+      i = i + 1
+   return 0
+
+# ---------------------------------------------------------------- pass B: match every joint
+fun report_undefined(st, name, bi):
+   store64(st + 120, load64(st + 120) + 1)
+   list = load64(st + 128)
+   n = load64(st + 136)
+   i = 0
+   cyc i < n:
+      if seq(load64(list + i * 8), name):
+         return 0
+      i = i + 1
+   if n >= 32:
+      return 0
+   store64(list + n * 8, pool_dup(st, name))
+   store64(st + 136, n + 1)
+   eput("proar_blklink: error: undefined symbol: ")
+   eput(name)
+   eput(" (needed by ")
+   eput(load64(blk_rec(st, bi) + 16))
+   eput(")\n")
+   return 0
+
+fun report_joint(st, bi, r, why):
+   store64(st + 120, load64(st + 120) + 1)
+   if load64(st + 120) > 32:
+      return 0
+   eput("proar_blklink: error: ")
+   eput(why)
+   if rd32(r) != 4294967295:
+      eput(": ")
+      eput(man_string(st, rd32(r)))
+   eput(" (in ")
+   eput(load64(blk_rec(st, bi) + 16))
+   eput(")\n")
+   return 0
+
+fun check_joint(st, bi, r):
+   out = load64(st + 152) + 6300
+   rc = resolve(st, bi, r, out)
+   if rc == 0:
+      return report_undefined(st, man_string(st, rd32(r)), bi)
+   type = rd16(r + 16)
+   at = room_addr(st, bi, load8(r + 18), rd32(r + 4))
+   if is_branch(type):
+      if rc == 2:
+         return 0
+      if load64(out + 8) != 1:
+         return report_joint(st, bi, r, "mismatched joint: call into a non-code symbol")
+      if needs_veneer(st, at, load64(out)):
+         return 0
+   scratch = load64(st + 152) + 6400
+   store64(scratch, 0)
+   if reloc_a64(scratch, type, load64(out), at) != 0:
+      return report_joint(st, bi, r, "mismatched joint: out of range or misaligned")
+   return 0
+
+fun check_block(st, bi):
+   m = read_manifest(st, bi)
+   k = 0
+   cyc k < rd32(m + 16):
+      r = m + 160 + (rd32(m + 12) + k) * 24
+      check_male(st, bi, r)
+      check_joint(st, bi, r)
+      k = k + 1
+   return drop_manifest(st)
+
+# ---------------------------------------------------------------- pass C: stream the blocks
+fun hash_gap(st, fd, from, to):
+   buf = load64(st + 80)
+   cyc from < to:
+      n = to - from
+      if n > 65536:
+         n = 65536
+      pread_all(fd, buf, n, from)
+      sha_update(load64(st + 144), buf, n)
+      from = from + n
+   return 0
+
+# copy one room into the image, patching its joints on the way
+fun stream_room(st, bi, c, fd):
+   b = blk_rec(st, bi)
+   size = room_size(st, bi, c)
+   head = load64(b + 128 + c * 8)
+   buf = load64(st + 80)
+   held = 0
+   done = 0
+   cyc done < size:
+      n = size - done
+      if n > 65536:
+         n = 65536
+      pread_all(fd, buf + held, n, head + done)
+      sha_update(load64(st + 144), buf + held, n)
+      done = done + n
+      total = held + n
+      base = done - total
+      flush = total
+      if done < size:
+         flush = total - 8
+      patch_range(st, bi, c, base, flush)
+      pwrite_all(load64(st + 88), buf, flush, load64(b + 80 + c * 8) + base)
+      mcopy(buf, buf + flush, total - flush)
+      held = total - flush
+   return 0
+
+# patch every joint that starts in [base, base+len) of room c
+fun patch_range(st, bi, c, base, len):
+   m = load64(st + 64)
+   nf = rd32(m + 12)
+   nm = rd32(m + 16)
+   k = load64(st + 304)
+   more = 1
+   cyc (k < nm) & (more == 1):
+      r = m + 160 + (nf + k) * 24
+      more = 0
+      if load8(r + 18) == c:
+         if rd32(r + 4) < base + len:
+            more = 1
+      if more == 1:
+         if rd32(r + 4) < base:
+            die2("joints are not in order in", load64(blk_rec(st, bi) + 8))
+         patch_one(st, bi, r, load64(st + 80) + rd32(r + 4) - base)
+         k = k + 1
+   store64(st + 304, k)
+   return 0
+
+fun patch_one(st, bi, r, p):
+   out = load64(st + 152) + 6300
+   rc = resolve(st, bi, r, out)
+   type = rd16(r + 16)
+   at = room_addr(st, bi, load8(r + 18), rd32(r + 4))
+   to = load64(out)
+   if is_branch(type):
+      if rc == 2:
+         to = at + 4
+      else:
+         if needs_veneer(st, at, to):
+            to = veneer_address(st, bi, out)
+   if reloc_a64(p, type, to, at) != 0:
+      die("a joint does not fit")
+   return 0
+
+fun write_adr_pair(p, at, target):
+   d = (target & (0 - 4096)) - (at & (0 - 4096))
+   imm = (d >> 12) & 2097151
+   wr32(p, 2415919120 | ((imm & 3) << 29) | (((imm >> 2) & 524287) << 5))
+   return wr32(p + 4, 2432696848 | ((target & 4095) << 10))
+
+# adrp x16; add x16; br x16
+fun write_veneers(st, bi):
+   b = blk_rec(st, bi)
+   k = load64(b + 168)
+   p = load64(st + 152) + 6500
+   cyc k != 0:
+      v = load64(st + 104) + (k - 1) * 40
+      slot = load64(v + 32)
+      at = 4194304 + load64(b + 184) + slot * 16
+      if load64(v + 8) != 0:
+         rec = load64(st + 16) + (load64(v + 8) - 1) * 40
+         target = room_addr(st, load64(rec + 8), load64(rec + 16), load64(rec + 24)) + load64(v + 24)
+      else:
+         target = room_addr(st, bi, load64(v + 16), 0) + load64(v + 24)
+      write_adr_pair(p, at, target)
+      wr32(p + 8, 3592356352)
+      wr32(p + 12, 3573751839)
+      pwrite_all(load64(st + 88), p, 16, load64(b + 184) + slot * 16)
+      k = load64(v)
+   return 0
+
+fun stream_block(st, bi):
+   m = read_manifest(st, bi)
+   b = blk_rec(st, bi)
+   fd = open_read(load64(b))
+   sha_init(load64(st + 144))
+   store64(st + 304, 0)
+   pos = 0
+   c = 1
+   cyc c <= 3:
+      head = load64(b + 128 + c * 8)
+      hash_gap(st, fd, pos, head)
+      stream_room(st, bi, c, fd)
+      pos = head + room_size(st, bi, c)
+      c = c + 1
+   out = load64(st + 152) + 6600
+   sha_final(load64(st + 144), out)
+   if same_bytes(out, m + 128, 32) == 0:
+      die2("block checksum does not match", load64(b))
+   if load64(st + 304) != rd32(m + 16):
+      die2("joints are not in order in", load64(b + 8))
+   syscall(223, fd, 0, 0, 4)
+   syscall(57, fd)
+   write_veneers(st, bi)
+   return drop_manifest(st)
+
+# the start code calls main with argc, argv and envp, then exits
+fun write_stub(st):
+   p = load64(st + 152) + 6700
+   at = 4194304 + load64(st + 240)
+   main = sym_lookup(st, "main")
+   target = room_addr(st, load64(main + 8), 1, load64(main + 24))
+   wr32(p, 4181722080)
+   wr32(p + 4, 2432705505)
+   wr32(p + 8, 2332036130)
+   wr32(p + 12, 2432704578)
+   write_adr_pair(p + 16, at + 16, target)
+   wr32(p + 24, 3594453504)
+   wr32(p + 28, 3531606984)
+   wr32(p + 32, 3556769793)
+   return pwrite_all(load64(st + 88), p, 36, load64(st + 240))
+
+# ---------------------------------------------------------------- symbol table and headers
+# writer: 0 fd, 8 buffer, 16 fill, 24 file offset, 32 scratch (24 B), 56 start
+fun bw_new(fd, pos):
+   w = map_big(65600)
+   store64(w, fd)
+   store64(w + 8, w + 64)
+   store64(w + 16, 0)
+   store64(w + 24, pos)
+   store64(w + 56, pos)
+   return w
+
+fun bw_flush(w):
+   pwrite_all(load64(w), load64(w + 8), load64(w + 16), load64(w + 24))
+   store64(w + 24, load64(w + 24) + load64(w + 16))
+   store64(w + 16, 0)
+   return 0
+
+fun bw_put(w, p, n):
+   cyc n > 0:
+      fill = load64(w + 16)
+      k = 65536 - fill
+      if k > n:
+         k = n
+      mcopy(load64(w + 8) + fill, p, k)
+      store64(w + 16, fill + k)
+      p = p + k
+      n = n - k
+      if fill + k == 65536:
+         bw_flush(w)
+   return 0
+
+# ins = info byte + section index * 256
+fun emit_sym(sw, stw, name, ins, value, size):
+   r = sw + 32
+   wr32(r, load64(stw + 24) + load64(stw + 16) - load64(stw + 56))
+   store8(r + 4, ins & 255)
+   store8(r + 5, 0)
+   wr16(r + 6, ins >> 8)
+   wr64(r + 8, value)
+   wr64(r + 16, size)
+   bw_put(stw, name, slen(name) + 1)
+   return bw_put(sw, r, 24)
+
+# "<block number>.<object>__head.text" and __tail
+fun mark_name(st, bi, c, tail):
+   p = load64(st + 152)
+   n = num_into(p, bi)
+   store8(p + n, 46)
+   n = n + 1
+   name = load64(blk_rec(st, bi) + 16)
+   len = slen(name)
+   if len > 3000:
+      len = 3000
+   mcopy(p + n, name, len)
+   n = n + len
+   mark = "__head."
+   if tail == 1:
+      mark = "__tail."
+   mcopy(p + n, mark, 7)
+   n = n + 7
+   rn = room_name(c)
+   mcopy(p + n, rn, slen(rn) + 1)
+   return p
+
+fun local_symbols(st, sw, stw):
+   i = 0
+   cyc i < load64(st + 56):
+      c = 1
+      cyc c <= 4:
+         size = room_size(st, i, c)
+         if size > 0:
+            a = room_addr(st, i, c, 0)
+            emit_sym(sw, stw, mark_name(st, i, c, 0), c * 256, a, 0)
+            emit_sym(sw, stw, mark_name(st, i, c, 1), c * 256, a + size, 0)
+         c = c + 1
+      i = i + 1
+   return 0
+
+fun count_locals(st):
+   n = 1
+   i = 0
+   cyc i < load64(st + 56):
+      c = 1
+      cyc c <= 4:
+         if room_size(st, i, c) > 0:
+            n = n + 2
+         c = c + 1
+      i = i + 1
+   return n
+
+fun global_symbols(st, sw, stw):
+   i = 0
+   cyc i < load64(st + 24):
+      rec = load64(st + 16) + i * 40
+      room = load64(rec + 16)
+      flags = load64(rec + 32)
+      bind = 1
+      if (flags & 1) != 0:
+         bind = 2
+      type = 1
+      if (flags & 2) != 0:
+         type = 2
+      shndx = room
+      if room == 0:
+         shndx = 65521
+      value = room_addr(st, load64(rec + 8), room, load64(rec + 24))
+      emit_sym(sw, stw, load64(rec), bind * 16 + type + shndx * 256, value, flags >> 8)
+      i = i + 1
+   return 0
+
+fun sh_head(p, name, type, flags, addr):
+   wr32(p, name)
+   wr32(p + 4, type)
+   wr64(p + 8, flags)
+   return wr64(p + 16, addr)
+
+fun sh_tail(p, off, size, link, al, ent):
+   wr64(p + 24, off)
+   wr64(p + 32, size)
+   wr32(p + 40, link)
+   wr64(p + 48, al)
+   return wr64(p + 56, ent)
+
+# symbols, strings and section headers after the loaded part of the file
+fun write_tables(st):
+   fd = load64(st + 88)
+   nlocal = 1
+   nsym = 1
+   if load64(st + 176) == 0:
+      nlocal = count_locals(st)
+      nsym = nlocal + load64(st + 24)
+   symoff = align_up(load64(st + 272), 8)
+   sw = bw_new(fd, symoff)
+   stw = bw_new(fd, symoff + nsym * 24)
+   zero = load64(st + 160)
+   bw_put(sw, zero, 24)
+   bw_put(stw, zero, 1)
+   if load64(st + 176) == 0:
+      local_symbols(st, sw, stw)
+      global_symbols(st, sw, stw)
+   bw_flush(sw)
+   strsize = load64(stw + 24) + load64(stw + 16) - load64(stw + 56)
+   bw_flush(stw)
+   store64(st + 312, strsize)
+   shstr_off = symoff + nsym * 24 + strsize
+   names = load64(st + 152) + 7000
+   zero_fill(names, 64)
+   mcopy(names + 1, ".text", 5)
+   mcopy(names + 7, ".rodata", 7)
+   mcopy(names + 15, ".data", 5)
+   mcopy(names + 21, ".bss", 4)
+   mcopy(names + 26, ".symtab", 7)
+   mcopy(names + 34, ".strtab", 7)
+   mcopy(names + 42, ".shstrtab", 9)
+   pwrite_all(fd, names, 52, shstr_off)
+   shoff = align_up(shstr_off + 52, 8)
+   section_headers(st, shoff, symoff, nsym, nlocal)
+   return shoff
+
+fun zero_fill(p, n):
+   i = 0
+   cyc i < n:
+      store8(p + i, 0)
+      i = i + 1
+   return 0
+
+fun section_headers(st, shoff, symoff, nsym, nlocal):
+   h = load64(st + 152) + 7100
+   zero_fill(h, 512)
+   ro = load64(st + 248)
+   da = load64(st + 264)
+   dend = load64(st + 272)
+   sh_head(h + 64, 1, 1, 6, 4194304 + 512)
+   sh_tail(h + 64, 512, load64(st + 96) - 512, 0, 16, 0)
+   sh_head(h + 128, 7, 1, 2, 4194304 + ro)
+   sh_tail(h + 128, ro, load64(st + 256) - ro, 0, 16, 0)
+   sh_head(h + 192, 15, 1, 3, 4194304 + da)
+   sh_tail(h + 192, da, dend - da, 0, 16, 0)
+   sh_head(h + 256, 21, 8, 3, 4194304 + dend)
+   sh_tail(h + 256, dend, load64(st + 280) - 4194304 - dend, 0, 16, 0)
+   strsize_off = symoff + nsym * 24
+   sh_head(h + 320, 26, 2, 0, 0)
+   sh_tail(h + 320, symoff, nsym * 24, 6, 8, 24)
+   wr32(h + 320 + 44, nlocal)
+   sh_head(h + 384, 34, 3, 0, 0)
+   sh_tail(h + 384, strsize_off, load64(st + 312) , 0, 1, 0)
+   sh_head(h + 448, 42, 3, 0, 0)
+   sh_tail(h + 448, strsize_off + load64(st + 312), 52, 0, 1, 0)
+   return pwrite_all(load64(st + 88), h, 512, shoff)
+
+fun phdr(p, type, flags, off, va, filesz):
+   wr32(p, type)
+   wr32(p + 4, flags)
+   wr64(p + 8, off)
+   wr64(p + 16, va)
+   wr64(p + 24, va)
+   wr64(p + 32, filesz)
+   wr64(p + 40, filesz)
+   return wr64(p + 48, 16384)
+
+fun write_headers(st, shoff):
+   h = load64(st + 152) + 7700
+   zero_fill(h, 512)
+   wr32(h, 1179403647)
+   store8(h + 4, 2)
+   store8(h + 5, 1)
+   store8(h + 6, 1)
+   wr16(h + 16, 2)
+   wr16(h + 18, 183)
+   wr32(h + 20, 1)
+   wr64(h + 24, entry_address(st))
+   wr64(h + 32, 64)
+   wr64(h + 40, shoff)
+   wr16(h + 52, 64)
+   wr16(h + 54, 56)
+   wr16(h + 58, 64)
+   wr16(h + 60, 8)
+   wr16(h + 62, 7)
+   wr16(h + 56, program_headers(st, h + 64))
+   return pwrite_all(load64(st + 88), h, 512, 0)
+
+fun program_headers(st, p):
+   end = load64(st + 96)
+   phdr(p, 1, 5, 0, 4194304, end)
+   n = 1
+   ro = load64(st + 248)
+   if load64(st + 256) > ro:
+      phdr(p + n * 56, 1, 4, ro, 4194304 + ro, load64(st + 256) - ro)
+      n = n + 1
+   da = load64(st + 264)
+   dend = load64(st + 272)
+   if load64(st + 280) > 4194304 + da:
+      phdr(p + n * 56, 1, 6, da, 4194304 + da, dend - da)
+      wr64(p + n * 56 + 40, load64(st + 280) - 4194304 - da)
+      n = n + 1
+   phdr(p + n * 56, 1685382481, 6, 0, 0, 0)
+   wr64(p + n * 56 + 48, 16)
+   return n + 1
+
+fun entry_address(st):
+   if load64(st + 232) == 1:
+      return 4194304 + load64(st + 240)
+   rec = sym_lookup(st, "_start")
+   return room_addr(st, load64(rec + 8), 1, load64(rec + 24))
+
+# a device or pipe (like /dev/null) is written in place, never replaced
+fun write_image(st):
+   out = load64(st + 184)
+   part = out
+   if load64(st + 328) == 0:
+      part = pool_join(st, out, ".part")
+   fd = open_new(part, 493)
+   store64(st + 88, fd)
+   i = 0
+   cyc i < load64(st + 56):
+      stream_block(st, i)
+      i = i + 1
+   if load64(st + 232) == 1:
+      write_stub(st)
+   shoff = write_tables(st)
+   write_headers(st, shoff)
+   syscall(57, fd)
+   if load64(st + 328) == 0:
+      if syscall(38, 0 - 100, part, 0 - 100, out) != 0:
+         die2("cannot rename", part)
+   return 0
+
+fun link(st):
+   i = 0
+   cyc i < load64(st + 56):
+      collect(st, i)
+      i = i + 1
+   if load64(st + 120) != 0:
+      die("nothing written")
+   find_entry(st)
+   layout(st)
+   grow_veneers(st)
+   i = 0
+   cyc i < load64(st + 56):
+      check_block(st, i)
+      i = i + 1
+   if load64(st + 120) != 0:
+      die("nothing written")
+   return write_image(st)
+
+# ---------------------------------------------------------------- command line
+fun add_arg(argv, p):
+   n = load64(argv)
+   if n >= 200000:
+      die("too many arguments")
+   store64(argv + 8 + n * 8, p)
+   store64(argv, n + 1)
+   return 0
+
+fun is_space(c):
+   return (c == 32) | (c == 9) | (c == 10) | (c == 13)
+
+# @file: arguments separated by white space; quotes keep spaces together
+fun response_file(st, argv, path):
+   fd = open_read(path)
+   size = file_size(fd)
+   if size > 67108864:
+      die2("response file too large", path)
+   buf = map_big(size + 8)
+   pread_all(fd, buf, size, 0)
+   syscall(57, fd)
+   i = 0
+   cyc i < size:
+      if is_space(load8(buf + i)):
+         i = i + 1
+      else:
+         q = 0
+         c = load8(buf + i)
+         if (c == 34) | (c == 39):
+            q = c
+            i = i + 1
+         start = i
+         more = 1
+         cyc more == 1:
+            more = 0
+            if i < size:
+               d = load8(buf + i)
+               if q == 0:
+                  if is_space(d) == 0:
+                     more = 1
+               else:
+                  if d != q:
+                     more = 1
+            if more == 1:
+               i = i + 1
+         store8(buf + i, 0)
+         add_arg(argv, buf + start)
+         i = i + 1
+   return 0
+
+fun read_args(st, argv):
+   buf = map_big(4194304)
+   fd = open_read("/proc/self/cmdline")
+   n = 0
+   got = 1
+   cyc got > 0:
+      got = syscall(63, fd, buf + n, 4194303 - n)
+      if got > 0:
+         n = n + got
+   syscall(57, fd)
+   i = 0
+   cyc (i < n) & (load8(buf + i) != 0):
+      i = i + 1
+   i = i + 1
+   cyc i < n:
+      p = buf + i
+      cyc load8(buf + i) != 0:
+         i = i + 1
+      i = i + 1
+      if load8(p) == 64:
+         response_file(st, argv, p + 1)
+      else:
+         add_arg(argv, p)
+   return 0
+
+fun parse_number(s):
+   v = 0
+   i = 0
+   cyc load8(s + i) != 0:
+      c = load8(s + i)
+      if (c < 48) | (c > 57) | (v > 1000000000):
+         die2("not a number", s)
+      v = v * 10 + c - 48
+      i = i + 1
+   return v
+
+fun option(st, argv, i):
+   a = load64(argv + 8 + i * 8)
+   if seq(a, "-o") | seq(a, "--block-dir") | seq(a, "--reach"):
+      if i + 1 >= load64(argv):
+         die2("option needs a value", a)
+      v = load64(argv + 16 + i * 8)
+      if seq(a, "-o"):
+         store64(st + 184, v)
+      if seq(a, "--block-dir"):
+         store64(st + 192, v)
+         store64(st + 296, 1)
+      if seq(a, "--reach"):
+         r = parse_number(v)
+         if (r < 256) | (r > 134217728):
+            die("--reach must be between 256 and 134217728")
+         store64(st + 168, r)
+      return i + 2
+   if seq(a, "-s"):
+      store64(st + 176, 1)
+      return i + 1
+   if seq(a, "--blockify"):
+      store64(st + 320, 1)
+      return i + 1
+   if seq(a, "-static") | seq(a, "--static") | seq(a, "-nostdlib"):
+      return i + 1
+   if load8(a) == 45:
+      if (load8(a + 1) == 108) | (load8(a + 1) == 76):
+         die2("libraries are not supported yet", a)
+      die2("unknown option", a)
+   n = load64(st + 208)
+   store64(load64(st + 200) + n * 8, a)
+   store64(st + 208, n + 1)
+   return i + 1
+
+# path with its last extension replaced
+fun with_ext(st, path, ext):
+   p = pool_dup(st, path)
+   i = slen(p) - 1
+   cyc (i > 0) & (load8(p + i) != 46) & (load8(p + i) != 47):
+      i = i - 1
+   if load8(p + i) == 46:
+      store8(p + i, 0)
+   return pool_join(st, p, ext)
+
+fun block_name(st, path):
+   p = pool_dup(st, base_name(path))
+   n = slen(p)
+   if ends_with(p, ".o"):
+      store8(p + n - 2, 0)
+   if ends_with(p, ".blk"):
+      store8(p + n - 4, 0)
+   return p
+
+fun num_str(st, v):
+   p = load64(st + 152) + 9000
+   num_into(p, v)
+   return pool_dup(st, p)
+
+fun input(st, i):
+   return load64(load64(st + 200) + i * 8)
+
+# decide every block's files before the work starts, so they can be removed after
+fun plan_inputs(st):
+   i = 0
+   cyc i < load64(st + 208):
+      src = input(st, i)
+      if ends_with(src, ".blk"):
+         add_block(st, src, with_ext(st, src, ".man"), block_name(st, src))
+      else:
+         stem = pool_join(st, load64(st + 192), "/")
+         stem = pool_join(st, stem, num_str(st, i))
+         stem = pool_join(st, stem, "-")
+         stem = pool_join(st, stem, base_name(src))
+         add_block(st, pool_join(st, stem, ".blk"), pool_join(st, stem, ".man"), block_name(st, src))
+      i = i + 1
+   return 0
+
+fun remove_temp(st, failed):
+   if load64(st + 296) == 0:
+      i = 0
+      cyc i < load64(st + 208):
+         if ends_with(input(st, i), ".blk") == 0:
+            syscall(35, 0 - 100, load64(blk_rec(st, i)), 0)
+            syscall(35, 0 - 100, load64(blk_rec(st, i) + 8), 0)
+         i = i + 1
+      syscall(35, 0 - 100, load64(st + 192), 512)
+   if (failed == 1) & (load64(st + 328) == 0):
+      syscall(35, 0 - 100, pool_join(st, load64(st + 184), ".part"), 0)
+   return 0
+
+fun has_prefix(s, p):
+   i = 0
+   cyc load8(p + i) != 0:
+      if load8(s + i) != load8(p + i):
+         return 0
+      i = i + 1
+   return 1
+
+# TMPDIR, else /tmp
+fun temp_root(st):
+   buf = map_big(262144)
+   fd = syscall(56, 0 - 100, "/proc/self/environ", 0, 0)
+   n = 0
+   if fd >= 0:
+      got = 1
+      cyc got > 0:
+         got = syscall(63, fd, buf + n, 262142 - n)
+         if got > 0:
+            n = n + got
+      syscall(57, fd)
+   store8(buf + n, 0)
+   i = 0
+   cyc i < n:
+      if has_prefix(buf + i, "TMPDIR="):
+         if load8(buf + i + 7) != 0:
+            return buf + i + 7
+      i = i + slen(buf + i) + 1
+   return "/tmp"
+
+# 0 missing or a regular file, 1 a device or pipe, 2 a directory
+fun out_kind(path):
+   sb = map_big(4096)
+   if syscall(79, 0 - 100, path, sb, 0) != 0:
+      return 0
+   kind = load64(sb + 16) & 61440
+   if kind == 16384:
+      return 2
+   if kind != 32768:
+      return 1
+   return 0
+
+# blockify one object at a time (each one is unmapped before the next), then link
+fun work(st):
+   i = 0
+   cyc i < load64(st + 208):
+      if ends_with(input(st, i), ".blk") == 0:
+         blockify(st, input(st, i), load64(blk_rec(st, i)), load64(blk_rec(st, i) + 8))
+      i = i + 1
+   return link(st)
+
+fun setup():
+   st = map_big(4096)
+   store64(st, map_big(536870912))
+   store64(st + 16, map_big(160000000))
+   store64(st + 32, map_big(524288))
+   store64(st + 40, 65535)
+   store64(st + 48, map_big(51200000))
+   store64(st + 64, map_big(536870912))
+   store64(st + 80, map_big(65664))
+   store64(st + 104, map_big(16000000))
+   store64(st + 128, map_big(512))
+   store64(st + 144, map_big(4096))
+   store64(st + 152, map_big(16384))
+   store64(st + 160, map_big(16384))
+   store64(st + 168, 134217728)
+   store64(st + 200, map_big(1600000))
+   sha_constants(load64(st + 144) + 768)
+   return st
+
+fun blockify_only(st):
+   if load64(st + 208) != 1:
+      die("--blockify takes exactly one object")
+   out = load64(st + 184)
+   if out == 0:
+      die("--blockify needs -o name.blk")
+   man = pool_join(st, out, ".man")
+   if ends_with(out, ".blk"):
+      man = with_ext(st, out, ".man")
+   return blockify(st, input(st, 0), out, man)
+
+fun main_entry():
+   st = setup()
+   argv = map_big(1600016)
+   read_args(st, argv)
+   i = 0
+   cyc i < load64(argv):
+      i = option(st, argv, i)
+   if load64(st + 208) == 0:
+      die("usage: proar_blklink [-o out] [-s] file.o ... (or --blockify file.o -o file.blk)")
+   if load64(st + 320) == 1:
+      blockify_only(st)
+      return 0
+   if load64(st + 184) == 0:
+      store64(st + 184, "a.out")
+   kind = out_kind(load64(st + 184))
+   if kind == 2:
+      die2("the output is a directory", load64(st + 184))
+   store64(st + 328, kind)
+   if load64(st + 192) == 0:
+      stem = pool_join(st, load64(st + 184), ".blocks.")
+      if kind == 1:
+         stem = pool_join(st, temp_root(st), "/proar_blklink.")
+      store64(st + 192, pool_join(st, stem, num_str(st, syscall(172))))
+   made = syscall(34, 0 - 100, load64(st + 192), 448)
+   if (made != 0) & ((made != (0 - 17)) | (kind == 1)):
+      die2("cannot create the block directory", load64(st + 192))
+   plan_inputs(st)
+   pid = syscall(220, 17, 0, 0, 0, 0)
+   if pid < 0:
+      die("cannot start a process")
+   if pid == 0:
+      work(st)
+      syscall(94, 0)
+   status = load64(st + 152) + 9500
+   store64(status, 0)
+   syscall(260, pid, status, 0, 0)
+   code = load64(status) & 65535
+   failed = 0
+   if code != 0:
+      failed = 1
+   remove_temp(st, failed)
+   if (code & 127) != 0:
+      die("the linker process was killed")
+   return (code >> 8) & 255
+
+rc = main_entry()
+return rc

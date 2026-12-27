@@ -45,3 +45,66 @@ jobs:
         with:
           name: P-Roar-arm64
           path: out/*
+
+  # The typed C compiler and block linker need compiler fixes newer than the v1.3.7 release:
+  # v1.3.7 silently miscompiles programs over 65,536 tokens, and proar_cc1 is larger.
+  cc1-arm64:
+    runs-on: ubuntu-24.04-arm
+    env:
+      INQ_REF: ci/pre-v2-verify
+    steps:
+      - name: Checkout P-Roar
+        uses: actions/checkout@v4
+      - name: Checkout Inquisition
+        uses: actions/checkout@v4
+        with:
+          repository: Bl00mingR0se/Inquisition-language
+          ref: ${{ env.INQ_REF }}
+          path: inq-src
+      - name: Build the current Inquisition toolchain from the v1.3.7 seeds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p sh_work inq-new
+          gh release download v1.3.7 -R Bl00mingR0se/Inquisition-language -p 'inq-arm64-*' -p SHA256SUMS.txt -D sh_work
+          (cd sh_work && diff <(grep "  inq-arm64-" SHA256SUMS.txt | sort -k2) <(sha256sum inq-arm64-* | sort -k2))
+          cd sh_work
+          for k in checker lex parse driver; do cp "inq-arm64-$k" "inq_$k"; done
+          cp inq-arm64-emit inq_arm64
+          chmod +x inq_*
+          build() { cp "$1" in.inq; rm -f tok.tmp ir.tmp out.elf; ./inq_driver; cp out.elf "$2"; chmod +x "$2"; }
+          for m in inq_checker inq_lex inq_parse inq_driver inq_arm64; do build "../inq-src/selfhost/$m.inq" "${m}_s2"; done
+          rm -f out.elf && ./inq_arm64_s2 && cp out.elf inq_arm64_s3 && chmod +x inq_arm64_s3
+          for m in inq_checker inq_lex inq_parse inq_driver; do cp "${m}_s2" "../inq-new/$m"; done
+          cp inq_arm64_s3 ../inq-new/inq_arm64
+      - name: Build the C compiler and linkers
+        run: |
+          set -euo pipefail
+          tools="proar_cc1 proar_blklink proar_chain_link proar_chain_emit"
+          for t in $tools; do python3 tests/cc1/check_names.py "tools/$t.inq"; done
+          mkdir -p out/cc1
+          for t in $tools; do
+            (cd inq-new && cp "../tools/$t.inq" in.inq && rm -f tok.tmp ir.tmp out.elf && ./inq_driver && cp out.elf "../out/cc1/$t")
+            chmod +x "out/cc1/$t"
+          done
+          cp -r include out/cc1/include
+      - name: Test the C compiler and linkers against gcc
+        env:
+          PROAR_BUILD: ${{ github.workspace }}/out/cc1
+        run: |
+          set -euo pipefail
+          for m in "" --blk --chain --blk-gcc --chain-gcc; do python3 tests/cc1/cc1_test.py $m; done
+          python3 tests/cc1/driver_test.py
+          python3 tests/cc1/blk_test.py --far
+          python3 tests/cc1/sha_test.py
+      - name: Compile and link with the compiler alone, then run the program
+        run: |
+          printf 'int main(void){ int s = 0; for (int i = 1; i <= 100; i++) s += i; return s == 5050 ? 7 : 1; }\n' > t.c
+          out/cc1/proar_cc1 t.c -o t
+          set +e; ./t; rc=$?; set -e
+          test "$rc" = 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: P-Roar-arm64-cc1
+          path: out/cc1/*

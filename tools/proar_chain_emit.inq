@@ -1,16 +1,26 @@
 # Copyright 2026 Bl00mingR0se
 # SPDX-License-Identifier: Apache-2.0
-# Apache License 2.0 - copied from Inquisition-language/bootstrap/p_roar_chain_emit_arm64.inq
-# P-Roar Chain-Emit V4-ARM64 (pure Inquisition, 128 KiB flat arena, Termux/aarch64 syscalls)
-# Finalizes chain_state.bin + chain_{text,rodata,data,syms,rels}.bin into
-# a runnable ELF64 ET_EXEC binary 'chain_linked.bin' atomically (.part -> renameat).
-# Uses state struct st to stay far below the 64-local x86_64 codegen limit.
+# P-Roar Chain-Emit V5 (pure Inquisition, aarch64 Linux syscalls)
+# Turns chain_state.bin + chain_{text,rodata,data,syms,rels}.bin (written by proar_chain_link)
+# into the static ELF64 executable chain_linked.bin (written to .part, then renamed).
+# Nothing is written when a symbol is undefined or a relocation cannot be applied.
+#
+# Layout: ELF header and program headers in the first 256 bytes; text at 256; rodata; start stub.
+# That is one read+execute segment. Data and bss are a second read+write segment on their own
+# 16 KiB page, so code is never writable. The stack is non-executable (PT_GNU_STACK).
+#
+# st slots (8 B each):
+#    0 state buffer   8 machine   16..56 sizes: text, rodata, data, bss, syms, rels
+#   64 syms   72 rels   80 hash table   88 hash mask   96 symbol count  104 rel count
+#  112 image  120 image size  200 errors  208 reported names (32)  216 reported count
+#  128 + class*8: address of each class   168 + class*8: file offset of each class
+#  class: 0 absolute, 1 text, 2 rodata, 3 data, 4 bss
 
 fun rd32(p):
    return load8(p) + load8(p + 1) * 256 + load8(p + 2) * 65536 + load8(p + 3) * 16777216
 
 fun rd64(p):
-   return rd32(p) + rd32(p + 4) * 65536 * 65536
+   return rd32(p) + (rd32(p + 4) << 32)
 
 fun wr16(p, v):
    store8(p, v & 255)
@@ -29,288 +39,459 @@ fun wr64(p, v):
    wr32(p + 4, (v >> 32) & 4294967295)
    return 0
 
-fun zero_mem(dst, n):
-   i = 0
-   cyc i < n:
-      store8(dst + i, 0)
-      i = i + 1
+fun slen(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
+
+fun puts_s(s):
+   return syscall(64, 1, s, slen(s))
+
+fun die(msg):
+   puts_s("chain_emit: error: ")
+   puts_s(msg)
+   puts_s("\n")
+   syscall(94, 1)
    return 0
 
-fun zeq(a, b):
+fun die_name(msg, name):
+   puts_s("chain_emit: error: ")
+   puts_s(msg)
+   puts_s(": ")
+   puts_s(name)
+   puts_s("\n")
+   syscall(94, 1)
+   return 0
+
+fun seq(a, b):
    i = 0
-   cyc i < 47:
-      ca = load8(a + i)
-      cb = load8(b + i)
-      if ca != cb:
-         return 0
-      if ca == 0:
+   cyc load8(a + i) == load8(b + i):
+      if load8(a + i) == 0:
          return 1
       i = i + 1
-   return 1
-
-fun stream_append(fd_dst, path, expected_sz, cbuf):
-   if expected_sz <= 0:
-      return 0
-   fd_s = syscall(56, 0 - 100, path, 0, 0)
-   if fd_s < 0:
-      return 0 - 1
-   rem = expected_sz
-   cyc rem > 0:
-      want = 49152
-      if rem < want:
-         want = rem
-      nr = syscall(63, fd_s, cbuf, want)
-      if nr <= 0:
-         syscall(57, fd_s)
-         return 0 - 2
-      nw = syscall(64, fd_dst, cbuf, nr)
-      if nw != nr:
-         syscall(57, fd_s)
-         return 0 - 3
-      rem = rem - nr
-   syscall(57, fd_s)
-   return expected_sz
-
-fun find_sym(fd_sym, sym_sz, symbuf, target_name):
-   syscall(62, fd_sym, 0, 0)
-   n = sym_sz / 64
-   i = 0
-   cyc i < n:
-      if syscall(63, fd_sym, symbuf, 64) != 64:
-         return 0 - 1
-      if zeq(symbuf, target_name) == 1:
-         return i
-      i = i + 1
-   return 0 - 1
-
-fun apply_reloc(buf, e_mach, r_type, SA, P):
-   if e_mach == 62:
-      if r_type == 1:
-         wr64(buf, SA)
-         return 8
-      if r_type == 2 or r_type == 4:
-         wr32(buf, (SA) - P)
-         return 4
-      if r_type == 10 or r_type == 11:
-         wr32(buf, SA)
-         return 4
-      return 0
-   if e_mach == 183:
-      if r_type == 257:
-         wr64(buf, SA)
-         return 8
-      if r_type == 282 or r_type == 283:
-         insn = rd32(buf)
-         imm26 = (((SA) - P) >> 2) & 67108863
-         wr32(buf, (insn & 4227858432) | imm26)
-         return 4
-      if r_type == 275:
-         insn = rd32(buf)
-         pg_s = (SA) & (0 - 4096)
-         pg_p = P & (0 - 4096)
-         imm21 = ((pg_s - pg_p) >> 12) & 2097151
-         lo2 = imm21 & 3
-         hi19 = (imm21 >> 2) & 524287
-         wr32(buf, (insn & 2667577375) | (lo2 << 29) | (hi19 << 5))
-         return 4
-      if r_type == 277:
-         insn = rd32(buf)
-         lo12 = (SA) & 4095
-         wr32(buf, (insn & 4290774015) | (lo12 << 10))
-         return 4
-      return 0
    return 0
 
-fun patch_all(st, fd_sym, fd_out):
-   lsz = load64(st + 104)
-   ssz = load64(st + 96)
-   if fd_sym < 0 or lsz <= 0:
-      return 0
-   fd_rel = syscall(56, 0 - 100, "chain_rels.bin", 0, 0)
-   if fd_rel < 0:
-      return 0
-   relbuf = load64(st + 24)
-   symbuf = load64(st + 16)
-   pbuf = load64(st + 40)
-   vbase = 4194304
-   open_rels = 0
-   n = lsz / 80
-   ri = 0
-   cyc ri < n:
-      if syscall(63, fd_rel, relbuf, 80) == 80:
-         rt = rd32(relbuf + 64)
-         if rt != 0:
-            if find_sym(fd_sym, ssz, symbuf, relbuf) >= 0:
-               ssec = rd64(symbuf + 56)
-               sva = load64(st + 120) + rd64(symbuf + 48)
-               if ssec == 2:
-                  sva = load64(st + 128) + rd64(symbuf + 48)
-               if ssec == 3:
-                  sva = load64(st + 136) + rd64(symbuf + 48)
-               if ssec == 4:
-                  sva = load64(st + 144) + rd64(symbuf + 48)
-               pfoff = 120 + rd64(relbuf + 48)
-               if rd32(relbuf + 72) == 3:
-                  pfoff = load64(st + 112) + rd64(relbuf + 48)
-               syscall(62, fd_out, pfoff, 0)
-               syscall(63, fd_out, pbuf, 8)
-               plen = apply_reloc(pbuf, rd32(relbuf + 68), rt, sva + rd64(relbuf + 56), vbase + pfoff)
-               if plen > 0:
-                  syscall(62, fd_out, pfoff, 0)
-                  syscall(64, fd_out, pbuf, plen)
-               else:
-                  open_rels = open_rels + 1
-            else:
-               open_rels = open_rels + 1
-      ri = ri + 1
-   syscall(57, fd_rel)
-   return open_rels
+fun map_anon(n):
+   if n < 1:
+      n = 1
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if (p <= 0) & (p > (0 - 4096)):
+      die("out of memory")
+   return p
 
-fun write_hdr(st, entry, filesz, memsz, seg_flags):
-   hdr = load64(st + 0)
+fun read_file_into(path, p, n):
+   if n == 0:
+      return 0
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      die_name("cannot open", path)
+   done = 0
+   cyc done < n:
+      r = syscall(63, fd, p + done, n - done)
+      if r <= 0:
+         die_name("chain file is shorter than recorded; delete chain_* and relink", path)
+      done = done + r
+   syscall(57, fd)
+   return 0
+
+fun hash_name(s):
+   h = 5381
+   i = 0
+   cyc load8(s + i) != 0:
+      h = h * 33 + load8(s + i)
+      i = i + 1
+   return h
+
+# hash slot holding name, or the empty slot where it belongs
+fun find_slot(st, name):
+   table = load64(st + 80)
+   mask = load64(st + 88)
+   i = hash_name(name) & mask
+   cyc load64(table + i * 8) != 0:
+      rec = load64(st + 64) + (load64(table + i * 8) - 1) * 256
+      if seq(rec, name):
+         return table + i * 8
+      i = (i + 1) & mask
+   return table + i * 8
+
+fun lookup(st, name):
+   slot = find_slot(st, name)
+   if load64(slot) == 0:
+      return 0
+   return load64(st + 64) + (load64(slot) - 1) * 256
+
+fun build_table(st):
+   n = load64(st + 96)
+   size = 1024
+   cyc size < n * 2:
+      size = size * 2
+   store64(st + 80, map_anon(size * 8))
+   store64(st + 88, size - 1)
+   i = 0
+   cyc i < n:
+      rec = load64(st + 64) + i * 256
+      store8(rec + 231, 0)
+      slot = find_slot(st, rec)
+      if load64(slot) == 0:
+         store64(slot, i + 1)
+      else:
+         old = load64(st + 64) + (load64(slot) - 1) * 256
+         of = load64(old + 248)
+         nf = load64(rec + 248)
+         if (nf & 1) == 0:
+            if (of & 1) != 0:
+               store64(slot, i + 1)
+            else:
+               if ((of & 2) != 0) & ((nf & 2) != 0):
+                  die_name("duplicate symbol", rec)
+      i = i + 1
+   return 0
+
+fun report_undefined(st, name):
+   list = load64(st + 208)
+   n = load64(st + 216)
+   i = 0
+   cyc i < n:
+      if seq(load64(list + i * 8), name):
+         return 0
+      i = i + 1
+   if n < 32:
+      store64(list + n * 8, name)
+      store64(st + 216, n + 1)
+      puts_s("chain_emit: error: undefined symbol: ")
+      puts_s(name)
+      puts_s("\n")
+   return 0
+
+# 0 ok, 1 unknown type, 2 value out of range
+fun reloc_x86(p, type, sa, at):
+   if (type == 1) | (type == 24):
+      if type == 24:
+         sa = sa - at
+      wr64(p, sa)
+      return 0
+   if (type == 2) | (type == 4):
+      v = sa - at
+      if (v < (0 - 2147483648)) | (v > 2147483647):
+         return 2
+      wr32(p, v)
+      return 0
+   if type == 10:
+      if (sa < 0) | (sa > 4294967295):
+         return 2
+      wr32(p, sa)
+      return 0
+   if type == 11:
+      if (sa < (0 - 2147483648)) | (sa > 2147483647):
+         return 2
+      wr32(p, sa)
+      return 0
+   return 1
+
+fun set_imm12(p, v):
+   wr32(p, (rd32(p) & 4290774015) | (v << 10))
+   return 0
+
+fun reloc_a64(p, type, sa, at):
+   if type == 257:
+      wr64(p, sa)
+      return 0
+   if type == 260:
+      wr64(p, sa - at)
+      return 0
+   if type == 258:
+      if (sa < 0) | (sa > 4294967295):
+         return 2
+      wr32(p, sa)
+      return 0
+   if type == 261:
+      v = sa - at
+      if (v < (0 - 2147483648)) | (v > 2147483647):
+         return 2
+      wr32(p, v)
+      return 0
+   if (type == 275) | (type == 276):
+      d = (sa & (0 - 4096)) - (at & (0 - 4096))
+      if (d < (0 - 4294967296)) | (d >= 4294967296):
+         return 2
+      imm = (d >> 12) & 2097151
+      wr32(p, (rd32(p) & 2667577375) | ((imm & 3) << 29) | ((imm >> 2) << 5))
+      return 0
+   if (type == 282) | (type == 283):
+      v = sa - at
+      if (v < (0 - 134217728)) | (v >= 134217728) | ((v & 3) != 0):
+         return 2
+      wr32(p, (rd32(p) & 4227858432) | ((v >> 2) & 67108863))
+      return 0
+   if (type == 277) | (type == 278):
+      set_imm12(p, sa & 4095)
+      return 0
+   sh = 0 - 1
+   if type == 284:
+      sh = 1
+   if type == 285:
+      sh = 2
+   if type == 286:
+      sh = 3
+   if type == 299:
+      sh = 4
+   if sh > 0:
+      if (sa & ((1 << sh) - 1)) != 0:
+         return 2
+      set_imm12(p, (sa & 4095) >> sh)
+      return 0
+   return 1
+
+fun one_reloc(st, rel):
+   psec = load64(rel + 256) & 255
+   weak_ref = (load64(rel + 256) >> 8) & 1
+   if (psec < 1) | (psec > 3):
+      die("corrupt chain_rels.bin")
+   store8(rel + 231, 0)
+   type = rd32(rel + 248)
+   mach = rd32(rel + 252)
+   off = load64(rel + 232)
+   if load8(rel) != 0:
+      rec = lookup(st, rel)
+      if rec != 0:
+         cls = load64(rec + 240)
+         val = load64(rec + 232)
+      else:
+         if weak_ref == 0:
+            report_undefined(st, rel)
+            store64(st + 200, load64(st + 200) + 1)
+            return 0
+         cls = 0
+         val = 0
+   else:
+      val = load64(rel + 8)
+      cls = load64(rel + 16)
+   if (cls < 0) | (cls > 4):
+      die("corrupt symbol class")
+   sa = val + load64(rel + 240)
+   if cls != 0:
+      sa = sa + load64(st + 128 + cls * 8)
+   width = 4
+   if (type == 257) | (type == 260):
+      width = 8
+   if (mach == 62) & ((type == 1) | (type == 24)):
+      width = 8
+   if (off < 0) | (off + width > load64(st + 8 + psec * 8)):
+      die("relocation outside its section")
+   p = load64(st + 112) + load64(st + 168 + psec * 8) + off
+   at = load64(st + 128 + psec * 8) + off
+   if mach == 62:
+      rc = reloc_x86(p, type, sa, at)
+   else:
+      rc = reloc_a64(p, type, sa, at)
+   if rc == 1:
+      die("unsupported relocation type")
+   if rc == 2:
+      die_name("relocation out of range or misaligned", rel)
+   return 0
+
+fun apply_all(st):
+   n = load64(st + 104)
+   i = 0
+   cyc i < n:
+      one_reloc(st, load64(st + 72) + i * 264)
+      i = i + 1
+   return 0
+
+fun round_up(v, a):
+   return ((v + a - 1) / a) * a
+
+# program header at p
+fun phdr(p, type, flags, off, va, filesz, memsz, al):
+   wr32(p, type)
+   wr32(p + 4, flags)
+   wr64(p + 8, off)
+   wr64(p + 16, va)
+   wr64(p + 24, va)
+   wr64(p + 32, filesz)
+   wr64(p + 40, memsz)
+   return wr64(p + 48, al)
+
+fun write_stub(p, mach, stub_va, main_va):
+   if mach == 62:
+      # mov rdi,[rsp]; lea rsi,[rsp+8]; lea rdx,[rsi+rdi*8+8]; call main
+      store8(p + 0, 72)
+      store8(p + 1, 139)
+      store8(p + 2, 60)
+      store8(p + 3, 36)
+      store8(p + 4, 72)
+      store8(p + 5, 141)
+      store8(p + 6, 116)
+      store8(p + 7, 36)
+      store8(p + 8, 8)
+      store8(p + 9, 72)
+      store8(p + 10, 141)
+      store8(p + 11, 84)
+      store8(p + 12, 254)
+      store8(p + 13, 8)
+      store8(p + 14, 232)
+      wr32(p + 15, main_va - (stub_va + 19))
+      # mov rdi,rax; mov eax,231 (exit_group); syscall
+      store8(p + 19, 72)
+      store8(p + 20, 137)
+      store8(p + 21, 199)
+      store8(p + 22, 184)
+      wr32(p + 23, 231)
+      store8(p + 27, 15)
+      store8(p + 28, 5)
+      return 29
+   wr32(p + 0, 4181722080)
+   wr32(p + 4, 2432705505)
+   wr32(p + 8, 2332036130)
+   wr32(p + 12, 2432704578)
+   wr32(p + 16, 2483027968 | (((main_va - (stub_va + 16)) >> 2) & 67108863))
+   wr32(p + 20, 3531606984)
+   wr32(p + 24, 3556769793)
+   return 28
+
+fun load_inputs(st):
+   buf = load64(st + 0)
+   fd = syscall(56, 0 - 100, "chain_state.bin", 0, 0)
+   if fd < 0:
+      die("missing chain_state.bin")
+   n = syscall(63, fd, buf, 56)
+   syscall(57, fd)
+   if (n != 56) | (rd32(buf) != 1280197201):
+      die("chain_state.bin is from another linker version; delete chain_* and relink")
+   store64(st + 8, rd32(buf + 4))
+   i = 0
+   cyc i < 6:
+      v = rd64(buf + 8 + i * 8)
+      if (v < 0) | (v > 1073741824):
+         die("corrupt chain_state.bin")
+      store64(st + 16 + i * 8, v)
+      i = i + 1
+   if (load64(st + 8) != 183) & (load64(st + 8) != 62):
+      die("unsupported machine")
+   ssz = load64(st + 48)
+   lsz = load64(st + 56)
+   store64(st + 64, map_anon(ssz))
+   store64(st + 72, map_anon(lsz))
+   read_file_into("chain_syms.bin", load64(st + 64), ssz)
+   read_file_into("chain_rels.bin", load64(st + 72), lsz)
+   store64(st + 96, ssz / 256)
+   store64(st + 104, lsz / 264)
+   return 0
+
+fun emit_program(st):
+   mach = load64(st + 8)
+   tsz = load64(st + 16)
+   rsz = load64(st + 24)
+   dsz = load64(st + 32)
+   bsz = load64(st + 40)
    vbase = 4194304
-   zero_mem(hdr, 120)
-   store8(hdr + 0, 127)
-   store8(hdr + 1, 69)
-   store8(hdr + 2, 76)
-   store8(hdr + 3, 70)
-   store8(hdr + 4, 2)
-   store8(hdr + 5, 1)
-   store8(hdr + 6, 1)
-   wr16(hdr + 16, 2)
-   wr16(hdr + 18, load64(st + 56))
-   wr32(hdr + 20, 1)
-   wr64(hdr + 24, entry)
-   wr64(hdr + 32, 64)
-   wr16(hdr + 52, 64)
-   wr16(hdr + 54, 56)
-   wr16(hdr + 56, 1)
-   wr32(hdr + 64, 1)
-   wr32(hdr + 68, seg_flags)
-   wr64(hdr + 72, 0)
-   wr64(hdr + 80, vbase)
-   wr64(hdr + 88, vbase)
-   wr64(hdr + 96, filesz)
-   wr64(hdr + 104, memsz)
-   wr64(hdr + 112, 4096)
+   rod_off = round_up(256 + tsz, 256)
+   stub_off = round_up(rod_off + rsz, 16)
+
+   build_table(st)
+   start = lookup(st, "_start")
+   mn = lookup(st, "main")
+   use_stub = 0
+   store64(st + 128 + 8, vbase + 256)
+   store64(st + 128 + 16, vbase + rod_off)
+   entry = 0
+   if start != 0:
+      if load64(start + 240) != 1:
+         die("_start is not in the code section")
+      entry = vbase + 256 + load64(start + 232)
+      rx_end = rod_off + rsz
+   else:
+      if mn == 0:
+         die("no main or _start symbol")
+      if load64(mn + 240) != 1:
+         die("main is not a function")
+      use_stub = 1
+      entry = vbase + stub_off
+      rx_end = stub_off + 32
+
+   have_rw = 0
+   if dsz + bsz > 0:
+      have_rw = 1
+   dfoff = round_up(rx_end, 256)
+   dva = vbase + round_up(dfoff, 16384) + (dfoff & 16383)
+   store64(st + 128 + 24, dva)
+   store64(st + 128 + 32, dva + round_up(dsz, 256))
+   store64(st + 168 + 8, 256)
+   store64(st + 168 + 16, rod_off)
+   store64(st + 168 + 24, dfoff)
+   fsize = rx_end
+   if have_rw:
+      fsize = dfoff + dsz
+
+   img = map_anon(fsize + 4096)
+   store64(st + 112, img)
+   store64(st + 120, fsize)
+   read_file_into("chain_text.bin", img + 256, tsz)
+   read_file_into("chain_rodata.bin", img + rod_off, rsz)
+   if have_rw:
+      read_file_into("chain_data.bin", img + dfoff, dsz)
+   if use_stub:
+      write_stub(img + stub_off, mach, vbase + stub_off, vbase + 256 + load64(mn + 232))
+
+   apply_all(st)
+   if load64(st + 200) != 0:
+      die("undefined symbols; nothing written")
+
+   store8(img + 0, 127)
+   store8(img + 1, 69)
+   store8(img + 2, 76)
+   store8(img + 3, 70)
+   store8(img + 4, 2)
+   store8(img + 5, 1)
+   store8(img + 6, 1)
+   wr16(img + 16, 2)
+   wr16(img + 18, mach)
+   wr32(img + 20, 1)
+   wr64(img + 24, entry)
+   wr64(img + 32, 64)
+   wr16(img + 52, 64)
+   wr16(img + 54, 56)
+   phn = 2
+   if have_rw:
+      phn = 3
+   wr16(img + 56, phn)
+   phdr(img + 64, 1, 5, 0, vbase, rx_end, rx_end, 16384)
+   p = img + 120
+   if have_rw:
+      phdr(p, 1, 6, dfoff, dva, dsz, round_up(dsz, 256) + bsz, 16384)
+      p = p + 56
+   phdr(p, 1685382481, 6, 0, 0, 0, 0, 16)
+   return 0
+
+fun write_output(st):
+   fd = syscall(56, 0 - 100, "chain_linked.bin.part", 577, 493)
+   if fd < 0:
+      die("cannot create chain_linked.bin.part")
+   done = 0
+   n = load64(st + 120)
+   cyc done < n:
+      w = syscall(64, fd, load64(st + 112) + done, n - done)
+      if w <= 0:
+         die("write failed (disk full?)")
+      done = done + w
+   syscall(57, fd)
+   if syscall(38, 0 - 100, "chain_linked.bin.part", 0 - 100, "chain_linked.bin") != 0:
+      die("cannot rename chain_linked.bin.part")
    return 0
 
 fun run_emit(st):
-   sbuf = load64(st + 32)
-   fd_st = syscall(56, 0 - 100, "chain_state.bin", 0, 0)
-   if fd_st < 0:
-      say("ERR: missing chain_state.bin")
-      return 2
-   if syscall(63, fd_st, sbuf, 56) != 56 or rd32(sbuf + 0) != 1280197200:
-      syscall(57, fd_st)
-      say("ERR: bad chain_state.bin")
-      return 3
-   syscall(57, fd_st)
-
-   store64(st + 56, rd32(sbuf + 4))
-   store64(st + 64, rd64(sbuf + 8))
-   store64(st + 72, rd64(sbuf + 16))
-   store64(st + 80, rd64(sbuf + 24))
-   store64(st + 88, rd64(sbuf + 32))
-   store64(st + 96, rd64(sbuf + 40))
-   store64(st + 104, rd64(sbuf + 48))
-
-   vbase = 4194304
-   dat_foff = 120 + load64(st + 64) + load64(st + 72)
-   filesz = dat_foff + load64(st + 80)
-   memsz = filesz + load64(st + 88)
-   store64(st + 112, dat_foff)
-   store64(st + 120, vbase + 120)
-   store64(st + 128, vbase + 120 + load64(st + 64))
-   store64(st + 136, vbase + dat_foff)
-   store64(st + 144, vbase + filesz)
-
-   seg_flags = 5
-   if load64(st + 80) > 0 or load64(st + 88) > 0:
-      seg_flags = 7
-
-   use_stub = 0
-   main_va = load64(st + 120)
-   entry = load64(st + 120)
-   fd_sym = syscall(56, 0 - 100, "chain_syms.bin", 0, 0)
-   if fd_sym >= 0 and load64(st + 96) > 0:
-      idx = find_sym(fd_sym, load64(st + 96), load64(st + 16), "_start")
-      if idx >= 0:
-         entry = load64(st + 120) + rd64(load64(st + 16) + 48)
-      else:
-         idx = find_sym(fd_sym, load64(st + 96), load64(st + 16), "main")
-         if idx >= 0:
-            main_va = load64(st + 120) + rd64(load64(st + 16) + 48)
-            if load64(st + 56) == 62:
-               use_stub = 1
-               entry = vbase + filesz
-               filesz = filesz + 15
-               memsz = memsz + 15
-            else:
-               if load64(st + 56) == 183:
-                  use_stub = 2
-                  entry = vbase + filesz
-                  filesz = filesz + 12
-                  memsz = memsz + 12
-               else:
-                  entry = main_va
-
-   write_hdr(st, entry, filesz, memsz, seg_flags)
-
-   fd_out = syscall(56, 0 - 100, "chain_linked.bin.part", 578, 493)
-   if fd_out < 0:
-      if fd_sym >= 0:
-         syscall(57, fd_sym)
-      return 4
-   syscall(64, fd_out, load64(st + 0), 120)
-   cbuf = load64(st + 8)
-   if stream_append(fd_out, "chain_text.bin", load64(st + 64), cbuf) < 0 or stream_append(fd_out, "chain_rodata.bin", load64(st + 72), cbuf) < 0 or stream_append(fd_out, "chain_data.bin", load64(st + 80), cbuf) < 0:
-      syscall(57, fd_out)
-      if fd_sym >= 0:
-         syscall(57, fd_sym)
-      return 5
-
-   if use_stub == 1:
-      sb = load64(st + 40)
-      store8(sb + 0, 232)
-      wr32(sb + 1, main_va - (entry + 5))
-      store8(sb + 5, 72)
-      store8(sb + 6, 137)
-      store8(sb + 7, 199)
-      store8(sb + 8, 184)
-      wr32(sb + 9, 60)
-      store8(sb + 13, 15)
-      store8(sb + 14, 5)
-      syscall(64, fd_out, sb, 15)
-   if use_stub == 2:
-      sb = load64(st + 40)
-      imm26 = ((main_va - entry) >> 2) & 67108863
-      wr32(sb + 0, 2483027968 | imm26)
-      wr32(sb + 4, 3531606952)
-      wr32(sb + 8, 3556769793)
-      syscall(64, fd_out, sb, 12)
-   open_rels = patch_all(st, fd_sym, fd_out)
-   if fd_sym >= 0:
-      syscall(57, fd_sym)
-   syscall(57, fd_out)
-   syscall(38, 0 - 100, "chain_linked.bin.part", 0 - 100, "chain_linked.bin")
-   if open_rels > 0:
-      say("WARN: unresolved relocations remain")
-      return 20
-   say("P-Roar Chain-Emit V4-ARM64 OK")
+   load_inputs(st)
+   emit_program(st)
+   write_output(st)
+   puts_s("P-Roar Chain-Emit V5 OK\n")
    return 0
 
-arena = syscall(222, 0, 131072, 3, 34, 0 - 1, 0)
-if arena <= 0:
+mem = syscall(222, 0, 65536, 3, 34, 0 - 1, 0)
+if (mem <= 0) & (mem > (0 - 4096)):
    return 1
-st = arena + 49824
-zero_mem(st, 256)
-store64(st + 0, arena)
-store64(st + 8, arena + 256)
-store64(st + 16, arena + 49408)
-store64(st + 24, arena + 49536)
-store64(st + 32, arena + 49664)
-store64(st + 40, arena + 49760)
+st = mem
+store64(st + 0, mem + 4096)
+store64(st + 208, mem + 8192)
 rc = run_emit(st)
-syscall(215, arena, 131072)
 return rc

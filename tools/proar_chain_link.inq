@@ -1,15 +1,26 @@
 # Copyright 2026 Bl00mingR0se
 # SPDX-License-Identifier: Apache-2.0
-# Apache License 2.0 - copied from Inquisition-language/bootstrap/p_roar_chain_link_arm64.inq
-# P-Roar Chain-Link V3-ARM64 (pure Inquisition, 128 KiB flat arena, Termux/aarch64 syscalls)
-# Same crash-safe pairwise incremental linker as V2, using state struct st
-# so every function and top-level scope stays far below the 64-local limit.
-# Arena layout (131072 bytes):
-#        0 .. 65536 : incoming out.o ET_REL buffer (64 KiB)
-#    65536 .. 65664 : scratch sym record (128 B)
-#    65664 .. 65792 : scratch reloc record (128 B)
-#    65792 .. 65888 : chain_state.bin buffer (96 B)
-#    65920 .. 66432 : state struct st (8-byte slots)
+# P-Roar Chain-Link V4 (pure Inquisition, aarch64 Linux syscalls)
+# Incremental linker: each run adds ./out.o (ELF64 ET_REL) to ./chain_{text,rodata,data,syms,rels}.bin
+# and records the sizes in ./chain_state.bin. proar_chain_emit turns those into chain_linked.bin.
+# 64-bit objects only, by design.
+#
+# sym record (256 B): 0 name[232], 232 offset in its class, 240 class, 248 flags (1 weak, 2 strict)
+#   class: 0 absolute, 1 text, 2 rodata, 3 data, 4 bss
+# reloc record (264 B): 0 name[232], 232 offset, 240 addend, 248 type, 252 machine,
+#   256 class patched (+256 for a weak reference)
+#   A reloc against a local or section symbol stores name[0]=0, name+8=target offset, name+16=class.
+# state (56 B): magic (4), machine (4), text, rodata, data, bss, syms bytes, rels bytes
+#
+# strict: the object came from proar_cc1 (local symbol $proar.cc1). Two strict definitions of the
+# same global name are a link error.
+#
+# st slots (8 B each):
+#    0 object   8 object size   16 record buffer   24 zero buffer (256 B)
+#   32 machine 40 text size   48 rodata size   56 data size   64 bss size   72 syms size   80 rels size
+#   88 section headers   96 section count  104 section names   112 section map (class, base per section)
+#  120 symbols  128 symbol count  136 strings  144 string bytes  152 strict
+#  160 fd text  168 fd rodata  176 fd data  184 fd syms  192 fd rels  200 section name bytes
 
 fun rd16(p):
    return load8(p) + load8(p + 1) * 256
@@ -18,7 +29,7 @@ fun rd32(p):
    return load8(p) + load8(p + 1) * 256 + load8(p + 2) * 65536 + load8(p + 3) * 16777216
 
 fun rd64(p):
-   return rd32(p) + rd32(p + 4) * 65536 * 65536
+   return rd32(p) + (rd32(p + 4) << 32)
 
 fun wr32(p, v):
    store8(p, v & 255)
@@ -39,273 +50,430 @@ fun zero_mem(dst, n):
       i = i + 1
    return 0
 
-fun copy_z(dst, src, maxn):
-   i = 0
-   cyc i < maxn:
-      b = load8(src + i)
-      store8(dst + i, b)
-      if b == 0:
-         return i
-      i = i + 1
-   store8(dst + maxn, 0)
-   return maxn
+fun slen(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
 
-fun open_trunc_to(path, target_sz):
-   fd = syscall(56, 0 - 100, path, 66, 420)
-   if fd < 0:
-      return 0 - 1
-   cur = syscall(62, fd, 0, 2)
-   if cur > target_sz:
-      syscall(46, fd, target_sz)
-   syscall(62, fd, target_sz, 0)
-   return fd
+fun puts_s(s):
+   return syscall(64, 1, s, slen(s))
 
-fun save_state(sbuf, mach, tsz, rsz, dsz, bsz):
-   fd_s = syscall(56, 0 - 100, "chain_state.bin.part", 577, 420)
-   if fd_s < 0:
-      return 0 - 1
-   wr32(sbuf + 0, 1280197200)
-   wr32(sbuf + 4, mach)
-   wr64(sbuf + 8, tsz)
-   wr64(sbuf + 16, rsz)
-   wr64(sbuf + 24, dsz)
-   wr64(sbuf + 32, bsz)
-   nw = syscall(64, fd_s, sbuf, 56)
-   syscall(57, fd_s)
-   if nw != 56:
-      return 0 - 2
-   return syscall(38, 0 - 100, "chain_state.bin.part", 0 - 100, "chain_state.bin")
-
-# st layout (8-byte slots):
-#   0:arena, 8:symbuf, 16:relbuf, 24:sbuf
-#  32:c_mach, 40:c_tsz, 48:c_rsz, 56:c_dsz, 64:c_bsz, 72:c_ssz, 80:c_lsz
-#  88:e_mach, 96:e_shoff, 104:e_shentsz, 112:e_shnum, 120:e_shstr
-# 128:text_si, 136:text_off, 144:text_sz
-# 152:rod_si,  160:rod_off,  168:rod_sz
-# 176:dat_si,  184:dat_off,  192:dat_sz
-# 200:bss_si,  208:bss_sz
-# 216:sym_off, 224:sym_sz,   232:str_off
-# 240:rtxt_off, 248:rtxt_sz, 256:rdat_off, 264:rdat_sz
-# 272:fd_txt, 280:fd_rod, 288:fd_dat, 296:fd_sym, 304:fd_rel
-# 312:new_ssz, 320:new_lsz
-
-fun scan_sections(st):
-   arena = load64(st + 0)
-   e_shoff = load64(st + 96)
-   e_shentsz = load64(st + 104)
-   e_shnum = load64(st + 112)
-   e_shstr = load64(st + 120)
-   si = 0
-   cyc si < e_shnum:
-      sh = arena + e_shoff + si * e_shentsz
-      styp = rd32(sh + 4)
-      sflg = rd64(sh + 8)
-      soff = rd64(sh + 24)
-      ssz = rd64(sh + 32)
-      sinf = rd32(sh + 44)
-      if styp == 1 and (sflg & 4) != 0 and load64(st + 144) == 0:
-         store64(st + 128, si)
-         store64(st + 136, soff)
-         store64(st + 144, ssz)
-      if styp == 1 and (sflg & 2) != 0 and (sflg & 4) == 0 and (sflg & 1) == 0 and load64(st + 168) == 0:
-         store64(st + 152, si)
-         store64(st + 160, soff)
-         store64(st + 168, ssz)
-      if styp == 1 and (sflg & 2) != 0 and (sflg & 1) != 0 and (sflg & 4) == 0 and load64(st + 192) == 0:
-         store64(st + 176, si)
-         store64(st + 184, soff)
-         store64(st + 192, ssz)
-      if styp == 8 and (sflg & 2) != 0 and (sflg & 1) != 0 and load64(st + 208) == 0:
-         store64(st + 200, si)
-         store64(st + 208, ssz)
-      if styp == 2:
-         store64(st + 216, soff)
-         store64(st + 224, ssz)
-      if styp == 3 and load64(st + 232) == 0 and si != e_shstr:
-         store64(st + 232, soff)
-      if styp == 4:
-         if sinf == load64(st + 128) and load64(st + 128) != 0:
-            store64(st + 240, soff)
-            store64(st + 248, ssz)
-         else:
-            if sinf == load64(st + 176) and load64(st + 176) != 0:
-               store64(st + 256, soff)
-               store64(st + 264, ssz)
-            else:
-               if load64(st + 248) == 0:
-                  store64(st + 240, soff)
-                  store64(st + 248, ssz)
-      si = si + 1
+fun die(msg):
+   puts_s("chain_link: error: ")
+   puts_s(msg)
+   puts_s("\n")
+   syscall(94, 1)
    return 0
 
-fun append_syms(st):
-   arena = load64(st + 0)
-   symbuf = load64(st + 8)
-   sym_off = load64(st + 216)
-   sym_sz = load64(st + 224)
-   str_off = load64(st + 232)
-   fd_sym = load64(st + 296)
-   if sym_sz == 0 or str_off == 0:
+fun die_name(msg, name):
+   puts_s("chain_link: error: ")
+   puts_s(msg)
+   puts_s(": ")
+   puts_s(name)
+   puts_s("\n")
+   syscall(94, 1)
+   return 0
+
+fun seq(a, b):
+   i = 0
+   cyc load8(a + i) == load8(b + i):
+      if load8(a + i) == 0:
+         return 1
+      i = i + 1
+   return 0
+
+fun starts(s, pre):
+   i = 0
+   cyc load8(pre + i) != 0:
+      if load8(s + i) != load8(pre + i):
+         return 0
+      i = i + 1
+   return 1
+
+fun need(st, off, len):
+   # [off, off+len) must lie inside the object
+   size = load64(st + 8)
+   if (off < 0) | (len < 0):
+      die("corrupt object (negative range)")
+   if off > size:
+      die("corrupt object (offset past end)")
+   if len > size - off:
+      die("corrupt object (range past end)")
+   return 0
+
+fun write_all(fd, p, n):
+   done = 0
+   cyc done < n:
+      w = syscall(64, fd, p + done, n - done)
+      if w <= 0:
+         die("write failed (disk full?)")
+      done = done + w
+   return 0
+
+fun open_chain(path, size):
+   fd = syscall(56, 0 - 100, path, 66, 420)
+   if fd < 0:
+      die_name("cannot open", path)
+   cur = syscall(62, fd, 0, 2)
+   if cur < size:
+      die_name("chain file is shorter than recorded; delete chain_* and relink", path)
+   if cur > size:
+      syscall(46, fd, size)
+   syscall(62, fd, size, 0)
+   return fd
+
+fun map_object(st):
+   fd = syscall(56, 0 - 100, "out.o", 0, 0)
+   if fd < 0:
+      die("missing out.o")
+   size = syscall(62, fd, 0, 2)
+   if size < 64:
+      die("out.o is too small to be an object file")
+   p = syscall(222, 0, size, 1, 2, fd, 0)
+   syscall(57, fd)
+   if (p <= 0) & (p > (0 - 4096)):
+      die("cannot map out.o")
+   store64(st + 0, p)
+   store64(st + 8, size)
+   if (load8(p) != 127) | (load8(p + 1) != 69) | (load8(p + 2) != 76) | (load8(p + 3) != 70):
+      die("out.o is not an ELF file")
+   if load8(p + 4) != 2:
+      die("32-bit objects are not supported (64-bit only, by design)")
+   if load8(p + 5) != 1:
+      die("big-endian objects are not supported")
+   if rd16(p + 16) != 1:
+      die("out.o is not a relocatable object")
+   mach = rd16(p + 18)
+   if (mach != 183) & (mach != 62):
+      die("unsupported machine (ARM64 and x86-64 only)")
+   if load64(st + 32) == 0:
+      store64(st + 32, mach)
+   if load64(st + 32) != mach:
+      die("objects for different machines cannot be linked together")
+   return 0
+
+fun read_headers(st):
+   p = load64(st + 0)
+   shoff = rd64(p + 40)
+   shentsz = rd16(p + 58)
+   shnum = rd16(p + 60)
+   shstr = rd16(p + 62)
+   if (shnum == 0) | (shentsz != 64):
+      die("unsupported section header layout")
+   need(st, shoff, shnum * 64)
+   if shstr >= shnum:
+      die("bad section name table")
+   store64(st + 88, p + shoff)
+   store64(st + 96, shnum)
+   names = p + shoff + shstr * 64
+   need(st, rd64(names + 24), rd64(names + 32))
+   store64(st + 104, p + rd64(names + 24))
+   store64(st + 200, rd64(names + 32))
+   if rd64(names + 32) > 0:
+      if load8(load64(st + 104) + rd64(names + 32) - 1) != 0:
+         die("unterminated section name table")
+   map = syscall(222, 0, shnum * 16 + 4096, 3, 34, 0 - 1, 0)
+   if (map <= 0) & (map > (0 - 4096)):
+      die("out of memory")
+   store64(st + 112, map)
+   return 0
+
+# classify every section; 0 means "not loaded"
+fun section_class(st, sh):
+   type = rd32(sh + 4)
+   flags = rd64(sh + 8)
+   if (flags & 2) == 0:
       return 0
-   n = sym_sz / 24
-   k = 0
+   if rd32(sh + 0) >= load64(st + 200):
+      die("bad section name offset")
+   name = load64(st + 104) + rd32(sh + 0)
+   if starts(name, ".eh_frame") | starts(name, ".note"):
+      return 0
+   if (flags & 1024) != 0:
+      die_name("thread-local sections are not supported", name)
+   if type == 1:
+      if (flags & 4) != 0:
+         return 1
+      if (flags & 1) != 0:
+         return 3
+      return 2
+   if type == 8:
+      return 4
+   if (type == 14) | (type == 15) | (type == 16):
+      die_name("constructor/destructor arrays are not supported", name)
+   die_name("unsupported allocated section", name)
+   return 0
+
+fun append_sections(st):
+   shdrs = load64(st + 88)
+   shnum = load64(st + 96)
+   map = load64(st + 112)
+   obj = load64(st + 0)
+   zbuf = load64(st + 24)
+   i = 0
+   cyc i < shnum:
+      sh = shdrs + i * 64
+      cls = section_class(st, sh)
+      store64(map + i * 16, cls)
+      store64(map + i * 16 + 8, 0)
+      if cls != 0:
+         size = rd64(sh + 32)
+         al = rd64(sh + 48)
+         if al < 1:
+            al = 1
+         if al > 256:
+            die("section alignment above 256 is not supported")
+         slot = st + 32 + cls * 8
+         cur = load64(slot)
+         base = ((cur + al - 1) / al) * al
+         if size > 2147483647:
+            die("section too large")
+         if cls != 4:
+            need(st, rd64(sh + 24), size)
+            fd = load64(st + 152 + cls * 8)
+            write_all(fd, zbuf, base - cur)
+            write_all(fd, obj + rd64(sh + 24), size)
+         store64(map + i * 16 + 8, base)
+         store64(slot, base + size)
+         if base + size > 1073741824:
+            die("program is larger than 1 GiB")
+      i = i + 1
+   return 0
+
+fun find_symtab(st):
+   shdrs = load64(st + 88)
+   shnum = load64(st + 96)
+   obj = load64(st + 0)
+   i = 0
+   cyc i < shnum:
+      sh = shdrs + i * 64
+      if rd32(sh + 4) == 2:
+         if load64(st + 120) != 0:
+            die("more than one symbol table")
+         need(st, rd64(sh + 24), rd64(sh + 32))
+         store64(st + 120, obj + rd64(sh + 24))
+         store64(st + 128, rd64(sh + 32) / 24)
+         link = rd32(sh + 40)
+         if link >= shnum:
+            die("bad symbol string table")
+         strh = shdrs + link * 64
+         need(st, rd64(strh + 24), rd64(strh + 32))
+         store64(st + 136, obj + rd64(strh + 24))
+         store64(st + 144, rd64(strh + 32))
+      i = i + 1
+   if load64(st + 144) > 0:
+      if load8(load64(st + 136) + load64(st + 144) - 1) != 0:
+         die("unterminated symbol string table")
+   return 0
+
+fun sym_name(st, sy):
+   off = rd32(sy + 0)
+   if off >= load64(st + 144):
+      die("bad symbol name offset")
+   return load64(st + 136) + off
+
+fun find_marker(st):
+   syms = load64(st + 120)
+   n = load64(st + 128)
+   k = 1
    cyc k < n:
-      sy = arena + sym_off + k * 24
-      st_name = rd32(sy + 0)
-      st_shndx = rd16(sy + 6)
-      st_val = rd64(sy + 8)
-      sec_id = 0
-      sec_base = 0
-      if st_shndx != 0:
-         if st_shndx == load64(st + 128) and load64(st + 128) != 0:
-            sec_id = 1
-            sec_base = load64(st + 40)
-         if st_shndx == load64(st + 152) and load64(st + 152) != 0:
-            sec_id = 2
-            sec_base = load64(st + 48)
-         if st_shndx == load64(st + 176) and load64(st + 176) != 0:
-            sec_id = 3
-            sec_base = load64(st + 56)
-         if st_shndx == load64(st + 200) and load64(st + 200) != 0:
-            sec_id = 4
-            sec_base = load64(st + 64)
-      if st_name > 0 and sec_id != 0:
-         zero_mem(symbuf, 64)
-         copy_z(symbuf, arena + str_off + st_name, 47)
-         wr64(symbuf + 48, sec_base + st_val)
-         wr64(symbuf + 56, sec_id)
-         syscall(64, fd_sym, symbuf, 64)
-         store64(st + 312, load64(st + 312) + 64)
+      sy = syms + k * 24
+      if (load8(sy + 4) >> 4) == 0:
+         if seq(sym_name(st, sy), "$proar.cc1"):
+            return 1
       k = k + 1
    return 0
 
-fun append_relas(st, rela_off, rela_sz, psec, base_off):
-   arena = load64(st + 0)
-   relbuf = load64(st + 16)
-   sym_off = load64(st + 216)
-   sym_sz = load64(st + 224)
-   str_off = load64(st + 232)
-   fd_rel = load64(st + 304)
-   if rela_sz == 0 or sym_sz == 0 or str_off == 0:
+# (class, offset) of a defined symbol, written to out and out+8
+fun sym_place(st, sy, out):
+   shndx = rd16(sy + 6)
+   val = rd64(sy + 8)
+   if shndx == 65521:
+      store64(out, 0)
+      store64(out + 8, val)
       return 0
-   n = rela_sz / 24
-   ri = 0
-   cyc ri < n:
-      re = arena + rela_off + ri * 24
-      r_off = rd64(re + 0)
-      r_info = rd64(re + 8)
-      r_add = rd64(re + 16)
-      r_sym = (r_info >> 32) & 4294967295
-      r_type = r_info & 4294967295
-      sy = arena + sym_off + r_sym * 24
-      st_name = rd32(sy + 0)
-      if st_name > 0 and r_type != 0:
-         zero_mem(relbuf, 80)
-         copy_z(relbuf, arena + str_off + st_name, 47)
-         wr64(relbuf + 48, base_off + r_off)
-         wr64(relbuf + 56, r_add)
-         wr32(relbuf + 64, r_type)
-         wr32(relbuf + 68, load64(st + 88))
-         wr32(relbuf + 72, psec)
-         syscall(64, fd_rel, relbuf, 80)
-         store64(st + 320, load64(st + 320) + 80)
-      ri = ri + 1
+   if shndx == 65522:
+      die_name("common symbols are not supported (compile with -fno-common)", sym_name(st, sy))
+   if (shndx == 0) | (shndx >= load64(st + 96)):
+      die_name("unsupported symbol section", sym_name(st, sy))
+   map = load64(st + 112)
+   cls = load64(map + shndx * 16)
+   if cls == 0:
+      die_name("symbol or relocation in a section that is not loaded", sym_name(st, sy))
+   store64(out, cls)
+   store64(out + 8, load64(map + shndx * 16 + 8) + val)
    return 0
 
-fun append_sec(fd, base, off, sz):
-   if sz <= 0:
+fun copy_name(dst, name):
+   n = slen(name)
+   if n >= 232:
+      die_name("symbol name is longer than 231 bytes", name)
+   i = 0
+   cyc i < n:
+      store8(dst + i, load8(name + i))
+      i = i + 1
+   return 0
+
+fun append_syms(st):
+   syms = load64(st + 120)
+   n = load64(st + 128)
+   rec = load64(st + 16)
+   strict = load64(st + 152)
+   place = rec + 512
+   k = 1
+   cyc k < n:
+      sy = syms + k * 24
+      bind = load8(sy + 4) >> 4
+      shndx = rd16(sy + 6)
+      if (bind != 0) & (shndx != 0):
+         zero_mem(rec, 256)
+         copy_name(rec, sym_name(st, sy))
+         sym_place(st, sy, place)
+         wr64(rec + 232, load64(place + 8))
+         wr64(rec + 240, load64(place))
+         flags = 0
+         if bind == 2:
+            flags = 1
+         if strict != 0:
+            flags = flags | 2
+         wr64(rec + 248, flags)
+         write_all(load64(st + 184), rec, 256)
+         store64(st + 72, load64(st + 72) + 256)
+      k = k + 1
+   return 0
+
+fun one_rela(st, re, tcls, tbase):
+   rec = load64(st + 16)
+   place = rec + 512
+   off = rd64(re + 0)
+   info = rd64(re + 8)
+   idx = info >> 32
+   type = info & 4294967295
+   if type == 0:
       return 0
-   if syscall(64, fd, base + off, sz) != sz:
-      return 0 - 1
-   return sz
+   if idx >= load64(st + 128):
+      die("bad relocation symbol index")
+   sy = load64(st + 120) + idx * 24
+   bind = load8(sy + 4) >> 4
+   zero_mem(rec, 264)
+   if bind == 0:
+      if rd16(sy + 6) == 0:
+         if idx != 0:
+            die_name("undefined local symbol", sym_name(st, sy))
+         store64(place, 0)
+         store64(place + 8, 0)
+      else:
+         sym_place(st, sy, place)
+      wr64(rec + 8, load64(place + 8))
+      wr64(rec + 16, load64(place))
+   else:
+      copy_name(rec, sym_name(st, sy))
+      if load8(rec) == 0:
+         die("relocation against an unnamed global symbol")
+      # an undefined weak reference may stay unresolved (address 0)
+      if (bind == 2) & (rd16(sy + 6) == 0):
+         tcls = tcls | 256
+   wr64(rec + 232, tbase + off)
+   wr64(rec + 240, rd64(re + 16))
+   wr32(rec + 248, type)
+   wr32(rec + 252, load64(st + 32))
+   wr64(rec + 256, tcls)
+   write_all(load64(st + 192), rec, 264)
+   store64(st + 80, load64(st + 80) + 264)
+   return 0
 
-fun run_chain_link(st):
-   arena = load64(st + 0)
-   sbuf = load64(st + 24)
-   zero_mem(sbuf, 64)
-   store64(st + 32, 183)
+fun append_relas(st):
+   shdrs = load64(st + 88)
+   shnum = load64(st + 96)
+   map = load64(st + 112)
+   obj = load64(st + 0)
+   i = 0
+   cyc i < shnum:
+      sh = shdrs + i * 64
+      type = rd32(sh + 4)
+      if (type == 4) | (type == 9):
+         target = rd32(sh + 44)
+         if target < shnum:
+            cls = load64(map + target * 16)
+            if cls != 0:
+               if type == 9:
+                  die("REL relocations (without addends) are not supported")
+               if cls == 4:
+                  die("relocations in .bss are not supported")
+               if load64(st + 120) == 0:
+                  die("relocations without a symbol table")
+               need(st, rd64(sh + 24), rd64(sh + 32))
+               n = rd64(sh + 32) / 24
+               k = 0
+               cyc k < n:
+                  one_rela(st, obj + rd64(sh + 24) + k * 24, cls, load64(map + target * 16 + 8))
+                  k = k + 1
+      i = i + 1
+   return 0
 
-   fd_st = syscall(56, 0 - 100, "chain_state.bin", 0, 0)
-   if fd_st >= 0:
-      if syscall(63, fd_st, sbuf, 56) == 56 and rd32(sbuf + 0) == 1280197200:
-         store64(st + 32, rd32(sbuf + 4))
-         store64(st + 40, rd64(sbuf + 8))
-         store64(st + 48, rd64(sbuf + 16))
-         store64(st + 56, rd64(sbuf + 24))
-         store64(st + 64, rd64(sbuf + 32))
-         store64(st + 72, rd64(sbuf + 40))
-         store64(st + 80, rd64(sbuf + 48))
-      syscall(57, fd_st)
+fun load_state(st):
+   buf = load64(st + 16)
+   fd = syscall(56, 0 - 100, "chain_state.bin", 0, 0)
+   if fd < 0:
+      return 0
+   n = syscall(63, fd, buf, 56)
+   syscall(57, fd)
+   if (n != 56) | (rd32(buf + 0) != 1280197201):
+      die("chain_state.bin is from another linker version; delete chain_* and relink")
+   store64(st + 32, rd32(buf + 4))
+   i = 0
+   cyc i < 6:
+      store64(st + 40 + i * 8, rd64(buf + 8 + i * 8))
+      i = i + 1
+   return 0
 
-   fd_in = syscall(56, 0 - 100, "out.o", 0, 0)
-   if fd_in < 0:
-      say("ERR: missing out.o")
-      return 2
-   nr = syscall(63, fd_in, arena, 65536)
-   syscall(57, fd_in)
-   if nr < 64:
-      return 3
-   if load8(arena) != 127 or load8(arena + 1) != 69 or load8(arena + 2) != 76 or load8(arena + 3) != 70:
-      return 4
-   if rd16(arena + 16) != 1:
-      return 5
+fun save_state(st):
+   buf = load64(st + 16)
+   fd = syscall(56, 0 - 100, "chain_state.bin.part", 577, 420)
+   if fd < 0:
+      die("cannot write chain_state.bin.part")
+   wr32(buf + 0, 1280197201)
+   wr32(buf + 4, load64(st + 32))
+   i = 0
+   cyc i < 6:
+      wr64(buf + 8 + i * 8, load64(st + 40 + i * 8))
+      i = i + 1
+   write_all(fd, buf, 56)
+   syscall(57, fd)
+   if syscall(38, 0 - 100, "chain_state.bin.part", 0 - 100, "chain_state.bin") != 0:
+      die("cannot commit chain_state.bin")
+   return 0
 
-   store64(st + 88, rd16(arena + 18))
-   store64(st + 96, rd64(arena + 40))
-   store64(st + 104, rd16(arena + 58))
-   store64(st + 112, rd16(arena + 60))
-   store64(st + 120, rd16(arena + 62))
-   if load64(st + 40) == 0 and load64(st + 48) == 0 and load64(st + 56) == 0:
-      store64(st + 32, load64(st + 88))
-
-   scan_sections(st)
-
-   store64(st + 272, open_trunc_to("chain_text.bin", load64(st + 40)))
-   store64(st + 280, open_trunc_to("chain_rodata.bin", load64(st + 48)))
-   store64(st + 288, open_trunc_to("chain_data.bin", load64(st + 56)))
-   store64(st + 296, open_trunc_to("chain_syms.bin", load64(st + 72)))
-   store64(st + 304, open_trunc_to("chain_rels.bin", load64(st + 80)))
-   if load64(st + 272) < 0 or load64(st + 280) < 0 or load64(st + 288) < 0 or load64(st + 296) < 0 or load64(st + 304) < 0:
-      say("ERR: open chain files")
-      return 6
-
-   if append_sec(load64(st + 272), arena, load64(st + 136), load64(st + 144)) < 0:
-      return 7
-   if append_sec(load64(st + 280), arena, load64(st + 160), load64(st + 168)) < 0:
-      return 8
-   if append_sec(load64(st + 288), arena, load64(st + 184), load64(st + 192)) < 0:
-      return 9
-
-   store64(st + 312, load64(st + 72))
-   store64(st + 320, load64(st + 80))
+fun run_link(st):
+   load_state(st)
+   map_object(st)
+   read_headers(st)
+   store64(st + 160, open_chain("chain_text.bin", load64(st + 40)))
+   store64(st + 168, open_chain("chain_rodata.bin", load64(st + 48)))
+   store64(st + 176, open_chain("chain_data.bin", load64(st + 56)))
+   store64(st + 184, open_chain("chain_syms.bin", load64(st + 72)))
+   store64(st + 192, open_chain("chain_rels.bin", load64(st + 80)))
+   append_sections(st)
+   find_symtab(st)
+   store64(st + 152, find_marker(st))
    append_syms(st)
-   append_relas(st, load64(st + 240), load64(st + 248), 1, load64(st + 40))
-   append_relas(st, load64(st + 256), load64(st + 264), 3, load64(st + 56))
-
-   syscall(57, load64(st + 304))
-   syscall(57, load64(st + 296))
-   syscall(57, load64(st + 288))
-   syscall(57, load64(st + 280))
-   syscall(57, load64(st + 272))
-
-   wr64(sbuf + 40, load64(st + 312))
-   wr64(sbuf + 48, load64(st + 320))
-   rc = save_state(sbuf, load64(st + 32), load64(st + 40) + load64(st + 144), load64(st + 48) + load64(st + 168), load64(st + 56) + load64(st + 192), load64(st + 64) + load64(st + 208))
-   if rc < 0:
-      say("ERR: checkpoint commit")
-      return 10
-   say("P-Roar Chain-Link V3-ARM64 OK")
+   append_relas(st)
+   fd = 160
+   cyc fd <= 192:
+      syscall(57, load64(st + fd))
+      fd = fd + 8
+   save_state(st)
+   puts_s("P-Roar Chain-Link V4 OK\n")
    return 0
 
-arena = syscall(222, 0, 131072, 3, 34, 0 - 1, 0)
-if arena <= 0:
+mem = syscall(222, 0, 65536, 3, 34, 0 - 1, 0)
+if (mem <= 0) & (mem > (0 - 4096)):
    return 1
-st = arena + 65920
-zero_mem(st, 512)
-store64(st + 0, arena)
-store64(st + 8, arena + 65536)
-store64(st + 16, arena + 65664)
-store64(st + 24, arena + 65792)
-rc = run_chain_link(st)
-syscall(215, arena, 131072)
+st = mem
+zero_mem(st, 256)
+store64(st + 16, mem + 4096)
+store64(st + 24, mem + 8192)
+zero_mem(mem + 8192, 256)
+rc = run_link(st)
 return rc
