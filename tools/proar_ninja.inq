@@ -323,6 +323,34 @@ fun file_mtime_sec(path, statbuf):
 fun unlink_file(path):
    return syscall(35, 0 - 100, path, 0)
 
+# execve with this process's own environment (from /proc/self/environ)
+fun exec_with_env(sh_p, argv):
+   env = syscall(222, 0, 196608, 3, 34, 0 - 1, 0)
+   if env > 0:
+      fd = syscall(56, 0 - 100, "/proc/self/environ", 0, 0)
+      if fd >= 0:
+         total = 0
+         n = 1
+         cyc n > 0 and total < 131071:
+            n = syscall(63, fd, env + total, 131071 - total)
+            if n > 0:
+               total = total + n
+         syscall(57, fd)
+         tbl = env + 131072
+         k = 0
+         i = 0
+         start = 0
+         cyc i < total and k < 8190:
+            if load8(env + i) == 0:
+               store64(tbl + k * 8, env + start)
+               k = k + 1
+               start = i + 1
+            i = i + 1
+         store64(tbl + k * 8, 0)
+         syscall(221, sh_p, argv, tbl)
+   syscall(221, sh_p, argv, 0)
+   return 0
+
 fun run_shell_cmd(cmd, exbuf, statbuf):
    sh_p = exbuf
    dash_c = exbuf + 32
@@ -341,7 +369,7 @@ fun run_shell_cmd(cmd, exbuf, statbuf):
    if pid < 0:
       return 0 - 1
    if pid == 0:
-      syscall(221, sh_p, argv, 0)
+      exec_with_env(sh_p, argv)
       syscall(94, 127)
    syscall(260, pid, status_p, 0, 0)
    st = load64(status_p) & 65535
@@ -362,7 +390,7 @@ fun spawn_shell_cmd(cmd, exbuf, statbuf):
    store64(argv + 24, 0)
    pid = syscall(220, 17, 0, 0, 0, 0)
    if pid == 0:
-      syscall(221, sh_p, argv, 0)
+      exec_with_env(sh_p, argv)
       syscall(94, 127)
    return pid
 
@@ -436,6 +464,20 @@ fun parse_u64_str(p):
       i = i + 1
    return v
 
+# every fixed-size field below stops the build instead of silently cutting text
+fun too_long(what, text):
+   msg = "proar_ninja: stopped, too long for its buffer: "
+   syscall(64, 1, msg, c_strlen(msg))
+   syscall(64, 1, what, c_strlen(what))
+   syscall(64, 1, ": ", 2)
+   n = c_strlen(text)
+   if n > 80:
+      n = 80
+   syscall(64, 1, text, n)
+   say("...")
+   syscall(94, 1)
+   return 0
+
 # Expand $in, $out, $var, ${var} checking edge shadow vars first, then global vars
 fun expand_vars_v4(dst, tmpl, arena, edge_p, max_len):
    vtab = arena + 152704
@@ -502,10 +544,14 @@ fun expand_vars_v4(dst, tmpl, arena, edge_p, max_len):
                   store8(dst + di, load8(val_p + si))
                   di = di + 1
                   si = si + 1
+               if load8(val_p + si) != 0:
+                  too_long("command after $variables are filled in", tmpl)
       else:
          store8(dst + di, ch)
          di = di + 1
          ti = ti + 1
+   if load8(tmpl + ti) != 0:
+      too_long("command after $variables are filled in", tmpl)
    store8(dst + max_len, 0)
    return di
 
@@ -888,6 +934,8 @@ fun parse_manifest_line(lbuf, llen, arena):
             if ev_cnt < 128:
                evp = ev_tab + ev_cnt * 256
                store64(evp, cur_edge)
+               if c_strlen(lbuf + vp) > 198:
+                  too_long("variable on a build edge (198 bytes)", lbuf)
                copy_cstr(evp + 8, vname, 46)
                copy_cstr(evp + 56, lbuf + vp, 198)
                store64(state + 80, ev_cnt + 1)
@@ -898,6 +946,8 @@ fun parse_manifest_line(lbuf, llen, arena):
       if cur_rule >= 0 and cur_rule < 256:
          rp = rtab + cur_rule * 512
          if starts_with(lbuf + p, llen - p, "command = ", 10) == 1:
+            if c_strlen(lbuf + p + 10) > 318:
+               too_long("rule command (318 bytes)", lbuf + p)
             copy_cstr(rp + 32, lbuf + p + 10, 318)
             return 0
          if starts_with(lbuf + p, llen - p, "depfile = ", 10) == 1:
@@ -907,6 +957,8 @@ fun parse_manifest_line(lbuf, llen, arena):
             copy_cstr(rp + 416, lbuf + p + 10, 46)
             return 0
          if starts_with(lbuf + p, llen - p, "rspfile_content = ", 18) == 1:
+            if c_strlen(lbuf + p + 18) > 254:
+               too_long("rspfile_content (254 bytes)", lbuf + p)
             copy_cstr(arena + 3166208 + cur_rule * 256, lbuf + p + 18, 254)
             return 0
          if starts_with(lbuf + p, llen - p, "restat = ", 9) == 1:
@@ -948,6 +1000,8 @@ fun parse_manifest_line(lbuf, llen, arena):
          oi = oi + 1
          p = p + 1
       store8(ep + oi, 0)
+      if oi >= 254:
+         too_long("output name", ep)
       cyc p < llen and load8(lbuf + p) != 58:
          p = p + 1
       cyc p < llen and (load8(lbuf + p) == 32 or load8(lbuf + p) == 58):
@@ -958,6 +1012,8 @@ fun parse_manifest_line(lbuf, llen, arena):
          ri = ri + 1
          p = p + 1
       store8(ep + 896 + ri, 0)
+      if p < llen and load8(lbuf + p) != 32:
+         too_long("rule name", lbuf)
       # Parse explicit inputs (in_all) & implicit/order-only deps (dep_all)
       mode = 0
       ii = 0
@@ -982,6 +1038,8 @@ fun parse_manifest_line(lbuf, llen, arena):
                      store8(ep + 256 + ii, load8(lbuf + p))
                      ii = ii + 1
                      p = p + 1
+                  if p < llen and load8(lbuf + p) != 32 and load8(lbuf + p) != 124:
+                     too_long("input list (382 bytes)", lbuf)
                else:
                   if di > 0 and di < 254:
                      store8(ep + 640 + di, 32)
@@ -990,6 +1048,8 @@ fun parse_manifest_line(lbuf, llen, arena):
                      store8(ep + 640 + di, load8(lbuf + p))
                      di = di + 1
                      p = p + 1
+                  if p < llen and load8(lbuf + p) != 32 and load8(lbuf + p) != 124:
+                     too_long("dependency list (254 bytes)", lbuf)
       store8(ep + 256 + ii, 0)
       store8(ep + 640 + di, 0)
       store64(state + 72, ecnt)
@@ -1109,7 +1169,10 @@ fun load_manifest_all(path, arena):
                      syscall(57, fd)
                      return rc
             else:
-               if ch != 13 and llen < 4094:
+               if ch != 13:
+                  if llen >= 4094:
+                     store8(lbuf + llen, 0)
+                     too_long("build file line", lbuf)
                   store8(lbuf + llen, ch)
                   llen = llen + 1
          if pushed == 0:
