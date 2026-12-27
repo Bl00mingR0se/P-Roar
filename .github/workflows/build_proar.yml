@@ -78,6 +78,13 @@ jobs:
           python3 tests/check_precedence.py tools/proar_ninja.inq
           python3 tests/ninja/check_ninja.py out/proar_ninja-arm64
 
+      # ---- Soong: checks that need no C compiler (the full run is in cc1-arm64) ----
+      - name: Test proar_soong errors and output
+        run: |
+          set -euo pipefail
+          python3 tests/check_precedence.py tools/proar_soong.inq
+          python3 tests/soong/check_soong.py bin-test --no-compile
+
       - name: Upload P-Roar ARM64 artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -206,6 +213,15 @@ jobs:
           python3 tests/cc1/driver_test.py
           python3 tests/cc1/blk_test.py --far
           python3 tests/cc1/sha_test.py
+      # ---- Soong + Ninja: build a project and compare its programs with gcc ----
+      - name: Build a project with proar_soong and proar_ninja
+        run: |
+          set -euo pipefail
+          for t in proar_soong proar_ninja proar; do
+            (cd inq-new && cp "../tools/$t.inq" in.inq && rm -f tok.tmp ir.tmp out.elf && ./inq_driver && cp out.elf "../out/cc1/$t")
+            chmod +x "out/cc1/$t"
+          done
+          python3 tests/soong/check_soong.py out/cc1
       - name: Compile and link with the compiler alone, then run the program
         run: |
           printf 'int main(void){ int s = 0; for (int i = 1; i <= 100; i++) s += i; return s == 5050 ? 7 : 1; }\n' > t.c
