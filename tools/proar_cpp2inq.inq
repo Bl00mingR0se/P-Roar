@@ -1,0 +1,2166 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
+# proar_cpp2inq: converts a small, strict 64-bit-only subset of C++ to Inquisition.
+#
+#   proar_cpp2inq IN.cpp OUT.inq
+#
+# Built as -fno-exceptions -fno-rtti would see it, with LP64 types: int is 32
+# bits, long and size_t are 64 bits.
+# Supported: functions (up to 6 parameters) and prototypes, namespaces,
+# extern "C", enum and enum class, const and constexpr constants, bool, char and
+# all integer types, auto, casts, if, while, do, for, break, continue, return,
+# every integer operator, ?:, and putchar.
+# Signed overflow wraps, as with -fwrapv.
+# Anything else halts with the file, line, column and a hint. Nothing is written.
+# Not yet: structs, classes, references, pointers, arrays, switch, floats.
+#
+# The source is read once and Inquisition is written as it is read.
+# Types: 0 void, 1 i8, 2 i16, 3 int, 4 long, 5 u8, 6 u16, 7 u32, 8 u64, 11 bool.
+# An operand is value * 8 + kind: 1 temporary, 2 variable, 3 constant.
+# State slots: 0 source, 1 length, 2 tokens, 3 token count, 4 cursor, 5 names,
+# 6 name count, 7 output, 8 output length, 9 locals, 10 local count, 11 input
+# path, 12 constants, 13 constant count, 14 namespace prefix, 15 prefix length,
+# 16 indent, 17 temporaries, 18 variable slots, 19 loop, 20 loop count,
+# 21 a jump was made, 22 return type, 23 type of the last value, 24 local it
+# names (or -1), 25 name buffer, 32 line, 33 line start, 38 output path.
+
+# ---- small helpers ----------------------------------------------------------
+fun gs(st, i):
+   return load64(st + i * 8)
+
+fun ps(st, i, v):
+   store64(st + i * 8, v)
+   return 0
+
+fun alloc(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if p < 0:
+      err("proar_cpp2inq halt! out of memory\n")
+      syscall(94, 1)
+   return p
+
+fun slen(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
+
+fun err(s):
+   syscall(64, 2, s, slen(s))
+   return 0
+
+fun errb(p, n):
+   syscall(64, 2, p, n)
+   return 0
+
+fun errn(v):
+   if v >= 10:
+      errn(v / 10)
+   d = v / 10
+   d = d * 10
+   d = v - d
+   p = "0123456789"
+   p = p + d
+   errb(p, 1)
+   return 0
+
+fun halt(st, ti, why, hint):
+   t = gs(st, 2) + ti * 56
+   line = load64(t + 24)
+   col = load64(t + 32)
+   err("proar_cpp2inq halt! ")
+   err(gs(st, 11))
+   err(":")
+   errn(line)
+   err(":")
+   errn(col)
+   err(" - ")
+   err(why)
+   if load64(t) != 0:
+      err(" (at '")
+      errb(gs(st, 0) + load64(t + 8), load64(t + 16))
+      err("')")
+   err("\n")
+   src = gs(st, 0)
+   a = load64(t + 8)
+   a = a - col
+   a = a + 1
+   if a < 0:
+      a = 0
+   b = a
+   more = 1
+   cyc more == 1:
+      more = 0
+      if b < gs(st, 1):
+         if load8(src + b) != 10:
+            b = b + 1
+            more = 1
+   errn(line)
+   err(" | ")
+   errb(src + a, b - a)
+   err("\n")
+   k = line
+   cyc k > 0:
+      err(" ")
+      k = k / 10
+   err(" | ")
+   k = 1
+   cyc k < col:
+      err(" ")
+      k = k + 1
+   err("^\n")
+   err("  Hint: ")
+   err(hint)
+   err("\n  Nothing was written.\n")
+   syscall(94, 1)
+   return 0
+
+fun nope(st, why, hint):
+   halt(st, gs(st, 4), why, hint)
+   return 0
+
+# ---- lexer ------------------------------------------------------------------
+fun is_alpha(c):
+   if c >= 97:
+      if c <= 122:
+         return 1
+   if c >= 65:
+      if c <= 90:
+         return 1
+   if c == 95:
+      return 1
+   return 0
+
+fun is_digit(c):
+   if c >= 48:
+      if c <= 57:
+         return 1
+   return 0
+
+fun is_word(c):
+   if is_alpha(c) == 1:
+      return 1
+   return is_digit(c)
+
+fun push_tok(st, kind, start, len):
+   n = gs(st, 3)
+   if n >= 190000:
+      err("proar_cpp2inq halt! the source file is too large; split it\n")
+      syscall(94, 1)
+   t = gs(st, 2) + n * 56
+   store64(t, kind)
+   store64(t + 8, start)
+   store64(t + 16, len)
+   store64(t + 24, gs(st, 32))
+   col = start - gs(st, 33)
+   store64(t + 32, col + 1)
+   ps(st, 3, n + 1)
+   return t
+
+# Halt at a position while still lexing.
+fun lex_halt(st, at_, why, hint):
+   push_tok(st, 4, at_, 1)
+   halt(st, gs(st, 3) - 1, why, hint)
+   return 0
+
+fun newline_at(st, i):
+   ps(st, 32, gs(st, 32) + 1)
+   ps(st, 33, i + 1)
+   return 0
+
+fun skip_block_comment(st, i):
+   src = gs(st, 0)
+   depth = 1
+   j = i + 2
+   cyc depth > 0:
+      if j >= gs(st, 1):
+         lex_halt(st, i, "comment is never closed", "add */")
+      c = load8(src + j)
+      d = load8(src + j + 1)
+      used = 0
+      if c == 47:
+         if d == 42:
+            depth = depth + 1
+            j = j + 2
+            used = 1
+      if used == 0:
+         if c == 42:
+            if d == 47:
+               depth = depth - 1
+               j = j + 2
+               used = 1
+      if used == 0:
+         if c == 10:
+            newline_at(st, j)
+         j = j + 1
+   return j
+
+fun digit_value(c):
+   if is_digit(c) == 1:
+      return c - 48
+   if c >= 97:
+      if c <= 102:
+         return c - 87
+   if c >= 65:
+      if c <= 70:
+         return c - 55
+   return 99
+
+# Signed compare of two values read as unsigned.
+fun ult(a, b):
+   m = 1 << 63
+   x = a ^ m
+   y = b ^ m
+   if x < y:
+      return 1
+   return 0
+
+fun same(p, s, n):
+   if slen(s) != n:
+      return 0
+   i = 0
+   cyc i < n:
+      if load8(p + i) != load8(s + i):
+         return 0
+      i = i + 1
+   return 1
+
+fun lex_number(st, i):
+   src = gs(st, 0)
+   base = 10
+   j = i
+   if load8(src + i) == 48:
+      base = 8
+      d = load8(src + i + 1) | 32
+      if d == 120:
+         base = 16
+         j = i + 2
+      if d == 98:
+         base = 2
+         j = i + 2
+   v = 0
+   more = 1
+   cyc more == 1:
+      more = 0
+      c = load8(src + j)
+      if c == 39:
+         j = j + 1
+         more = 1
+      d = digit_value(c)
+      if d < base:
+         # one more digit must still fit in 64 bits
+         fits = 0
+         if base == 10:
+            if v >= 0:
+               if v < 1844674407370955161:
+                  fits = 1
+               if v == 1844674407370955161:
+                  if d <= 5:
+                     fits = 1
+         if base == 16:
+            if (v >> 60) == 0:
+               fits = 1
+         if base == 8:
+            if (v >> 61) == 0:
+               fits = 1
+         if base == 2:
+            if (v >> 63) == 0:
+               fits = 1
+         if fits == 0:
+            lex_halt(st, i, "number does not fit in 64 bits", "use a smaller number")
+         v = v * base
+         v = v + d
+         j = j + 1
+         more = 1
+   u = 0
+   l = 0
+   more = 1
+   cyc more == 1:
+      more = 0
+      c = load8(src + j) | 32
+      if c == 117:
+         u = 1
+         j = j + 1
+         more = 1
+      if c == 108:
+         l = 1
+         j = j + 1
+         more = 1
+   c = load8(src + j)
+   if is_word(c) == 1 or c == 46:
+      lex_halt(st, i, "this number is not supported", "floating point is not converted yet")
+   t = push_tok(st, 2, i, j - i)
+   store64(t + 40, v)
+   store64(t + 48, literal_type(v, base, u, l))
+   return j
+
+# the first of int, unsigned, long, unsigned long that holds the value
+fun literal_type(v, base, u, l):
+   small = 0
+   if v >= 0:
+      if v <= 2147483647:
+         small = 1
+   word = 0
+   if v >= 0:
+      if v <= 4294967295:
+         word = 1
+   if l == 0:
+      if u == 0:
+         if small == 1:
+            return 3
+         if base != 10:
+            if word == 1:
+               return 7
+      else:
+         if word == 1:
+            return 7
+   if u == 0:
+      if v >= 0:
+         return 4
+   return 8
+
+# a character literal is a char
+fun lex_char(st, i):
+   src = gs(st, 0)
+   j = i + 1
+   v = load8(src + j)
+   if v == 92:
+      j = j + 1
+      e = load8(src + j)
+      v = 0 - 1
+      if e == 110:
+         v = 10
+      if e == 116:
+         v = 9
+      if e == 114:
+         v = 13
+      if e == 48:
+         v = 0
+      if e == 92 or e == 39 or e == 34:
+         v = e
+      if v < 0:
+         lex_halt(st, i, "this escape is not supported", "use a number")
+   else:
+      if v >= 128 or v == 39 or v == 10:
+         lex_halt(st, i, "this character literal is not supported", "use a number")
+   j = j + 1
+   if load8(src + j) != 39:
+      lex_halt(st, i, "unfinished character literal", "one character between quotes")
+   t = push_tok(st, 2, i, j + 1 - i)
+   store64(t + 40, v)
+   store64(t + 48, 1)
+   return j + 1
+
+fun punct_len(p):
+   three = "<<=>>=..."
+   k = 0
+   cyc k < 9:
+      if load8(p) == load8(three + k):
+         if load8(p + 1) == load8(three + k + 1):
+            if load8(p + 2) == load8(three + k + 2):
+               return 3
+      k = k + 3
+   two = "->::==!=<=>=&&||+=-=*=/=%=&=|=^=<<>>++--"
+   k = 0
+   cyc k < 40:
+      if load8(p) == load8(two + k):
+         if load8(p + 1) == load8(two + k + 1):
+            return 2
+      k = k + 2
+   return 1
+
+# only #include and #pragma once are passed over
+fun lex_directive(st, i):
+   src = gs(st, 0)
+   j = i + 1
+   cyc load8(src + j) == 32 or load8(src + j) == 9:
+      j = j + 1
+   k = j
+   cyc is_word(load8(src + k)) == 1:
+      k = k + 1
+   ok = same(src + j, "include", k - j)
+   if same(src + j, "pragma", k - j) == 1:
+      ok = 1
+   if ok == 0:
+      lex_halt(st, i, "preprocessor directives are not supported", "write the code without macros")
+   cyc load8(src + k) != 10 and k < gs(st, 1):
+      k = k + 1
+   return k
+
+fun lex(st):
+   src = gs(st, 0)
+   n = gs(st, 1)
+   i = 0
+   cyc i < n:
+      c = load8(src + i)
+      d = load8(src + i + 1)
+      done = 0
+      if c == 10:
+         newline_at(st, i)
+         i = i + 1
+         done = 1
+      if c == 32 or c == 9 or c == 13:
+         i = i + 1
+         done = 1
+      if done == 0:
+         if c == 47:
+            if d == 47:
+               cyc load8(src + i) != 10 and i < n:
+                  i = i + 1
+               done = 1
+            if d == 42:
+               i = skip_block_comment(st, i)
+               done = 1
+      if done == 0:
+         if c == 35:
+            i = lex_directive(st, i)
+            done = 1
+      if done == 0:
+         if is_alpha(c) == 1:
+            j = i
+            cyc is_word(load8(src + j)) == 1:
+               j = j + 1
+            push_tok(st, 1, i, j - i)
+            i = j
+            done = 1
+      if done == 0:
+         if is_digit(c) == 1:
+            i = lex_number(st, i)
+            done = 1
+      if done == 0:
+         if c == 39:
+            i = lex_char(st, i)
+            done = 1
+      if done == 0:
+         if c == 34:
+            if load8(src + i + 1) != 67 or load8(src + i + 2) != 34:
+               lex_halt(st, i, "strings are only supported in extern \"C\"", "print with putchar")
+            push_tok(st, 3, i, 3)
+            i = i + 3
+            done = 1
+      if done == 0:
+         if c >= 128 or c == 0:
+            lex_halt(st, i, "unexpected character", "only comments may hold non-ASCII text")
+         m = punct_len(src + i)
+         push_tok(st, 4, i, m)
+         i = i + m
+   t = push_tok(st, 0, n, 0)
+   return 0
+
+# ---- token access -----------------------------------------------------------
+fun tok(st, ti):
+   return gs(st, 2) + ti * 56
+
+fun kind_at(st, k):
+   i = gs(st, 4) + k
+   if i >= gs(st, 3):
+      i = gs(st, 3) - 1
+   return load64(tok(st, i))
+
+fun at2(st, k, s):
+   i = gs(st, 4) + k
+   if i >= gs(st, 3):
+      return 0
+   t = tok(st, i)
+   c = load64(t)
+   if c == 1 or c == 3 or c == 4:
+      return same(gs(st, 0) + load64(t + 8), s, load64(t + 16))
+   return 0
+
+fun at(st, s):
+   return at2(st, 0, s)
+
+fun adv(st):
+   ps(st, 4, gs(st, 4) + 1)
+   return 0
+
+fun take(st, s):
+   if at(st, s) == 1:
+      adv(st)
+      return 1
+   return 0
+
+fun expect(st, s):
+   if take(st, s) == 0:
+      err("proar_cpp2inq: expected '")
+      err(s)
+      err("' here:\n")
+      nope(st, "unexpected text", "only the supported subset converts")
+   return 0
+
+# ---- names ------------------------------------------------------------------
+fun is_reserved(st, ti):
+   t = tok(st, ti)
+   p = gs(st, 0) + load64(t + 8)
+   n = load64(t + 16)
+   words = " if else while do for return break continue switch case default goto new delete this struct class union template typename try catch throw namespace enum const constexpr static extern using typedef sizeof operator friend virtual public private protected volatile mutable register thread_local inline void bool char short int long signed unsigned float double auto true false nullptr static_cast reinterpret_cast const_cast dynamic_cast typeid asm "
+   i = 0
+   cyc load8(words + i) != 0:
+      if load8(words + i) == 32:
+         if same(words + i + 1, p, n) == 0:
+            j = 0
+            cyc j < n and load8(words + i + 1 + j) == load8(p + j):
+               j = j + 1
+            if j == n:
+               if load8(words + i + 1 + j) == 32:
+                  return 1
+         else:
+            return 1
+      i = i + 1
+   return 0
+
+# add the identifier at the cursor to the name buffer at offset len
+fun add_ident(st, len):
+   if kind_at(st, 0) != 1 or is_reserved(st, gs(st, 4)) == 1:
+      nope(st, "a name was expected", "this construct is not supported yet")
+   t = tok(st, gs(st, 4))
+   p = gs(st, 0) + load64(t + 8)
+   n = load64(t + 16)
+   if len + n > 400:
+      nope(st, "name is too long", "shorten it")
+   b = gs(st, 25)
+   i = 0
+   cyc i < n:
+      store8(b + len + i, load8(p + i))
+      i = i + 1
+   store8(b + len + n, 0)
+   adv(st)
+   return len + n
+
+# a copy of the name buffer, with the namespace prefix in front when wanted
+fun keep_name(st, prefixed):
+   pre = 0
+   if prefixed == 1:
+      pre = gs(st, 15)
+   b = gs(st, 25)
+   n = slen(b)
+   out = gs(st, 26)
+   ps(st, 26, out + pre + n + 1)
+   i = 0
+   cyc i < pre:
+      store8(out + i, load8(gs(st, 14) + i))
+      i = i + 1
+   i = 0
+   cyc i <= n:
+      store8(out + pre + i, load8(b + i))
+      i = i + 1
+   return out
+
+# name or A::B::name, joined with "__", in the name buffer
+fun qualified(st):
+   len = add_ident(st, 0)
+   cyc at(st, "::") == 1:
+      adv(st)
+      b = gs(st, 25)
+      store8(b + len, 95)
+      store8(b + len + 1, 95)
+      len = add_ident(st, len + 2)
+   return len
+
+fun str_same(a, b):
+   i = 0
+   cyc load8(a + i) != 0:
+      if load8(a + i) != load8(b + i):
+         return 0
+      i = i + 1
+   if load8(b + i) != 0:
+      return 0
+   return 1
+
+# 1 when entry is prefix[0:n] followed by name
+fun under(entry, prefix, n, name):
+   i = 0
+   cyc i < n:
+      if load8(entry + i) != load8(prefix + i):
+         return 0
+      i = i + 1
+   return str_same(entry + n, name)
+
+# a global by the name in the buffer, looking in the nearest namespace first
+fun find_global(st):
+   name = gs(st, 25)
+   pre = gs(st, 14)
+   n = gs(st, 15)
+   cyc n >= 0:
+      whole = 0
+      if n == 0:
+         whole = 1
+      else:
+         if load8(pre + n - 1) == 95 and n >= 2:
+            if load8(pre + n - 2) == 95:
+               whole = 1
+      if whole == 1:
+         i = 0
+         cyc i < gs(st, 6):
+            e = gs(st, 5) + i * 88
+            if under(load64(e), pre, n, name) == 1:
+               return e
+            i = i + 1
+      n = n - 1
+   return 0
+
+fun new_global(st, kind, ty, ti):
+   name = keep_name(st, 1)
+   n = gs(st, 6)
+   if n >= 4000:
+      halt(st, ti, "too many global names", "split the file")
+   i = 0
+   cyc i < n:
+      if str_same(load64(gs(st, 5) + i * 88), name) == 1:
+         halt(st, ti, "this name is declared twice", "overloading is not supported")
+      i = i + 1
+   e = gs(st, 5) + n * 88
+   store64(e, name)
+   store64(e + 8, kind)
+   store64(e + 16, ty)
+   ps(st, 6, n + 1)
+   return e
+
+# a local: name token, type, slot (0 for a constant), constant operand
+fun find_local(st, ti):
+   t = tok(st, ti)
+   n = load64(t + 16)
+   p = gs(st, 0) + load64(t + 8)
+   i = gs(st, 10) - 1
+   cyc i >= 0:
+      e = gs(st, 9) + i * 32
+      u = tok(st, load64(e))
+      if load64(u + 16) == n:
+         q = gs(st, 0) + load64(u + 8)
+         j = 0
+         cyc j < n and load8(q + j) == load8(p + j):
+            j = j + 1
+         if j == n:
+            return i
+      i = i - 1
+   return 0 - 1
+
+fun new_local(st, ti, ty, constant):
+   n = gs(st, 10)
+   if n >= 500:
+      halt(st, ti, "too many variables", "split the function")
+   e = gs(st, 9) + n * 32
+   store64(e, ti)
+   store64(e + 8, ty)
+   store64(e + 24, constant)
+   slot = 0
+   if constant == 0:
+      slot = gs(st, 18) + 1
+      if slot > 150:
+         halt(st, ti, "too many variables live at once", "split the function")
+      ps(st, 18, slot)
+   store64(e + 16, slot)
+   ps(st, 10, n + 1)
+   return slot * 8 + 2
+
+# ---- types ------------------------------------------------------------------
+fun width(t):
+   if t == 1 or t == 5 or t == 11:
+      return 8
+   if t == 2 or t == 6:
+      return 16
+   if t == 3 or t == 7:
+      return 32
+   return 64
+
+fun signed(t):
+   if t >= 1 and t <= 4:
+      return 1
+   return 0
+
+fun fixed_type(st):
+   names = "int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t size_t ssize_t intptr_t uintptr_t ptrdiff_t "
+   types = "1234567884484"
+   i = 0
+   k = 0
+   cyc load8(names + i) != 0:
+      t = tok(st, gs(st, 4))
+      p = gs(st, 0) + load64(t + 8)
+      n = load64(t + 16)
+      j = 0
+      cyc j < n and load8(names + i + j) == load8(p + j):
+         j = j + 1
+      if j == n:
+         if load8(names + i + j) == 32:
+            v = load8(types + k) - 48
+            return v
+      cyc load8(names + i) != 32:
+         i = i + 1
+      i = i + 1
+      k = k + 1
+   return 0 - 1
+
+# 1 when a type starts at the cursor
+fun at_type(st):
+   if kind_at(st, 0) != 1:
+      return 0
+   words = at(st, "void") + at(st, "bool") + at(st, "char") + at(st, "short") + at(st, "int")
+   words = words + at(st, "long") + at(st, "signed") + at(st, "unsigned") + at(st, "auto")
+   words = words + at(st, "const") + at(st, "constexpr")
+   if words > 0:
+      return 1
+   if at(st, "std") == 1:
+      if at2(st, 1, "::") == 1:
+         return 1
+   if fixed_type(st) >= 0:
+      return 1
+   return 0
+
+# a type name; 9 is auto
+fun parse_type(st):
+   if take(st, "std") == 1:
+      expect(st, "::")
+   longs = 0
+   uns = 0
+   sig = 0
+   sh = 0
+   base = 0
+   seen = 0
+   more = 1
+   cyc more == 1:
+      more = 1
+      if take(st, "long") == 1:
+         longs = longs + 1
+         seen = 1
+      else:
+         if take(st, "unsigned") == 1:
+            uns = 1
+            seen = 1
+         else:
+            if take(st, "signed") == 1:
+               sig = 1
+               seen = 1
+            else:
+               if take(st, "short") == 1:
+                  sh = 1
+                  seen = 1
+               else:
+                  if take(st, "int") == 1:
+                     seen = 1
+                     base = 3
+                  else:
+                     if take(st, "char") == 1:
+                        seen = 1
+                        base = 1
+                     else:
+                        more = 0
+   if seen == 0:
+      if take(st, "void") == 1:
+         return 0
+      if take(st, "bool") == 1:
+         return 11
+      if take(st, "auto") == 1:
+         return 9
+      f = 0 - 1
+      if kind_at(st, 0) == 1:
+         f = fixed_type(st)
+      if f < 0:
+         nope(st, "this type is not supported", "use bool, char or an integer type")
+      adv(st)
+      return f
+   t = 3
+   if base == 1:
+      t = 1
+   if sh == 1:
+      t = 2
+   if longs > 0:
+      t = 4
+   if uns == 1:
+      t = t + 4
+      if t == 8 and longs == 0:
+         t = 8
+   return t
+
+fun no_pointer(st):
+   if at(st, "*") == 1 or at(st, "&") == 1 or at(st, "&&") == 1:
+      nope(st, "pointers and references are not converted yet", "pass values")
+   if at(st, "[") == 1:
+      nope(st, "arrays are not converted yet", "use separate variables")
+   return 0
+
+# ---- output -----------------------------------------------------------------
+fun out_b(st, c):
+   n = gs(st, 8)
+   if n >= 3900000:
+      err("proar_cpp2inq halt! the output is too large; split the source file\n")
+      syscall(94, 1)
+   store8(gs(st, 7) + n, c)
+   ps(st, 8, n + 1)
+   return 0
+
+fun o(st, s):
+   i = 0
+   cyc load8(s + i) != 0:
+      out_b(st, load8(s + i))
+      i = i + 1
+   return 0
+
+fun o_n(st, v):
+   if v >= 10:
+      o_n(st, v / 10)
+   d = v / 10
+   d = d * 10
+   out_b(st, 48 + v - d)
+   return 0
+
+fun o_ind(st):
+   i = 0
+   cyc i < gs(st, 16):
+      o(st, "   ")
+      i = i + 1
+   return 0
+
+fun line(st, s):
+   o_ind(st)
+   o(st, s)
+   o(st, "\n")
+   return 0
+
+fun indent(st):
+   ps(st, 16, gs(st, 16) + 1)
+   return 0
+
+fun dedent(st):
+   ps(st, 16, gs(st, 16) - 1)
+   return 0
+
+# An operand is value * 8 + kind: 1 temporary, 2 variable, 3 small number.
+
+fun constant(st, v):
+   n = gs(st, 13)
+   if n >= 60000:
+      nope(st, "too many constants", "split the file")
+   store64(gs(st, 12) + n * 8, v)
+   ps(st, 13, n + 1)
+   return n * 8 + 3
+
+fun value_of(st, x):
+   return load64(gs(st, 12) + (x >> 3) * 8)
+
+fun o_op(st, x):
+   k = x & 7
+   v = x >> 3
+   if k == 1:
+      o(st, "t")
+      o_n(st, v)
+   if k == 2:
+      o(st, "v")
+      o_n(st, v)
+   if k == 3:
+      c = value_of(st, x)
+      if c >= 0:
+         o_n(st, c)
+      else:
+         if c == (1 << 63):
+            o(st, "(1 << 63)")
+         else:
+            o(st, "(0 - ")
+            o_n(st, 0 - c)
+            o(st, ")")
+   return 0
+
+fun newtmp(st):
+   t = gs(st, 17) + 1
+   if t > 60:
+      nope(st, "this statement is too long", "split the expression")
+   ps(st, 17, t)
+   return t * 8 + 1
+
+fun e_set(st, d, a):
+   o_ind(st)
+   o_op(st, d)
+   o(st, " = ")
+   o_op(st, a)
+   o(st, "\n")
+   return 0
+
+fun e_op(st, d, a, sym, b):
+   o_ind(st)
+   o_op(st, d)
+   o(st, " = ")
+   o_op(st, a)
+   o(st, sym)
+   o_op(st, b)
+   o(st, "\n")
+   return 0
+
+fun e_if(st, a, sym, v):
+   o_ind(st)
+   o(st, "if ")
+   o_op(st, a)
+   o(st, sym)
+   o_n(st, v)
+   o(st, ":\n")
+   return 0
+
+fun e_call2(st, name, a, b):
+   d = newtmp(st)
+   o_ind(st)
+   o_op(st, d)
+   o(st, " = ")
+   o(st, name)
+   o(st, "(")
+   o_op(st, a)
+   o(st, ", ")
+   o_op(st, b)
+   o(st, ")\n")
+   return d
+
+# g<loop> = v and the like
+fun flag(st, head, name, id, v):
+   o_ind(st)
+   o(st, head)
+   o(st, name)
+   o_n(st, id)
+   o(st, v)
+   return 0
+
+# ---- conversions and operators ----------------------------------------------
+fun chop(v, t):
+   w = width(t)
+   if w == 64:
+      return v
+   r = v & ((1 << w) - 1)
+   if signed(t) == 1:
+      h = 1 << (w - 1)
+      r = (r ^ h) - h
+   return r
+
+# x of type from, as type to; values are kept sign or zero extended to 64 bits
+fun convert(st, x, from, to):
+   if from == 0 or to == 0:
+      nope(st, "a void value is used", "this function returns nothing")
+   if from == to:
+      return x
+   if to == 11:
+      if (x & 7) == 3:
+         v = 0
+         if value_of(st, x) != 0:
+            v = 1
+         return constant(st, v)
+      d = newtmp(st)
+      e_set(st, d, constant(st, 0))
+      e_if(st, x, " != ", 0)
+      indent(st)
+      e_set(st, d, constant(st, 1))
+      dedent(st)
+      return d
+   w = width(to)
+   if w == 64:
+      return x
+   if (x & 7) == 3:
+      return constant(st, chop(value_of(st, x), to))
+   if from == 11:
+      return x
+   if width(from) < w:
+      if signed(to) == 1 or signed(from) == 0:
+         return x
+   return trunc(st, x, to)
+
+fun trunc(st, x, to):
+   if width(to) == 64:
+      return x
+   d = newtmp(st)
+   o_ind(st)
+   o_op(st, d)
+   o(st, " = cxx_trunc(")
+   o_op(st, x)
+   o(st, ", ")
+   o_n(st, width(to))
+   o(st, ", ")
+   o_n(st, signed(to))
+   o(st, ")\n")
+   return d
+
+fun promote(t):
+   if t == 11:
+      return 3
+   if width(t) < 32:
+      return 3
+   return t
+
+# the usual arithmetic conversions
+fun common(a, b):
+   a = promote(a)
+   b = promote(b)
+   if a == b:
+      return a
+   wa = width(a)
+   wb = width(b)
+   if signed(a) == signed(b):
+      if wa >= wb:
+         return a
+      return b
+   if signed(a) == 1:
+      if wa > wb:
+         return a
+      return b
+   if wb > wa:
+      return b
+   return a
+
+# binary operator numbers: 1 + 2 - 3 * 4 / 5 % 6 << 7 >> 8 & 9 ^ 10 |
+# 11 == 12 != 13 < 14 > 15 <= 16 >= 17 && 18 ||
+fun binop(st, assign):
+   if kind_at(st, 0) != 4:
+      return 0
+   syms = "+   -   *   /   %   <<  >>  &   ^   |   ==  !=  <   >   <=  >=  &&  ||  "
+   if assign == 1:
+      syms = "+=  -=  *=  /=  %=  <<= >>= &=  ^=  |=  "
+   t = tok(st, gs(st, 4))
+   p = gs(st, 0) + load64(t + 8)
+   n = load64(t + 16)
+   i = 0
+   cyc load8(syms + i * 4) != 0:
+      q = syms + i * 4
+      j = 0
+      cyc j < n and load8(q + j) == load8(p + j):
+         j = j + 1
+      if j == n:
+         if j == 4 or load8(q + j) == 32:
+            return i + 1
+      i = i + 1
+   return 0
+
+fun level(op):
+   if op >= 3 and op <= 5:
+      return 10
+   if op <= 2:
+      return 9
+   if op <= 7:
+      return 8
+   if op >= 13 and op <= 16:
+      return 7
+   if op == 11 or op == 12:
+      return 6
+   if op == 8:
+      return 5
+   if op == 9:
+      return 4
+   if op == 10:
+      return 3
+   if op == 17:
+      return 2
+   return 1
+
+# constant folding, so constants can be built from constants
+fun fold(op, a, b):
+   if op == 1:
+      return a + b
+   if op == 2:
+      return a - b
+   if op == 3:
+      return a * b
+   if op == 4:
+      return a / b
+   if op == 5:
+      return a - (a / b) * b
+   if op == 6:
+      return a << b
+   if op == 8:
+      return a & b
+   if op == 9:
+      return a ^ b
+   if op == 10:
+      return a | b
+   return 0
+
+fun can_fold(st, op, a, b, ty):
+   if (a & 7) != 3 or (b & 7) != 3:
+      return 0
+   if op > 10 or op == 7:
+      return 0
+   if op == 4 or op == 5:
+      if ty == 8 or value_of(st, b) == 0:
+         return 0
+      if value_of(st, b) == (0 - 1):
+         return 0
+   return 1
+
+fun compare(st, op, a, b, ty):
+   d = newtmp(st)
+   if ty == 8 and op >= 13:
+      # unsigned 64-bit order
+      m = e_call2(st, "cxx_ult", a, b)
+      if op == 14 or op == 15:
+         m = e_call2(st, "cxx_ult", b, a)
+      if op >= 15:
+         e_op(st, d, constant(st, 1), " - ", m)
+         return d
+      return m
+   e_set(st, d, constant(st, 0))
+   o_ind(st)
+   o(st, "if ")
+   o_op(st, a)
+   if op == 11:
+      o(st, " == ")
+   if op == 12:
+      o(st, " != ")
+   if op == 13:
+      o(st, " < ")
+   if op == 14:
+      o(st, " > ")
+   if op == 15:
+      o(st, " <= ")
+   if op == 16:
+      o(st, " >= ")
+   o_op(st, b)
+   o(st, ":\n")
+   indent(st)
+   e_set(st, d, constant(st, 1))
+   dedent(st)
+   return d
+
+# a op b, both already converted to type ty (b is a count for shifts)
+fun operate(st, op, a, b, ty):
+   if can_fold(st, op, a, b, ty) == 1:
+      return constant(st, chop(fold(op, value_of(st, a), value_of(st, b)), ty))
+   if op >= 11:
+      return compare(st, op, a, b, ty)
+   if op == 7:
+      if signed(ty) == 1:
+         return e_call2(st, "cxx_sar", a, b)
+      d = newtmp(st)
+      e_op(st, d, a, " >> ", b)
+      return d
+   if op == 4 or op == 5:
+      if ty == 8:
+         if op == 4:
+            return e_call2(st, "cxx_udiv", a, b)
+         q = e_call2(st, "cxx_udiv", a, b)
+         d = newtmp(st)
+         e_op(st, d, q, " * ", b)
+         e_op(st, d, a, " - ", d)
+         return d
+   d = newtmp(st)
+   if op == 1:
+      e_op(st, d, a, " + ", b)
+   if op == 2:
+      e_op(st, d, a, " - ", b)
+   if op == 3:
+      e_op(st, d, a, " * ", b)
+   if op == 4:
+      e_op(st, d, a, " / ", b)
+   if op == 5:
+      q = newtmp(st)
+      e_op(st, q, a, " / ", b)
+      e_op(st, q, q, " * ", b)
+      e_op(st, d, a, " - ", q)
+   if op == 6:
+      e_op(st, d, a, " << ", b)
+   if op == 8:
+      e_op(st, d, a, " & ", b)
+      return d
+   if op == 9 or op == 10:
+      if op == 9:
+         e_op(st, d, a, " ^ ", b)
+      else:
+         e_op(st, d, a, " | ", b)
+      return d
+   return trunc(st, d, ty)
+
+# ---- expressions ------------------------------------------------------------
+# Each returns an operand; slot 23 holds its type and slot 24 the local it
+# names, or -1.
+fun value(st, x, ty):
+   ps(st, 23, ty)
+   ps(st, 24, 0 - 1)
+   return x
+
+fun expr(st):
+   left = ternary(st)
+   op = binop(st, 1)
+   plain = at(st, "=")
+   if op == 0 and plain == 0:
+      return left
+   l = gs(st, 24)
+   if l < 0:
+      nope(st, "this cannot be assigned to", "assign to a variable")
+   e = gs(st, 9) + l * 32
+   ty = load64(e + 8)
+   if load64(e + 16) == 0:
+      nope(st, "this is a constant", "constants cannot change")
+   adv(st)
+   var = load64(e + 16) * 8 + 2
+   r = expr(st)
+   rt = gs(st, 23)
+   if plain == 0:
+      r = apply(st, op, var, ty, r, rt)
+      rt = gs(st, 23)
+   e_set(st, var, convert(st, r, rt, ty))
+   value(st, var, ty)
+   ps(st, 24, l)
+   return var
+
+# a op b with their own types; the type of the result is left in slot 23
+fun apply(st, op, a, ta, b, tb):
+   if ta == 0 or tb == 0:
+      nope(st, "a void value is used", "this function returns nothing")
+   ty = common(ta, tb)
+   out = ty
+   if op == 6 or op == 7:
+      ty = promote(ta)
+      out = ty
+      a = convert(st, a, ta, ty)
+      return value(st, operate(st, op, a, b, ty), out)
+   if op >= 11:
+      out = 11
+   a = convert(st, a, ta, ty)
+   b = convert(st, b, tb, ty)
+   return value(st, operate(st, op, a, b, ty), out)
+
+fun ternary(st):
+   c = binary(st, 1)
+   if take(st, "?") == 0:
+      return c
+   c = convert(st, c, gs(st, 23), 11)
+   d = newtmp(st)
+   # the two sides are written once to learn their common type
+   mark = gs(st, 8)
+   from = gs(st, 4)
+   temps = gs(st, 17)
+   x = ternary(st)
+   tx = gs(st, 23)
+   expect(st, ":")
+   x = ternary(st)
+   ty = tx
+   if tx != gs(st, 23):
+      ty = common(tx, gs(st, 23))
+   ps(st, 8, mark)
+   ps(st, 4, from)
+   ps(st, 17, temps)
+   e_if(st, c, " != ", 0)
+   indent(st)
+   x = ternary(st)
+   e_set(st, d, convert(st, x, gs(st, 23), ty))
+   dedent(st)
+   expect(st, ":")
+   line(st, "else:")
+   indent(st)
+   x = ternary(st)
+   e_set(st, d, convert(st, x, gs(st, 23), ty))
+   dedent(st)
+   return value(st, d, ty)
+
+fun binary(st, min):
+   left = unary(st)
+   more = 1
+   cyc more == 1:
+      more = 0
+      op = binop(st, 0)
+      if op != 0:
+         lv = level(op)
+         if lv >= min:
+            more = 1
+            adv(st)
+            t = gs(st, 23)
+            if op >= 17:
+               left = logical(st, op, convert(st, left, t, 11), lv)
+            else:
+               # keep the value: the right side may change the variable
+               if (left & 7) == 2:
+                  d = newtmp(st)
+                  e_set(st, d, left)
+                  left = d
+               right = binary(st, lv + 1)
+               left = apply(st, op, left, t, right, gs(st, 23))
+   return left
+
+# && and ||: the right side runs only when the left leaves it open
+fun logical(st, op, left, lv):
+   d = newtmp(st)
+   e_set(st, d, left)
+   want = 0
+   if op == 18:
+      want = 1
+   if want == 0:
+      e_if(st, d, " != ", 0)
+   else:
+      e_if(st, d, " == ", 0)
+   indent(st)
+   r = binary(st, lv + 1)
+   e_set(st, d, convert(st, r, gs(st, 23), 11))
+   dedent(st)
+   return value(st, d, 11)
+
+# x++ and ++x; post keeps the old value
+fun step_var(st, l, op, post):
+   if l < 0:
+      nope(st, "this cannot be changed", "use a variable")
+   e = gs(st, 9) + l * 32
+   ty = load64(e + 8)
+   if load64(e + 16) == 0 or ty == 11:
+      nope(st, "this cannot be changed", "use a number variable")
+   var = load64(e + 16) * 8 + 2
+   old = var
+   if post == 1:
+      old = newtmp(st)
+      e_set(st, old, var)
+   d = newtmp(st)
+   if op == 1:
+      e_op(st, d, var, " + ", constant(st, 1))
+   else:
+      e_op(st, d, var, " - ", constant(st, 1))
+   e_set(st, var, trunc(st, d, ty))
+   value(st, old, ty)
+   if post == 0:
+      ps(st, 24, l)
+   return old
+
+fun unary(st):
+   if take(st, "++") == 1:
+      x = unary(st)
+      return step_var(st, gs(st, 24), 1, 0)
+   if take(st, "--") == 1:
+      x = unary(st)
+      return step_var(st, gs(st, 24), 2, 0)
+   if take(st, "!") == 1:
+      x = unary(st)
+      x = convert(st, x, gs(st, 23), 11)
+      return value(st, operate(st, 11, x, constant(st, 0), 3), 11)
+   if take(st, "-") == 1:
+      x = unary(st)
+      t = promote(gs(st, 23))
+      x = convert(st, x, gs(st, 23), t)
+      return value(st, operate(st, 2, constant(st, 0), x, t), t)
+   if take(st, "+") == 1:
+      x = unary(st)
+      t = promote(gs(st, 23))
+      return value(st, convert(st, x, gs(st, 23), t), t)
+   if take(st, "~") == 1:
+      x = unary(st)
+      t = promote(gs(st, 23))
+      x = convert(st, x, gs(st, 23), t)
+      return value(st, operate(st, 9, x, constant(st, chop(0 - 1, t)), t), t)
+   if at(st, "*") == 1 or at(st, "&") == 1:
+      nope(st, "pointers and references are not converted yet", "pass values")
+   if at(st, "(") == 1:
+      adv(st)
+      if at_type(st) == 1:
+         t = parse_type(st)
+         no_pointer(st)
+         expect(st, ")")
+         x = unary(st)
+         return cast_to(st, x, t)
+      ps(st, 4, gs(st, 4) - 1)
+   return postfix(st)
+
+fun cast_to(st, x, t):
+   if t == 9 or t == 0:
+      nope(st, "this cast is not supported", "cast to bool, char or an integer type")
+   return value(st, convert(st, x, gs(st, 23), t), t)
+
+fun postfix(st):
+   x = primary(st)
+   more = 1
+   cyc more == 1:
+      more = 0
+      if take(st, "++") == 1:
+         x = step_var(st, gs(st, 24), 1, 1)
+         more = 1
+      if take(st, "--") == 1:
+         x = step_var(st, gs(st, 24), 2, 1)
+         more = 1
+   if at(st, ".") == 1 or at(st, "->") == 1 or at(st, "[") == 1:
+      nope(st, "members and arrays are not converted yet", "use separate variables")
+   return x
+
+fun parens(st):
+   expect(st, "(")
+   x = expr(st)
+   expect(st, ")")
+   return x
+
+fun sizeof_type(st):
+   expect(st, "(")
+   if at_type(st) == 0:
+      nope(st, "only sizeof(type) is supported", "name the type")
+   t = parse_type(st)
+   no_pointer(st)
+   expect(st, ")")
+   if t == 0 or t == 9:
+      nope(st, "this type has no size", "name a number type")
+   return value(st, constant(st, width(t) / 8), 8)
+
+fun primary(st):
+   if kind_at(st, 0) == 2:
+      t = tok(st, gs(st, 4))
+      adv(st)
+      return value(st, constant(st, load64(t + 40)), load64(t + 48))
+   if at(st, "(") == 1:
+      x = parens(st)
+      return x
+   if take(st, "true") == 1:
+      return value(st, constant(st, 1), 11)
+   if take(st, "false") == 1:
+      return value(st, constant(st, 0), 11)
+   if take(st, "sizeof") == 1:
+      return sizeof_type(st)
+   if take(st, "static_cast") == 1:
+      expect(st, "<")
+      t = parse_type(st)
+      no_pointer(st)
+      expect(st, ">")
+      x = parens(st)
+      return cast_to(st, x, t)
+   if at_type(st) == 1:
+      t = parse_type(st)
+      x = parens(st)
+      return cast_to(st, x, t)
+   return name_value(st)
+
+fun name_value(st):
+   ti = gs(st, 4)
+   if at2(st, 1, "::") == 0:
+      l = find_local(st, ti)
+      if l >= 0:
+         adv(st)
+         e = gs(st, 9) + l * 32
+         ty = load64(e + 8)
+         slot = load64(e + 16)
+         x = load64(e + 24)
+         if slot != 0:
+            x = slot * 8 + 2
+         value(st, x, ty)
+         ps(st, 24, l)
+         return x
+   qualified(st)
+   g = find_global(st)
+   if g == 0:
+      if str_same(gs(st, 25), "putchar") == 1:
+         return call_putchar(st)
+      halt(st, ti, "this name is not known", "declare it first; library calls are not supported")
+   if load64(g + 8) == 1:
+      return value(st, constant(st, load64(g + 24)), load64(g + 16))
+   return call(st, g, ti)
+
+fun call_putchar(st):
+   x = parens(st)
+   x = convert(st, x, gs(st, 23), 3)
+   d = newtmp(st)
+   o_ind(st)
+   o_op(st, d)
+   o(st, " = cxx_putchar(")
+   o_op(st, x)
+   o(st, ")\n")
+   return value(st, d, 3)
+
+fun call(st, g, ti):
+   if at(st, "(") == 0:
+      nope(st, "a function can only be called", "add ( )")
+   adv(st)
+   n = load64(g + 24)
+   args = gs(st, 27) + gs(st, 28) * 8
+   ps(st, 28, gs(st, 28) + n)
+   if gs(st, 28) > 500:
+      nope(st, "calls are nested too deeply", "split the expression")
+   i = 0
+   cyc i < n:
+      if i > 0:
+         expect(st, ",")
+      x = expr(st)
+      x = convert(st, x, gs(st, 23), load64(g + 32 + i * 8))
+      d = newtmp(st)
+      e_set(st, d, x)
+      store64(args + i * 8, d)
+      i = i + 1
+   if take(st, ")") == 0:
+      halt(st, ti, "wrong number of arguments", "defaults and overloading are not supported")
+   d = newtmp(st)
+   o_ind(st)
+   o_op(st, d)
+   o(st, " = f_")
+   o(st, load64(g))
+   o(st, "(")
+   i = 0
+   cyc i < n:
+      if i > 0:
+         o(st, ", ")
+      o_op(st, load64(args + i * 8))
+      i = i + 1
+   o(st, ")\n")
+   ps(st, 28, gs(st, 28) - n)
+   return value(st, d, load64(g + 16))
+
+# ---- statements -------------------------------------------------------------
+# "T a = x, b{y};" after the type
+fun declaration(st, ty, constant_only):
+   more = 1
+   cyc more == 1:
+      more = 0
+      no_pointer(st)
+      ti = gs(st, 4)
+      add_ident(st, 0)
+      if at(st, "(") == 1:
+         nope(st, "constructors are not supported yet", "use = value")
+      no_pointer(st)
+      x = 0
+      vt = ty
+      braces = take(st, "{")
+      has = braces
+      if braces == 0:
+         has = take(st, "=")
+      empty = 0
+      if braces == 1:
+         empty = take(st, "}")
+      if has == 1 and empty == 0:
+         x = expr(st)
+         if ty == 9:
+            vt = gs(st, 23)
+         x = convert(st, x, gs(st, 23), vt)
+         if braces == 1:
+            expect(st, "}")
+      else:
+         if ty == 9 or constant_only == 1:
+            halt(st, ti, "a value is needed here", "write = value")
+         x = constant(st, 0)
+      if vt == 0:
+         halt(st, ti, "a variable cannot be void", "give it a number type")
+      if constant_only == 1 and (x & 7) == 3:
+         new_local(st, ti, vt, x)
+      else:
+         e_set(st, new_local(st, ti, vt, 0), x)
+      if take(st, ",") == 1:
+         more = 1
+   return 0
+
+fun simple(st):
+   ps(st, 17, 0)
+   constant_only = 0
+   cyc at(st, "const") == 1 or at(st, "constexpr") == 1:
+      adv(st)
+      constant_only = 1
+   if at_type(st) == 1:
+      if at2(st, 1, "(") == 0:
+         t = parse_type(st)
+         cyc take(st, "const") == 1:
+            constant_only = 1
+         declaration(st, t, constant_only)
+         return 0
+   if constant_only == 1:
+      nope(st, "a type was expected", "write const TYPE name = value")
+   x = expr(st)
+   cyc take(st, ",") == 1:
+      x = expr(st)
+   return 0
+
+fun condition(st):
+   ps(st, 17, 0)
+   x = expr(st)
+   return convert(st, x, gs(st, 23), 11)
+
+# a statement as the body of if or a loop
+fun body(st):
+   indent(st)
+   locals = gs(st, 10)
+   slots = gs(st, 18)
+   mark = gs(st, 8)
+   statement(st)
+   if gs(st, 8) == mark:
+      line(st, "z = 0")
+   ps(st, 10, locals)
+   ps(st, 18, slots)
+   dedent(st)
+   return 0
+
+# statements up to "}"; after a break or continue the rest runs behind a guard
+fun block(st):
+   locals = gs(st, 10)
+   slots = gs(st, 18)
+   guards = 0
+   outer = gs(st, 21)
+   ps(st, 21, 0)
+   any = 0
+   cyc take(st, "}") == 0:
+      if kind_at(st, 0) == 0:
+         nope(st, "the file ends inside a block", "add }")
+      was = gs(st, 21)
+      ps(st, 21, 0)
+      statement(st)
+      if gs(st, 21) == 1:
+         any = 1
+         if at(st, "}") == 0:
+            flag(st, "if ", "g", gs(st, 19), " == 1:\n")
+            indent(st)
+            guards = guards + 1
+   cyc guards > 0:
+      dedent(st)
+      guards = guards - 1
+   ps(st, 21, outer | any)
+   ps(st, 10, locals)
+   ps(st, 18, slots)
+   return 0
+
+fun if_statement(st):
+   expect(st, "(")
+   c = condition(st)
+   expect(st, ")")
+   e_if(st, c, " != ", 0)
+   body(st)
+   if take(st, "else") == 1:
+      line(st, "else:")
+      body(st)
+   return 0
+
+# move the cursor past the for step, to the ")" that closes it
+fun skip_step(st):
+   depth = 0
+   cyc depth > 0 or at(st, ")") == 0:
+      if kind_at(st, 0) == 0:
+         nope(st, "the file ends inside for", "add )")
+      if at(st, "(") == 1:
+         depth = depth + 1
+      if at(st, ")") == 1:
+         depth = depth - 1
+      adv(st)
+   adv(st)
+   return 0
+
+# b<n> ends the loop, g<n> says this round goes on
+fun loop(st, kind):
+   id = gs(st, 20) + 1
+   if id > 20:
+      nope(st, "too many loops in one function", "split the function")
+   ps(st, 20, id)
+   old = gs(st, 19)
+   ps(st, 19, id)
+   jumped = gs(st, 21)
+   locals = gs(st, 10)
+   slots = gs(st, 18)
+   cond = 0 - 1
+   step = 0 - 1
+   if kind != 3:
+      expect(st, "(")
+   if kind == 2:
+      if at(st, ";") == 0:
+         simple(st)
+      expect(st, ";")
+   flag(st, "", "b", id, " = 0\n")
+   flag(st, "cyc ", "b", id, " == 0:\n")
+   indent(st)
+   flag(st, "", "g", id, " = 1\n")
+   if kind != 3:
+      has = 1
+      if kind == 2:
+         if at(st, ";") == 1:
+            has = 0
+      if has == 1:
+         c = condition(st)
+         e_if(st, c, " == ", 0)
+         indent(st)
+         flag(st, "", "b", id, " = 1\n")
+         flag(st, "", "g", id, " = 0\n")
+         dedent(st)
+      if kind == 2:
+         expect(st, ";")
+         if at(st, ")") == 0:
+            step = gs(st, 4)
+         skip_step(st)
+      else:
+         expect(st, ")")
+   flag(st, "if ", "g", id, " == 1:\n")
+   body(st)
+   if step >= 0:
+      back = gs(st, 4)
+      ps(st, 4, step)
+      flag(st, "if ", "b", id, " == 0:\n")
+      indent(st)
+      simple(st)
+      dedent(st)
+      if at(st, ")") == 0:
+         nope(st, "unexpected text in the for step", "simplify it")
+      ps(st, 4, back)
+   if kind == 3:
+      expect(st, "while")
+      expect(st, "(")
+      flag(st, "if ", "b", id, " == 0:\n")
+      indent(st)
+      c = condition(st)
+      e_if(st, c, " == ", 0)
+      indent(st)
+      flag(st, "", "b", id, " = 1\n")
+      dedent(st)
+      dedent(st)
+      expect(st, ")")
+      expect(st, ";")
+   dedent(st)
+   ps(st, 19, old)
+   ps(st, 21, jumped)
+   ps(st, 10, locals)
+   ps(st, 18, slots)
+   return 0
+
+fun jump(st, out):
+   id = gs(st, 19)
+   if id == 0:
+      nope(st, "break and continue belong in a loop", "remove it")
+   adv(st)
+   if out == 1:
+      flag(st, "", "b", id, " = 1\n")
+   flag(st, "", "g", id, " = 0\n")
+   ps(st, 21, 1)
+   expect(st, ";")
+   return 0
+
+fun return_statement(st):
+   ps(st, 17, 0)
+   t = gs(st, 22)
+   if take(st, ";") == 1:
+      if t != 0:
+         nope(st, "a value must be returned", "write return value;")
+      line(st, "return 0")
+      return 0
+   x = expr(st)
+   if t == 0:
+      nope(st, "a void function returns a value", "write return;")
+   x = convert(st, x, gs(st, 23), t)
+   o_ind(st)
+   o(st, "return ")
+   o_op(st, x)
+   o(st, "\n")
+   expect(st, ";")
+   return 0
+
+fun statement(st):
+   if take(st, ";") == 1:
+      return 0
+   if take(st, "{") == 1:
+      block(st)
+      return 0
+   if take(st, "if") == 1:
+      if_statement(st)
+      return 0
+   if take(st, "while") == 1:
+      loop(st, 1)
+      return 0
+   if take(st, "for") == 1:
+      loop(st, 2)
+      return 0
+   if take(st, "do") == 1:
+      loop(st, 3)
+      return 0
+   if at(st, "break") == 1:
+      jump(st, 1)
+      return 0
+   if at(st, "continue") == 1:
+      jump(st, 0)
+      return 0
+   if take(st, "return") == 1:
+      return_statement(st)
+      return 0
+   if at(st, "switch") == 1 or at(st, "goto") == 1 or at(st, "try") == 1 or at(st, "throw") == 1:
+      nope(st, "this statement is not supported", "use if, while or for")
+   simple(st)
+   expect(st, ";")
+   return 0
+
+# ---- top level --------------------------------------------------------------
+# Two passes over the top level: pass 1 records signatures, pass 2 writes code.
+fun parameters(st, g, write):
+   expect(st, "(")
+   n = 0
+   if at(st, "void") == 1 and at2(st, 1, ")") == 1:
+      adv(st)
+   more = 1
+   if take(st, ")") == 1:
+      more = 0
+   cyc more == 1:
+      take(st, "const")
+      t = parse_type(st)
+      take(st, "const")
+      no_pointer(st)
+      if t == 0 or t == 9:
+         nope(st, "this parameter type is not supported", "use bool, char or an integer type")
+      if n >= 6:
+         nope(st, "more than 6 parameters", "pass fewer values")
+      named = kind_at(st, 0) == 1
+      if write == 1:
+         ti = gs(st, 4)
+         if named == 1:
+            if n > 0:
+               o(st, ", ")
+         else:
+            if n > 0:
+               o(st, ", ")
+         o_op(st, new_local(st, ti, t, 0))
+      if named == 1:
+         add_ident(st, 0)
+      no_pointer(st)
+      if at(st, "=") == 1:
+         nope(st, "default arguments are not supported", "pass every value")
+      store64(g + 32 + n * 8, t)
+      n = n + 1
+      if take(st, ",") == 0:
+         expect(st, ")")
+         more = 0
+   store64(g + 24, n)
+   return 0
+
+fun skip_braces(st):
+   depth = 1
+   cyc depth > 0:
+      if kind_at(st, 0) == 0:
+         nope(st, "the file ends inside a function", "add }")
+      if at(st, "{") == 1:
+         depth = depth + 1
+      if at(st, "}") == 1:
+         depth = depth - 1
+      adv(st)
+   return 0
+
+fun function(st, t, pass, ti):
+   g = 0
+   scratch = gs(st, 29)
+   if pass == 1:
+      name = keep_name(st, 1)
+      # putchar is built in; its declaration is passed over
+      if str_same(gs(st, 25), "putchar") == 1:
+         parameters(st, scratch, 0)
+         expect(st, ";")
+         return 0
+      i = 0
+      cyc i < gs(st, 6):
+         e = gs(st, 5) + i * 88
+         if str_same(load64(e), name) == 1:
+            if load64(e + 8) == 2:
+               g = e
+         i = i + 1
+      if g == 0:
+         g = new_global(st, 2, t, ti)
+         parameters(st, g, 0)
+      else:
+         parameters(st, scratch, 0)
+         same_sig = 0
+         if load64(g + 16) == t and load64(g + 24) == load64(scratch + 24):
+            same_sig = 1
+         i = 0
+         cyc i < load64(scratch + 24):
+            if load64(g + 32 + i * 8) != load64(scratch + 32 + i * 8):
+               same_sig = 0
+            i = i + 1
+         if same_sig == 0:
+            halt(st, ti, "this function is declared twice", "overloading is not supported")
+      if take(st, "{") == 1:
+         if load64(g + 80) == 1:
+            halt(st, ti, "this function is defined twice", "overloading is not supported")
+         store64(g + 80, 1)
+         skip_braces(st)
+      else:
+         expect(st, ";")
+      return 0
+   g = find_global(st)
+   # a prototype writes nothing
+   from = gs(st, 4)
+   parameters(st, scratch, 0)
+   if take(st, ";") == 1:
+      return 0
+   ps(st, 4, from)
+   ps(st, 10, 0)
+   ps(st, 18, 0)
+   ps(st, 19, 0)
+   ps(st, 20, 0)
+   ps(st, 22, t)
+   o(st, "fun f_")
+   o(st, load64(g))
+   o(st, "(")
+   parameters(st, scratch, 1)
+   o(st, "):\n")
+   expect(st, "{")
+   indent(st)
+   block(st)
+   line(st, "return 0")
+   dedent(st)
+   o(st, "\n")
+   return 0
+
+# a constant expression at the top level
+fun constant_value(st, t):
+   ps(st, 17, 0)
+   mark = gs(st, 8)
+   ti = gs(st, 4)
+   x = ternary(st)
+   if (x & 7) != 3 or gs(st, 8) != mark:
+      halt(st, ti, "not a constant value", "use numbers and earlier constants")
+   if t != 9:
+      x = convert(st, x, gs(st, 23), t)
+   return value_of(st, x)
+
+fun enumeration(st, pass):
+   scoped = take(st, "class")
+   if scoped == 0:
+      scoped = take(st, "struct")
+   old = gs(st, 15)
+   named = 0
+   if kind_at(st, 0) == 1:
+      add_ident(st, 0)
+      named = 1
+   t = 3
+   if take(st, ":") == 1:
+      t = parse_type(st)
+   if scoped == 1:
+      if named == 0:
+         nope(st, "enum class needs a name", "name it")
+      push_prefix(st)
+   expect(st, "{")
+   next = 0
+   cyc take(st, "}") == 0:
+      ti = gs(st, 4)
+      add_ident(st, 0)
+      if pass == 1:
+         g = new_global(st, 1, t, ti)
+         if take(st, "=") == 1:
+            next = constant_value(st, t)
+         store64(g + 24, next)
+         next = next + 1
+      else:
+         if take(st, "=") == 1:
+            x = ternary(st)
+      if take(st, ",") == 0:
+         expect(st, "}")
+         ps(st, 4, gs(st, 4) - 1)
+   ps(st, 15, old)
+   expect(st, ";")
+   return 0
+
+# add the name in the buffer to the namespace prefix
+fun push_prefix(st):
+   b = gs(st, 25)
+   pre = gs(st, 14)
+   n = gs(st, 15)
+   i = 0
+   cyc load8(b + i) != 0:
+      store8(pre + n, load8(b + i))
+      n = n + 1
+      i = i + 1
+   store8(pre + n, 95)
+   store8(pre + n + 1, 95)
+   if n > 800:
+      nope(st, "namespaces are nested too deeply", "flatten them")
+   ps(st, 15, n + 2)
+   return 0
+
+fun top(st, pass):
+   cyc kind_at(st, 0) != 0:
+      if at(st, "}") == 1:
+         return 0
+      item(st, pass)
+   return 0
+
+fun item(st, pass):
+   ps(st, 17, 0)
+   ps(st, 10, 0)
+   if take(st, ";") == 1:
+      return 0
+   if take(st, "namespace") == 1:
+      old = gs(st, 15)
+      if at(st, "{") == 1:
+         nope(st, "unnamed namespaces are not supported", "name it")
+      add_ident(st, 0)
+      push_prefix(st)
+      expect(st, "{")
+      top(st, pass)
+      expect(st, "}")
+      ps(st, 15, old)
+      return 0
+   if at(st, "extern") == 1:
+      adv(st)
+      if kind_at(st, 0) != 3:
+         nope(st, "only extern \"C\" is supported", "define the value here")
+      adv(st)
+      if take(st, "{") == 1:
+         top(st, pass)
+         expect(st, "}")
+      else:
+         item(st, pass)
+      return 0
+   if take(st, "enum") == 1:
+      enumeration(st, pass)
+      return 0
+   constant_only = 0
+   cyc at(st, "const") == 1 or at(st, "constexpr") == 1 or at(st, "static") == 1 or at(st, "inline") == 1:
+      if at(st, "const") == 1 or at(st, "constexpr") == 1:
+         constant_only = 1
+      adv(st)
+   if at(st, "struct") == 1 or at(st, "class") == 1:
+      nope(st, "structs and classes are not converted yet", "use separate values")
+   if at(st, "template") == 1 or at(st, "using") == 1 or at(st, "typedef") == 1:
+      nope(st, "this is not supported", "write the types out")
+   t = parse_type(st)
+   no_pointer(st)
+   ti = gs(st, 4)
+   add_ident(st, 0)
+   if at(st, "(") == 1:
+      if t == 9:
+         halt(st, ti, "auto return types are not supported", "write the type")
+      function(st, t, pass, ti)
+      return 0
+   if constant_only == 0:
+      halt(st, ti, "global variables are not supported", "pass values to functions or make it const")
+   more = 1
+   cyc more == 1:
+      more = 0
+      braces = take(st, "{")
+      if braces == 0:
+         expect(st, "=")
+      if pass == 1:
+         g = new_global(st, 1, t, ti)
+         store64(g + 24, constant_value(st, t))
+         if t == 9:
+            store64(g + 16, gs(st, 23))
+      else:
+         x = ternary(st)
+      if braces == 1:
+         expect(st, "}")
+      if take(st, ",") == 1:
+         more = 1
+         ti = gs(st, 4)
+         add_ident(st, 0)
+   expect(st, ";")
+   return 0
+
+fun prelude(st):
+   o(st, "fun cxx_trunc(x, w, s):\n   m = 1 << w\n   m = m - 1\n   r = x & m\n   if s == 1:\n      k = w - 1\n      h = 1 << k\n      r = r ^ h\n      r = r - h\n   return r\n\n")
+   o(st, "fun cxx_sar(x, n):\n   if x < 0:\n      y = 0 - 1\n      y = y - x\n      y = y >> n\n      r = 0 - 1\n      r = r - y\n      return r\n   r = x >> n\n   return r\n\n")
+   o(st, "fun cxx_ult(a, b):\n   m = 1 << 63\n   x = a ^ m\n   y = b ^ m\n   if x < y:\n      return 1\n   return 0\n\n")
+   o(st, "fun cxx_udiv(a, b):\n   if b < 0:\n      c = cxx_ult(a, b)\n      if c == 1:\n         return 0\n      return 1\n   h = a >> 1\n   q = h / b\n   q = q * 2\n   p = q * b\n   r = a - p\n   c = cxx_ult(r, b)\n   if c == 0:\n      q = q + 1\n   return q\n\n")
+   o(st, "fun cxx_putchar(c):\n   p = syscall(222, 0, 4096, 3, 34, 0 - 1, 0)\n   store8(p, c)\n   syscall(64, 1, p, 1)\n   syscall(215, p, 4096)\n   r = c & 255\n   return r\n\n")
+   return 0
+
+# Rough token count: v1.3.7 miscompiles programs above 65536 tokens.
+fun count_tokens(st):
+   p = gs(st, 7)
+   n = gs(st, 8)
+   i = 0
+   total = 0
+   cyc i < n:
+      c = load8(p + i)
+      if c == 34:
+         i = i + 1
+         cyc i < n and load8(p + i) != 34:
+            if load8(p + i) == 92:
+               i = i + 1
+            i = i + 1
+         total = total + 1
+         i = i + 1
+      else:
+         if is_word(c) == 1:
+            cyc is_word(load8(p + i)) == 1:
+               i = i + 1
+            total = total + 1
+         else:
+            if c != 32:
+               total = total + 1
+            i = i + 1
+   return total
+
+fun run(st, argc):
+   if argc != 3:
+      err("usage: proar_cpp2inq IN.rs OUT.inq\n")
+      return 2
+   inpath = gs(st, 11)
+   outpath = gs(st, 38)
+   fd = syscall(56, 0 - 100, inpath, 0, 0)
+   if fd < 0:
+      err("proar_cpp2inq halt! cannot open ")
+      err(inpath)
+      err("\n")
+      return 1
+   src = alloc(1048576 + 16)
+   total = 0
+   more = 1
+   cyc more == 1:
+      r = syscall(63, fd, src + total, 1048576 - total)
+      more = 0
+      if r > 0:
+         total = total + r
+         more = 1
+      if r < 0:
+         err("proar_cpp2inq halt! cannot read the source file\n")
+         return 1
+   if total >= 1048576:
+      err("proar_cpp2inq halt! the source file is over 1 MB; split it\n")
+      return 1
+   syscall(57, fd)
+   ps(st, 0, src)
+   ps(st, 1, total)
+   ps(st, 2, alloc(190016 * 56))
+   ps(st, 5, alloc(4016 * 88))
+   ps(st, 7, alloc(4000000))
+   ps(st, 9, alloc(516 * 32))
+   ps(st, 12, alloc(60016 * 8))
+   ps(st, 14, alloc(1024))
+   ps(st, 25, alloc(1024))
+   ps(st, 26, alloc(1048576))
+   ps(st, 27, alloc(512 * 8))
+   ps(st, 29, alloc(128))
+   ps(st, 32, 1)
+   ps(st, 33, 0)
+   lex(st)
+   ps(st, 4, 0)
+   top(st, 1)
+   if kind_at(st, 0) != 0:
+      nope(st, "unexpected }", "check the braces")
+   main_fn = 0
+   i = 0
+   cyc i < gs(st, 6):
+      e = gs(st, 5) + i * 88
+      if str_same(load64(e), "main") == 1:
+         if load64(e + 8) == 2:
+            main_fn = e
+      if load64(e + 8) == 2 and load64(e + 80) == 0:
+         err("proar_cpp2inq halt! a function is declared but not defined: ")
+         err(load64(e))
+         err("\n")
+         return 1
+      i = i + 1
+   if main_fn == 0:
+      err("proar_cpp2inq halt! there is no main in the file\n")
+      return 1
+   if load64(main_fn + 24) != 0 or load64(main_fn + 16) != 3:
+      err("proar_cpp2inq halt! main must be int main()\n")
+      return 1
+   ps(st, 4, 0)
+   ps(st, 8, 0)
+   o(st, "# Written by proar_cpp2inq. Do not edit; change the C++ file instead.\n")
+   prelude(st)
+   top(st, 2)
+   o(st, "\nsyscall(94, f_main())\nreturn 0\n")
+   tokens = count_tokens(st)
+   if tokens > 60000:
+      err("proar_cpp2inq note: large output; Inquisition v1.3.7 and older cannot compile it correctly, use a newer compiler\n")
+   fd = syscall(56, 0 - 100, outpath, 577, 420)
+   if fd < 0:
+      err("proar_cpp2inq halt! cannot create the output file\n")
+      return 1
+   done = 0
+   cyc done < gs(st, 8):
+      r = syscall(64, fd, gs(st, 7) + done, gs(st, 8) - done)
+      if r <= 0:
+         err("proar_cpp2inq halt! cannot write the output file\n")
+         return 1
+      done = done + r
+   syscall(57, fd)
+   return 0
+
+fun main_entry():
+   st = alloc(4096)
+   buf = alloc(65536)
+   fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
+   got = 0
+   if fd >= 0:
+      got = syscall(63, fd, buf, 65000)
+   argc = 0
+   i = 0
+   cyc i < got:
+      if argc == 1:
+         ps(st, 11, buf + i)
+      if argc == 2:
+         ps(st, 38, buf + i)
+      argc = argc + 1
+      i = i + slen(buf + i) + 1
+   code = run(st, argc)
+   syscall(94, code)
+   return 0
+
+main_entry()
+return 0

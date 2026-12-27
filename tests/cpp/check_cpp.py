@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Differential test of proar_cpp2inq against g++.
+
+usage: check_cpp.py CONVERTER INQC [--random N]
+  CONVERTER  the built proar_cpp2inq
+  INQC       a command that compiles: INQC SRC.inq OUT
+PROAR_EMU (optional) runs ARM64 binaries, e.g. "qemu-aarch64 -L sysroot".
+
+Each program is built twice, with g++ -fno-exceptions -fno-rtti -fwrapv and
+through the converter plus Inquisition. Both must start and give the same
+output and exit code.
+"""
+import os
+import random
+import shlex
+import subprocess
+import sys
+import tempfile
+
+CONV = os.path.abspath(sys.argv[1])
+INQC = shlex.split(sys.argv[2])
+EMU = shlex.split(os.environ.get("PROAR_EMU", ""))
+RANDOM = int(sys.argv[sys.argv.index("--random") + 1]) if "--random" in sys.argv else 60
+WORK = tempfile.mkdtemp(prefix="cpp2inq-")
+BAD = 0
+
+HEAD = """#include <cstdint>
+#include <cstddef>
+extern "C" int putchar(int);
+"""
+
+# print any value: unsigned 64-bit digits, then a newline
+PRINT = """void digits(unsigned long v) {
+    if (v >= 10) digits(v / 10);
+    putchar('0' + static_cast<int>(v % 10));
+}
+void show(long v) { digits(static_cast<unsigned long>(v)); putchar('\\n'); }
+"""
+
+
+def fail(name, why):
+    global BAD
+    BAD += 1
+    print(f"FAIL {name}: {why}", flush=True)
+
+
+def run(cmd, timeout=60):
+    return subprocess.run(cmd, cwd=WORK, capture_output=True, timeout=timeout)
+
+
+def convert(name, code):
+    src = os.path.join(WORK, name + ".cpp")
+    with open(src, "w", encoding="utf-8") as f:
+        f.write(code)
+    out = os.path.join(WORK, name + ".inq")
+    if os.path.exists(out):
+        os.remove(out)
+    return src, out, run(EMU + [CONV, src, out])
+
+
+def both(name, code):
+    src, out, r = convert(name, code)
+    host = os.path.join(WORK, name + ".host")
+    g = run(["g++", "-std=c++20", "-fno-exceptions", "-fno-rtti", "-fwrapv", "-w", "-o", host, src])
+    if g.returncode:
+        return fail(name, "the test program does not compile with g++:\n" + g.stderr.decode()[:600])
+    ref = run([host])
+    if ref.returncode < 0:
+        return fail(name, f"the g++ build did not run cleanly ({ref.returncode})")
+    if r.returncode:
+        return fail(name, "converter: " + r.stderr.decode()[:600])
+    exe = os.path.join(WORK, name + ".bin")
+    c = run(INQC + [out, exe])
+    if c.returncode or not os.path.exists(exe):
+        return fail(name, "Inquisition: " + (c.stdout + c.stderr).decode()[-600:])
+    os.chmod(exe, 0o755)
+    got = run(EMU + [exe])
+    if (got.returncode, got.stdout) != (ref.returncode, ref.stdout):
+        a, b = got.stdout.split(b"\n"), ref.stdout.split(b"\n")
+        at = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+        return fail(name, f"exit {got.returncode} vs {ref.returncode}, line {at}: {a[at:at + 1]} vs {b[at:at + 1]}")
+    print(f"OK {name}: {len(ref.stdout.splitlines())} lines", flush=True)
+
+
+HAND = {
+    "types": """
+int main() {
+    char c = 127; c++; show(c);
+    signed char s = -128; s--; show(s);
+    uint8_t b = 250; b += 10; show(b);
+    uint16_t h = 65535; h++; show(h);
+    int i = 2147483647; i = i + 1; show(i);
+    unsigned u = 0; u--; show(u);
+    long l = 9223372036854775807L; l++; show(l);
+    size_t z = 0; z -= 1; show(z); show(z / 7); show(z % 1000); show(z > 1);
+    bool t = 5; show(t); t = !t; show(t);
+    show(-7 / 2); show(-7 % 2); show(-16 >> 2); show(0xF0000000u >> 4); show(1u << 31);
+    show(-1 < 1u); show(-1L < 1u); show(static_cast<int>(3000000000u));
+    show((uint8_t)300 + (int8_t)200); show(~0u); show(-5 + 3u);
+    show(sizeof(long) + sizeof(int) * 100 + sizeof(char) * 10000);
+    auto a = 10u; a -= 11; show(a);
+    int x{}; int y{5}; show(x + y * 'A');
+    return 3;
+}
+""",
+    "flow": """
+namespace geo { const int K = 7; int twice(int v); namespace in { int add(int a, int b) { return a + b + K; } } int twice(int v) { return in::add(v, v) - K; } }
+enum Color { RED, GREEN = 5, BLUE };
+enum class Op : uint8_t { Add = 250, Sub };
+constexpr long BIG = 1L << 40;
+static constexpr int N = 10, M = N * 3 + 1;
+extern "C" { int fib(int n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } }
+void count(int n) { if (n == 0) return; count(n - 1); show(n); }
+int main() {
+    int sum = 0;
+    for (int i = 0; i < M; ++i) {
+        if (i % 3 == 0) continue;
+        if (i > 20) break;
+        for (int j = 0; ; j++) { if (j == i % 5) break; sum += j; }
+        sum += i;
+    }
+    show(sum);
+    int k = 0; while (true) { k++; if (k < 4) continue; else if (k == 9) break; show(k); }
+    do { k--; if (k == 5) continue; } while (k > 0 && k != 2);
+    show(k);
+    int hits = 0;
+    auto touch = 0;
+    if (k == 0 && ++hits > 0) show(100);
+    if (k == 2 || ++hits > 0) show(101);
+    if (k == 2 && ++touch > 0) show(102);
+    show(hits * 10 + touch);
+    show(geo::twice(21)); show(geo::in::add(1, 2)); show(fib(15)); count(3);
+    show(RED + GREEN * 10 + BLUE * 100);
+    show(static_cast<int>(Op::Sub)); show(BIG);
+    int v = 3; v += v++ * 0; show(v); show(v++ + 10); show(--v); show(v <<= 4); show(v ^= 0xff);
+    for (unsigned q = 3; q != 0u - 1; q--) show(q);
+    for (;;) { return sum & 255; }
+}
+""",
+}
+
+REFUSED = {
+    "struct": "struct P { int x; };\nint main() { return 0; }\n",
+    "pointer": "int main() { int x = 0; int *p = &x; return *p; }\n",
+    "reference": "void f(int &x) {}\nint main() { return 0; }\n",
+    "template": "template <class T> T f(T x) { return x; }\nint main() { return 0; }\n",
+    "float": "int main() { double d = 1.5; return 0; }\n",
+    "array": "int main() { int a[3]; return 0; }\n",
+    "overload": "int f(int x) { return x; }\nint f(long x) { return 1; }\nint main() { return 0; }\n",
+    "throw": "int main() { throw 1; }\n",
+    "stl": "int main() { std::vector<int> v; return 0; }\n",
+    "global": "int g = 1;\nint main() { return g; }\n",
+    "const_write": "int main() { const int x = 1; x = 2; return x; }\n",
+    "macro": "#define A 1\nint main() { return A; }\n",
+    "unknown": "int main() { return nothing(); }\n",
+    "no_main": "int f() { return 0; }\n",
+}
+
+TYPES = ["bool", "char", "int8_t", "int16_t", "int", "long", "uint8_t", "uint16_t", "unsigned", "unsigned long"]
+
+
+def number(r):
+    k = r.random()
+    if k < 0.5:
+        return str(r.randrange(20))
+    if k < 0.6:
+        return r.choice(["255", "256", "65535", "65536", "2147483647", "2147483648u", "4294967295u", "4294967296L",
+                         "9223372036854775807L", "18446744073709551615ul", "0x80000000", "0xffffffffffffffff", "'z'", "true"])
+    if k < 0.8:
+        return f"{r.randrange(1 << r.randrange(1, 62))}" + r.choice(["", "", "u", "L", "ul"])
+    return hex(r.randrange(1 << r.randrange(1, 63)))
+
+
+def expr(r, names, funs, depth):
+    if depth <= 0 or r.random() < 0.2:
+        return r.choice(names) if names and r.random() < 0.6 else number(r)
+    k = r.random()
+    if k < 0.08:
+        return f"{r.choice(['-', '~', '!', '+'])}({expr(r, names, funs, depth - 1)})"
+    if k < 0.14:
+        return f"static_cast<{r.choice(TYPES)}>({expr(r, names, funs, depth - 1)})"
+    if k < 0.2 and funs:
+        name, n = r.choice(funs)
+        return f"{name}({', '.join(expr(r, names, funs, depth - 2) for _ in range(n))})"
+    if k < 0.26:
+        return f"({expr(r, names, funs, depth - 1)} ? {expr(r, names, funs, depth - 1)} : {expr(r, names, funs, depth - 1)})"
+    a = expr(r, names, funs, depth - 1)
+    op = r.choice(["+", "-", "*", "&", "|", "^", "<<", ">>", "/", "%", "==", "!=", "<", ">", "<=", ">=", "&&", "||"])
+    if op in ("<<", ">>"):
+        return f"(({a}) {op} {r.randrange(31)})"
+    b = expr(r, names, funs, depth - 1)
+    if op in ("/", "%"):
+        # never zero, and never -1: both are undefined in C++
+        return f"(({a}) {op} ((({b}) & 1023) + 2))"
+    if r.random() < 0.3:
+        return f"{a} {op} {b}"
+    return f"({a} {op} {b})"
+
+
+def statements(r, names, mut, funs, depth, ind, loops):
+    out = []
+    local, changeable = list(names), list(mut)
+    for _ in range(r.randrange(2, 7)):
+        k = r.random()
+        if k < 0.3 or not changeable:
+            t = r.choice(TYPES)
+            n = f"{'b' if t == 'bool' else 'x'}{r.randrange(10**9)}"
+            out.append(f"{ind}{t} {n} = {expr(r, local, funs, 3)};")
+            local.append(n)
+            changeable.append(n)
+            out.append(f"{ind}show({n});")
+        elif k < 0.55:
+            n = r.choice(changeable)
+            op = r.choice(["=", "+=", "-=", "*=", "&=", "|=", "^="])
+            out.append(f"{ind}{n} {op} {expr(r, local, funs, 3)}; show({n});")
+        elif k < 0.62:
+            # C++ does not allow ++ or -- on a bool
+            steppable = [c for c in changeable if not c.startswith("b")]
+            if not steppable:
+                continue
+            n = r.choice(steppable)
+            out.append(f"{ind}show(({n}{r.choice(['++', '--'])}) + 0); show({n});")
+        elif k < 0.75 and depth > 0:
+            out.append(f"{ind}if ({expr(r, local, funs, 3)}) {{")
+            out += statements(r, local, changeable, funs, depth - 1, ind + "    ", loops)
+            out.append(f"{ind}}} else {{")
+            out += statements(r, local, changeable, funs, depth - 1, ind + "    ", loops)
+            out.append(f"{ind}}}")
+        elif k < 0.9 and depth > 0:
+            i = f"i{r.randrange(10**9)}"
+            kind = r.choice(["for", "while", "do"])
+            inner = statements(r, local + [i], changeable, funs, depth - 1, ind + "    ", True)
+            if kind == "for":
+                out.append(f"{ind}for (int {i} = 0; {i} < {r.randrange(5)}; {i}++) {{")
+                out += inner + [f"{ind}}}"]
+            elif kind == "while":
+                out += [f"{ind}int {i} = 0;", f"{ind}while ({i} < {r.randrange(5)}) {{", f"{ind}    {i}++;"]
+                out += inner + [f"{ind}}}"]
+                local.append(i)
+            else:
+                out += [f"{ind}int {i} = 0;", f"{ind}do {{", f"{ind}    {i}++;"]
+                out += inner + [f"{ind}}} while ({i} < {r.randrange(1, 5)});"]
+                local.append(i)
+        elif loops:
+            out.append(f"{ind}if ({expr(r, local, funs, 2)}) {r.choice(['break', 'continue'])};")
+    return out
+
+
+def program(seed):
+    r = random.Random(seed)
+    funs, code = [], []
+    for f in range(r.randrange(1, 4)):
+        n = r.randrange(0, 4)
+        types = [r.choice(TYPES) for _ in range(n)]
+        ps = [f"{'b' if t == 'bool' else 'p'}{i}" for i, t in enumerate(types)]
+        sig = ", ".join(f"{t} {p}" for t, p in zip(types, ps))
+        ret = r.choice(TYPES)
+        body = statements(r, ps, ps, funs, 1, "    ", False)
+        code += [f"{ret} f{f}({sig}) {{"] + body + [f"    return {expr(r, ps, funs, 3)};", "}"]
+        funs.append((f"f{f}", n))
+    main = statements(r, [], [], funs, 3, "    ", False)
+    code += ["int main() {"] + main + [f"    return {r.randrange(200)};", "}"]
+    return HEAD + PRINT + "\n".join(code) + "\n"
+
+
+def main():
+    for name, code in HAND.items():
+        both(name, HEAD + PRINT + code)
+    for name, code in REFUSED.items():
+        src, out, r = convert(name, code)
+        if r.returncode != 1 or os.path.exists(out) or b"halt!" not in r.stderr:
+            fail("refuse " + name, f"rc={r.returncode} wrote={os.path.exists(out)} {r.stderr.decode()[:300]}")
+    for seed in range(1, RANDOM + 1):
+        both(f"random{seed}", program(seed))
+    print(f"CPP {'OK' if BAD == 0 else 'FAILED'} bad={BAD} ({len(HAND)} hand-written, {len(REFUSED)} refused, {RANDOM} random)")
+    sys.exit(1 if BAD else 0)
+
+
+if __name__ == "__main__":
+    main()

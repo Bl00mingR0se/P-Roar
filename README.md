@@ -78,6 +78,15 @@ tools/
 - On Termux a build holds the wake lock and releases it afterwards. Termux has one lock, so this also releases one you set yourself: `PROAR_WAKE_LOCK=keep` leaves it on, `PROAR_WAKE_LOCK=0` never touches it.
 - For long builds in the background, turn off Android's child process restrictions (Developer options) if Android stops them.
 
+## C++ converter (`proar_cpp2inq`)
+
+`proar_cpp2inq IN.cpp OUT.inq` turns a small 64-bit-only C++ core into
+Inquisition: functions (up to 6 parameters), namespaces, `extern "C"`, enums,
+constants, integer types, `bool`, `char`, casts, control flow and `putchar`.
+Signed overflow wraps (`-fwrapv`). Anything else stops with file, line and
+column. Structs, classes, references, pointers, arrays, `switch` and floats are
+not converted yet. CI compares it with g++. It is not wired into `-module` yet.
+
 ## Progress & Roadmap
 
 **Latest verified C11 / Linux 6.18 (`17-qpr2`) ARM64 sweep (`v36i`):**

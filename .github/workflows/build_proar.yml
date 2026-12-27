@@ -33,7 +33,7 @@ jobs:
           INQ="$PWD/inq_driver"
           chmod +x "$INQ"
           mkdir -p out
-          for tool in inq_imgbuild proar proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_gen_cpucaps proar_gen_sysreg proar_graph proar_hidl proar_iso proar_java proar_jvm proar_kpack proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack p_loader p_whisper proar_rust2inq proar_bootimg proar_unpack proar_ktc proar_ktgen proar_ktcheck; do
+          for tool in inq_imgbuild proar proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_gen_cpucaps proar_gen_sysreg proar_graph proar_hidl proar_iso proar_java proar_jvm proar_kpack proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack p_loader p_whisper proar_rust2inq proar_cpp2inq proar_bootimg proar_unpack proar_ktc proar_ktgen proar_ktcheck; do
             echo "=== Emitting out/${tool}-arm64 ==="
             "$INQ" --emit-arm64 "tools/${tool}.inq" "out/${tool}-arm64"
             test -s "out/${tool}-arm64"
@@ -130,6 +130,14 @@ jobs:
           chmod +x inqc.sh out/proar_rust2inq-arm64
           python3 tests/check_precedence.py tools/proar_rust2inq.inq
           python3 tests/rust/check_rust.py out/proar_rust2inq-arm64 "$PWD/inqc.sh" --random 120
+
+      # ---- C++ converter: differential test against g++ ----
+      - name: Test the C++ converter against g++
+        run: |
+          set -euo pipefail
+          chmod +x inqc.sh out/proar_cpp2inq-arm64
+          python3 tests/check_precedence.py tools/proar_cpp2inq.inq
+          python3 tests/cpp/check_cpp.py out/proar_cpp2inq-arm64 "$PWD/inqc.sh" --random 120
 
       # The boot image module must write exactly what AOSP's mkbootimg writes.
       - name: Check proar --bootimg against AOSP mkbootimg
