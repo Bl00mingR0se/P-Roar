@@ -33,7 +33,7 @@ jobs:
           INQ="$PWD/inq_driver"
           chmod +x "$INQ"
           mkdir -p out
-          for tool in inq_imgbuild proar proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_gen_cpucaps proar_gen_sysreg proar_graph proar_hidl proar_iso proar_java proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack p_loader p_whisper proar_rust2inq proar_bootimg proar_unpack proar_ktc proar_ktgen; do
+          for tool in inq_imgbuild proar proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_gen_cpucaps proar_gen_sysreg proar_graph proar_hidl proar_iso proar_java proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack p_loader p_whisper proar_rust2inq proar_bootimg proar_unpack proar_ktc proar_ktgen proar_ktcheck; do
             echo "=== Emitting out/${tool}-arm64 ==="
             "$INQ" --emit-arm64 "tools/${tool}.inq" "out/${tool}-arm64"
             test -s "out/${tool}-arm64"
@@ -45,8 +45,8 @@ jobs:
       - name: Check the Kotlin compiler's source
         run: |
           set -euo pipefail
-          python3 tests/check_precedence.py tools/proar_ktc.inq tools/proar_ktgen.inq
-          for t in proar_ktc proar_ktgen; do
+          python3 tests/check_precedence.py tools/proar_ktc.inq tools/proar_ktgen.inq tools/proar_ktcheck.inq
+          for t in proar_ktc proar_ktgen proar_ktcheck; do
             cp "tools/$t.inq" in.inq
             n=$(./inq_lex | sed -n 's/^tokens=\([0-9]*\).*/\1/p')
             echo "$t: $n tokens"
@@ -266,10 +266,11 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q qemu-user-static
           mkdir -p bin-ktc
-          for t in proar_ktc proar_ktgen; do cp "proar-arm64/$t-arm64" "bin-ktc/$t"; chmod +x "bin-ktc/$t"; done
+          for t in proar_ktc proar_ktgen proar_ktcheck; do cp "proar-arm64/$t-arm64" "bin-ktc/$t"; chmod +x "bin-ktc/$t"; done
           kotlinc -version
           home=$(dirname "$(dirname "$(readlink -f "$(command -v kotlinc)")")")
           KOTLIN_STDLIB="$home/lib/kotlin-stdlib.jar" python3 tests/ktc/check_ktc.py bin-ktc --seeds 150
+          python3 tests/ktc/check_ktcheck.py bin-ktc --mutants 300
 
   # The typed C compiler and block linker need compiler fixes newer than the v1.3.7 release:
   # v1.3.7 silently miscompiles programs over 65,536 tokens, and proar_cc1 is larger.

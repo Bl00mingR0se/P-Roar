@@ -4,7 +4,7 @@
 # Apache License 2.0 - Installs the P-Roar ARM64 binaries into $PREFIX/bin
 set -eu
 SRC="${1:-$TMPDIR/proar_dl}"
-for t in inq_imgbuild proar proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_cc1 proar_blklink proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_graph proar_hidl proar_iso proar_java proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack proar_rust2inq proar_bootimg proar_unpack proar_ktc proar_ktgen; do
+for t in inq_imgbuild proar proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_cc1 proar_blklink proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_graph proar_hidl proar_iso proar_java proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack proar_rust2inq proar_bootimg proar_unpack proar_ktc proar_ktgen proar_ktcheck; do
   if [ -f "$SRC/${t}-arm64" ]; then
     cp -f "$SRC/${t}-arm64" "$PREFIX/bin/$t"
     chmod +x "$PREFIX/bin/$t"

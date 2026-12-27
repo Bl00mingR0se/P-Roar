@@ -661,7 +661,7 @@ fun check_branch_test(g, test, st):
    if get(g, test, 0) == 16:
       if numeric(st) == 0:
          die(g, test, "in needs an Int or Long subject", "")
-      check_range(g, get(g, test, 2), st)
+      check_range(g, get(g, test, 2), st, 0)
       return 0
    if st == 0:
       check_test(g, test)
@@ -669,14 +669,125 @@ fun check_branch_test(g, test, st):
    need(g, test, ty(g, test, 0, 1), st)
    return 0
 
-# the range after in, against a value of type t
-fun check_range(g, r, t):
+# the range after in, against a value of type t; x is the value's expression,
+# 0 for the subject of a when (kotlinc keeps that one in a variable)
+fun check_range(g, r, t, x):
    from = get(g, r, 2)
    to = get(g, r, 3)
    need(g, from, ty(g, from, 0, 1), t)
    need(g, to, ty(g, to, 0, 1), t)
    put(g, r, 7, t)
+   if get(g, r, 4) != 2:
+      put(g, r, 5, upper_skipped(g, x, from, to))
    return 0
+
+# 1 when the upper bound must only run once the value has reached the lower
+# one. kotlinc writes lo <= x && x <= hi when the value and the lower bound
+# are each a variable or a constant; otherwise it runs both bounds first.
+fun upper_skipped(g, x, lo, hi):
+   k = get(g, hi, 0)
+   # a literal or a variable does nothing, so both ways look the same
+   if (k >= 18 and k <= 21) or k == 23:
+      return 0
+   a = 1
+   if x != 0:
+      a = shape(g, x)
+   b = shape(g, lo)
+   if a == 2 or b == 2:
+      return 0
+   if a == 3 or b == 3:
+      die(g, hi, "cannot tell yet whether kotlinc skips this upper bound; put the value and the lower bound in a val first", "")
+   return 1
+
+# what kotlinc makes of an expression here: 0 a constant it folds, 1 a plain
+# variable, 2 something it has to run, 3 not known
+fun shape(g, n):
+   k = get(g, n, 0)
+   if k >= 18 and k <= 21:
+      return 0
+   if k == 23:
+      return 1
+   if k == 7 or k == 14 or k == 26:
+      return 2
+   if k == 22:
+      found = 0
+      piece = get(g, n, 2)
+      cyc piece != 0:
+         found = both(found, operand(g, piece))
+         piece = get(g, piece, 6)
+      return found
+   if k == 24 or k == 27 or k == 28:
+      return operand(g, get(g, n, 3))
+   if k == 25:
+      op = get(g, n, 2)
+      right = get(g, n, 4)
+      found = both(operand(g, get(g, n, 3)), operand(g, right))
+      # dividing constants by zero is not folded
+      if found == 0 and (op == 47 or op == 37):
+         if surely_not_zero(g, right) == 0:
+            found = 3
+      return found
+   return 3
+
+# a literal that is not 0, or anything or-ed with one
+fun surely_not_zero(g, n):
+   k = get(g, n, 0)
+   if k == 18 or k == 19:
+      if get(g, n, 2) != 0:
+         return 1
+      return 0
+   if k == 24 and get(g, n, 2) == 45:
+      return surely_not_zero(g, get(g, n, 3))
+   # 1073741829 is the infix or
+   if k == 25 and get(g, n, 2) == 1073741829:
+      if surely_not_zero(g, get(g, n, 3)) == 1:
+         return 1
+      return surely_not_zero(g, get(g, n, 4))
+   return 0
+
+fun both(a, b):
+   if a == 2 or b == 2:
+      return 2
+   if a == 3 or b == 3:
+      return 3
+   return 0
+
+# the same inside a larger expression: a variable stops the folding, and an
+# if or when folds when every condition and branch in it is constant
+fun operand(g, n):
+   k = get(g, n, 0)
+   if k == 7:
+      other = get(g, n, 4)
+      if other == 0:
+         return 3
+      found = both(operand(g, get(g, n, 2)), branch_shape(g, get(g, n, 3)))
+      return both(found, branch_shape(g, other))
+   if k == 14:
+      if get(g, n, 2) != 0:
+         return 2
+      found = 0
+      b = get(g, n, 3)
+      cyc b != 0:
+         test = get(g, b, 2)
+         cyc test != 0:
+            found = both(found, operand(g, test))
+            test = get(g, test, 6)
+         found = both(found, branch_shape(g, get(g, b, 3)))
+         b = get(g, b, 6)
+      return found
+   s = shape(g, n)
+   if s == 1:
+      return 2
+   return s
+
+# a branch folds only when it is one expression
+fun branch_shape(g, blk):
+   s = get(g, blk, 2)
+   if s == 0:
+      return 2
+   if get(g, s, 6) != 0 or get(g, s, 0) != 29:
+      return 2
+   return operand(g, get(g, s, 2))
 
 fun check_when(g, n, want, used):
    subject = get(g, n, 2)
@@ -874,7 +985,7 @@ fun ty(g, n, want, used):
       v = ty(g, get(g, n, 2), 0, 1)
       if numeric(v) == 0:
          die(g, n, "in needs an Int or Long", "")
-      check_range(g, get(g, n, 3), v)
+      check_range(g, get(g, n, 3), v, get(g, n, 2))
       t = 4
    if k == 17:
       die(g, n, "a range can only be used in for, in and when", "")
@@ -1213,50 +1324,84 @@ fun jump_slots(g, a, b, t, key):
    jump_compare(g, t, key / 65536, key & 65535)
    return 0
 
-# jump to lab if (value in variable v is inside the range) == inside
-# the bounds are already in variables a and b
-fun range_jump(g, r, slots, inside, lab):
-   v = load64(slots)
-   a = load64(slots + 8)
-   b = load64(slots + 16)
-   t = get(g, r, 7)
-   kind = get(g, r, 4)
-   fail_from = 2
-   pass_to = 5
-   fail_to = 4
-   if kind == 1:
-      pass_to = 2
-      fail_to = 3
-   if kind == 2:
-      fail_from = 4
-      pass_to = 3
-      fail_to = 2
-   if inside == 0:
-      jump_slots(g, v, a, t, fail_from * 65536 + lab)
-      jump_slots(g, v, b, t, fail_to * 65536 + lab)
-   else:
-      past = new_label(g, 0)
-      jump_slots(g, v, a, t, fail_from * 65536 + past)
-      jump_slots(g, v, b, t, pass_to * 65536 + lab)
-      place(g, past)
-   return 0
-
-# value in range: kotlinc evaluates the bounds first, then the value
-fun cond_in(g, n, lab, jif):
-   value = get(g, n, 2)
-   r = get(g, n, 3)
+# jump to lab if (the value is inside the range) == inside. value is the
+# expression to test, or 0 when it already sits in variable have. Everything
+# runs in the order kotlinc's build runs it.
+fun range_test(g, r, value, have, inside, lab):
    t = get(g, r, 7)
    save = load64(g + 256)
-   slots = alloc(4096)
-   gen_as(g, get(g, r, 2), t)
-   store64(slots + 8, keep(g, n, t))
-   gen_as(g, get(g, r, 3), t)
-   store64(slots + 16, keep(g, n, t))
-   gen_as(g, value, t)
-   store64(slots, keep(g, n, t))
-   range_jump(g, r, slots, jif ^ get(g, n, 4), lab)
-   syscall(215, slots, 4096)
+   if get(g, r, 4) == 2:
+      down_to_holds(g, r, value, have)
+      jump_zero(g, inside, lab)
+   else:
+      # kotlinc compares: lo <= v, then v <= hi, or v < hi for until
+      pass_to = 5
+      fail_to = 4
+      if get(g, r, 4) == 1:
+         pass_to = 2
+         fail_to = 3
+      later = get(g, r, 5)
+      gen_as(g, get(g, r, 2), t)
+      a = keep(g, r, t)
+      b = 0
+      if later == 0:
+         gen_as(g, get(g, r, 3), t)
+         b = keep(g, r, t)
+      v = have
+      if value != 0:
+         gen_as(g, value, t)
+         v = keep(g, r, t)
+      past = 0
+      under = lab
+      if inside == 1:
+         # made before the upper bound has a variable: both jumps here agree
+         past = new_label(g, 0)
+         under = past
+      jump_slots(g, v, a, t, 2 * 65536 + under)
+      if later == 1:
+         gen_as(g, get(g, r, 3), t)
+         b = keep(g, r, t)
+      if inside == 0:
+         jump_slots(g, v, b, t, fail_to * 65536 + lab)
+      else:
+         jump_slots(g, v, b, t, pass_to * 65536 + lab)
+         place(g, past)
    store64(g + 256, save)
+   return 0
+
+# v in a downTo b is not a comparison in kotlinc's build: it asks the standard
+# library to walk the progression, which also fails on a huge one. Leaves the
+# answer on the stack.
+fun down_to_holds(g, r, value, have):
+   t = get(g, r, 7)
+   gen_as(g, get(g, r, 2), t)
+   gen_as(g, get(g, r, 3), t)
+   d = "(II)Lkotlin/ranges/IntProgression;"
+   whole = "java/lang/Integer"
+   of = "(I)Ljava/lang/Integer;"
+   made = "kotlin/ranges/IntProgression"
+   if t == 3:
+      d = "(JJ)Lkotlin/ranges/LongProgression;"
+      whole = "java/lang/Long"
+      of = "(J)Ljava/lang/Long;"
+      made = "kotlin/ranges/LongProgression"
+   call_method(g, 184, "kotlin/ranges/RangesKt", "downTo", d)
+   pop(g, 2)
+   push_object(g, made)
+   if value != 0:
+      gen_as(g, value, t)
+   else:
+      load_slot(g, have, t)
+   call_method(g, 184, whole, "valueOf", of)
+   pop(g, 1)
+   push_object(g, whole)
+   call_method(g, 184, "kotlin/collections/CollectionsKt", "contains", "(Ljava/lang/Iterable;Ljava/lang/Object;)Z")
+   pop(g, 2)
+   push(g, 1)
+   return 0
+
+fun cond_in(g, n, lab, jif):
+   range_test(g, get(g, n, 3), get(g, n, 2), 0, jif ^ get(g, n, 4), lab)
    return 0
 
 # jump to lab if n is true (jif 1) or false (jif 0), else fall through
@@ -1357,17 +1502,7 @@ fun when_test(g, test, subj, lab, jif):
       cond(g, test, lab, jif)
       return 0
    if get(g, test, 0) == 16:
-      r = get(g, test, 2)
-      save = load64(g + 256)
-      slots = alloc(4096)
-      store64(slots, load64(subj))
-      gen_as(g, get(g, r, 2), st)
-      store64(slots + 8, keep(g, test, st))
-      gen_as(g, get(g, r, 3), st)
-      store64(slots + 16, keep(g, test, st))
-      range_jump(g, r, slots, jif ^ get(g, test, 3), lab)
-      syscall(215, slots, 4096)
-      store64(g + 256, save)
+      range_test(g, get(g, test, 2), 0, load64(subj), jif ^ get(g, test, 3), lab)
       return 0
    load_slot(g, load64(subj), st)
    gen_as(g, test, st)

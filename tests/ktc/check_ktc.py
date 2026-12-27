@@ -80,11 +80,11 @@ def same_run(sources, work):
         b = jvm(mine, facade(src))
         check(a[1] != b"", "%s: kotlinc's build printed nothing" % name)
         check("VerifyError" not in b[2] and "ClassFormatError" not in b[2] and "NoClassDefFoundError" not in b[2], "%s: the JVM refused our class: %s" % (name, b[2][:800]))
-        check((a[0], a[1]) == (b[0], b[1]), "%s: kotlinc's build and ours differ (exit %d and %d)\n  kotlinc: %r\n  ours:    %r\n  %s" % (name, a[0], b[0], a[1][-600:], b[1][-600:], b[2][:400]))
-        if name == "crash.kt":
-            check(a[0] != 0 and "ArithmeticException" in b[2], "crash.kt: the division by zero did not crash")
+        check((a[0], a[1]) == (b[0], b[1]), "%s: kotlinc's build and ours differ (exit %d and %d)\n  kotlinc: %r\n  ours:    %r\n  kotlinc's error: %s\n  our error: %s" % (name, a[0], b[0], a[1][-600:], b[1][-600:], a[2][:600], b[2][:400]))
+        if name.startswith("crash"):
+            check(a[0] != 0 and "ArithmeticException" in b[2], "%s: it did not crash" % name)
         else:
-            check(a[0] == 0 and b[0] == 0, "%s: did not exit cleanly: %s" % (name, b[2][:400]))
+            check(a[0] == 0 and b[0] == 0, "%s: did not exit cleanly (kotlinc %d, ours %d): %s" % (name, a[0], b[0], (a[2] or b[2])[:400]))
 
 
 # ---------------------------------------------------------------- random programs
@@ -161,12 +161,10 @@ class Gen:
             if k == 4:
                 num = r.choice(["Int", "Long"])
                 lo, hi = e(num), e(num)
-                forms = ["%s..%s", "%s until %s"]
-                # kotlinc before 1.4 answers "in a downTo b" by walking the whole
-                # progression, and crashes on a huge one; since14.kt has that case
-                if not self.old:
-                    forms.append("%s downTo %s")
-                form = r.choice(forms) % ("(%s)" % lo, "(%s)" % hi)
+                form = r.choice(["(%s)..(%s)", "(%s) until (%s)", "((%s) %% 1000) downTo ((%s) %% 1000)"])
+                # "in a downTo b" walks the whole progression in kotlinc's build,
+                # so the bounds are kept small; crash_overflow.kt has a huge one
+                form = form % (lo, hi)
                 return "((%s) %s %s)" % (e(num), r.choice(["in", "!in"]), form)
             if k in (5, 6):
                 a, b = r.choice([("Int", "Int"), ("Long", "Long"), ("Int", "Long"), ("Long", "Int"), ("String", "String")])
@@ -272,7 +270,11 @@ HALTS = [
     ("classes are not supported", "fun main() { class A }"),
     ("only top-level functions", "val x = 1"),
     ("only top-level functions", "class A"),
-    ("only top-level functions", "@Deprecated(\"x\") fun f() {}"),
+    ("annotations are not supported", "@Deprecated(\"x\") fun f() {}"),
+    ("annotations are not supported", "fun main() { @Suppress val x = 1 }"),
+    ("cannot tell yet whether kotlinc skips this upper bound", "fun f() = 3\nfun main() { println(1 in 6 / (1 + 1)..f()) }"),
+    ("expected )", "fun main() { val a = 1\n println(1 in (a until 3)) }"),
+    ("single '=' used inside a condition", "fun main() { var x = 0\n if (x = 1) {} }"),
     ("only top-level functions", "suspend fun f() {}"),
     ("lambdas are not supported", "fun main() { run { } }"),
     ("generic functions are not supported", "fun <T> f(x: Int) {}"),
@@ -317,6 +319,57 @@ HALTS = [
 ]
 
 
+# ---------------------------------------------------------------- precedence
+def flat_program(seed):
+    """long expressions without brackets; the value shows how they grouped"""
+    r = random.Random(1000 + seed)
+
+    def atom():
+        k = r.randrange(9)
+        if k == 0:
+            return "-%d.inv()" % r.randrange(50)
+        if k == 1:
+            return "-v%d" % r.randrange(3)
+        if k == 2:
+            return "v%d.inv()" % r.randrange(3)
+        if k <= 4:
+            return "v%d" % r.randrange(3)
+        return str(r.randrange(1, 40))
+
+    def chain(ops, lo=0, hi=5):
+        out = atom()
+        for _ in range(r.randrange(lo, hi)):
+            op = r.choice(ops)
+            right = str(r.randrange(1, 9)) if op in ("/", "%") else atom()
+            out += " %s %s" % (op, right)
+        return out
+
+    arithmetic = ["+", "-", "*", "/", "%"]
+    all_ops = arithmetic + ["shl", "shr", "ushr", "and", "or", "xor"]
+
+    def test():
+        k = r.randrange(6)
+        if k == 0:
+            return "%s %s %s..%s" % (chain(all_ops), r.choice(["in", "!in"]), chain(arithmetic, 0, 3), chain(arithmetic, 0, 3))
+        if k == 1:
+            return "%s %s %s until %s" % (chain(all_ops), r.choice(["in", "!in"]), chain(all_ops, 0, 3), chain(arithmetic, 0, 3))
+        if k == 2:
+            return r.choice(["p", "q", "!p", "!q"])
+        return "%s %s %s" % (chain(all_ops), r.choice(["<", "<=", ">", ">="]), chain(all_ops))
+
+    lines = []
+    for i in range(250):
+        if i % 2:
+            e = chain(all_ops, 2, 8)
+        else:
+            e = test()
+            for _ in range(r.randrange(0, 4)):
+                e += " %s %s" % (r.choice(["&&", "||", "==", "!="]), test())
+        lines.append("    println(%s)" % e)
+    head = "fun main() {\n    val v0 = %d\n    val v1 = %d\n    val v2 = %d\n    val p = %s\n    val q = %s\n" % (r.randrange(1, 9), -r.randrange(1, 90), r.randrange(100, 5000), r.choice(["true", "false"]), r.choice(["true", "false"]))
+    return head + "\n".join(lines) + "\n}\n"
+
+
 def main():
     work = tempfile.mkdtemp()
     try:
@@ -335,6 +388,15 @@ def main():
             d = os.path.join(work, "one_" + os.path.basename(src)[:-3])
             os.mkdir(d)
             same_run([src], d)
+
+        # operators with no brackets, so that only precedence decides
+        for seed in range(3):
+            d = os.path.join(work, "flat%d" % seed)
+            os.mkdir(d)
+            p = os.path.join(d, "flat%d.kt" % seed)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(flat_program(seed))
+            same_run([p], d)
 
         # random programs; all go through one kotlinc run to save time
         rnd = os.path.join(work, "rnd")

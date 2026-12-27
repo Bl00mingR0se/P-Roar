@@ -1,0 +1,1017 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
+# proar_ktcheck: a Kotlin version of Inquisition's syntax and structure checker
+# (selfhost/inq_checker.inq). One pass over the text, every problem reported
+# with file:line:col, the line, a ^ and a hint. Max 50 errors.
+#
+# Checks: brackets () [] {} with where the opener was, strings, raw strings,
+# char literals, backtick names, nested /* */ comments, ${...} templates with
+# their own braces, stray characters, spellings from other languages, = inside
+# if/while, a missing comma between two values.
+# Kotlin has no indent rule, so the tab and 3-space checks are not carried over.
+# It must never refuse code that kotlinc accepts.
+#
+# usage: proar_ktcheck [-q] FILE.kt [MORE.kt ...]
+
+# g: 0 text, 8 size, 16 name, 24 errors, 32 number buffer, 40 bracket stack,
+#    48 depth, 56 last token (0 none, 1 word, 2 value, 3 sign), 64 its start,
+#    72 its length, 80 no token yet on this line, 88 too deep already said
+# bracket stack entry: 0 opener ($ for a template), 8 where, 16 string start,
+#    24 string kind + 16 * dollars, or for ( : 1 if/while, 2 for
+fun slen(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
+
+fun put(s):
+   syscall(64, 2, s, slen(s))
+   return 0
+
+fun put_bytes(p, n):
+   syscall(64, 2, p, n)
+   return 0
+
+fun put_ch(g, c):
+   store8(load64(g + 32) + 40, c)
+   put_bytes(load64(g + 32) + 40, 1)
+   return 0
+
+fun alloc(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if p < 0:
+      put("proar_ktcheck halt! out of memory\n")
+      syscall(94, 1)
+   return p
+
+# writes v in decimal and returns how many digits it took
+fun put_num(g, v):
+   buf = load64(g + 32)
+   n = 0
+   cyc v >= 10:
+      q = v / 10
+      store8(buf + 31 - n, 48 + v - q * 10)
+      v = q
+      n = n + 1
+   store8(buf + 31 - n, 48 + v)
+   put_bytes(buf + 31 - n, n + 1)
+   return n + 1
+
+fun line_of(g, at):
+   src = load64(g)
+   line = 1
+   i = 0
+   cyc i < at:
+      if load8(src + i) == 10:
+         line = line + 1
+      i = i + 1
+   return line
+
+fun start_of(g, at):
+   src = load64(g)
+   s = 0
+   i = 0
+   cyc i < at:
+      if load8(src + i) == 10:
+         s = i + 1
+      i = i + 1
+   return s
+
+# line:column, counting characters (not bytes)
+fun put_where(g, at):
+   src = load64(g)
+   col = 1
+   i = start_of(g, at)
+   cyc i < at:
+      if (load8(src + i) & 192) != 128:
+         col = col + 1
+      i = i + 1
+   put_num(g, line_of(g, at))
+   put(":")
+   put_num(g, col)
+   return 0
+
+# starts a report; 0 once 50 have been shown (still counted)
+fun head(g, at):
+   errs = load64(g + 24)
+   store64(g + 24, errs + 1)
+   if errs >= 50:
+      return 0
+   put("proar_ktcheck halt! ")
+   put(load64(g + 16))
+   put(":")
+   put_where(g, at)
+   put(" — ")
+   return 1
+
+# the source line holding 'at', then a ^ under it (a long line shows the part around it)
+fun show(g, at):
+   src = load64(g)
+   s = start_of(g, at)
+   from = s
+   if at - s > 60:
+      from = at - 40
+      cyc (load8(src + from) & 192) == 128:
+         from = from - 1
+   to = from
+   c = load8(src + to)
+   cyc c != 0 and c != 10 and c != 13 and to - from < 80:
+      to = to + 1
+      c = load8(src + to)
+   cyc (load8(src + to) & 192) == 128:
+      to = to - 1
+   put("\n ")
+   width = put_num(g, line_of(g, at))
+   put(" | ")
+   if from > s:
+      put("...")
+   put_bytes(src + from, to - from)
+   c = load8(src + to)
+   if c != 0 and c != 10 and c != 13:
+      put("...")
+   put("\n ")
+   k = 0
+   cyc k < width:
+      put(" ")
+      k = k + 1
+   put(" | ")
+   if from > s:
+      put("   ")
+   i = from
+   cyc i < at:
+      c = load8(src + i)
+      if c == 9:
+         put_ch(g, 9)
+      else:
+         if (c & 192) != 128:
+            put(" ")
+      i = i + 1
+   put("^\n")
+   return 0
+
+fun hint(text):
+   put("  Hint: ")
+   put(text)
+   put("\n")
+   return 0
+
+fun report(g, at, msg, tip):
+   if head(g, at) == 1:
+      put(msg)
+      show(g, at)
+      hint(tip)
+   return 0
+
+# ---------------------------------------------------------------- characters
+fun is_digit(c):
+   if c >= 48 and c <= 57:
+      return 1
+   return 0
+
+# letters, digits, _ and every byte of a non-ASCII letter
+fun is_word(c):
+   if c >= 65 and c <= 90:
+      return 1
+   if c >= 97 and c <= 122:
+      return 1
+   if c == 95 or c >= 128:
+      return 1
+   return is_digit(c)
+
+# 1 curly quote, 2 invisible space, 0 neither
+fun pasted(src, i):
+   c = load8(src + i)
+   if c == 194:
+      if load8(src + i + 1) == 160:
+         return 2
+   if c == 226:
+      if load8(src + i + 1) == 128:
+         d = load8(src + i + 2)
+         if d == 152 or d == 153 or d == 156 or d == 157:
+            return 1
+         if d == 139:
+            return 2
+   return 0
+
+fun word_end(src, i):
+   cyc is_word(load8(src + i)) == 1:
+      if load8(src + i) >= 128:
+         if pasted(src, i) != 0:
+            return i
+      i = i + 1
+   return i
+
+fun skip_blank(src, i):
+   cyc load8(src + i) == 32 or load8(src + i) == 9:
+      i = i + 1
+   return i
+
+# 1 when the n bytes at p spell the word w
+fun spells(p, n, w):
+   i = 0
+   cyc i < n:
+      if load8(p + i) != load8(w + i):
+         return 0
+      i = i + 1
+   if load8(w + n) != 0:
+      return 0
+   return 1
+
+fun last_word(g, w):
+   if load64(g + 56) != 1:
+      return 0
+   return spells(load64(g) + load64(g + 64), load64(g + 72), w)
+
+fun last_sign(g, c):
+   if load64(g + 56) != 3:
+      return 0
+   if load8(load64(g) + load64(g + 64)) == c:
+      return 1
+   return 0
+
+fun token(g, kind, at, n):
+   store64(g + 56, kind)
+   store64(g + 64, at)
+   store64(g + 72, n)
+   store64(g + 80, 0)
+   return 0
+
+# ---------------------------------------------------------------- brackets
+fun entry(g, k):
+   return load64(g + 40) + k * 32
+
+fun top_opener(g):
+   d = load64(g + 48)
+   if d == 0:
+      return 0
+   return load64(entry(g, d - 1))
+
+# the if/while/for mark of an innermost (
+fun top_mark(g):
+   if top_opener(g) != 40:
+      return 0
+   return load64(entry(g, load64(g + 48) - 1) + 24)
+
+fun push(g, c, at, start, info):
+   d = load64(g + 48)
+   if d >= 1000:
+      if load64(g + 88) == 0:
+         report(g, at, "nesting deeper than 1000.", "Split this into smaller functions.")
+         store64(g + 88, 1)
+      return 0
+   e = entry(g, d)
+   store64(e, c)
+   store64(e + 8, at)
+   store64(e + 16, start)
+   store64(e + 24, info)
+   store64(g + 48, d + 1)
+   return 0
+
+fun closer_of(op):
+   if op == 40:
+      return 41
+   if op == 91:
+      return 93
+   return 125
+
+fun put_opener(g, op):
+   if op == 36:
+      put("${")
+   else:
+      put_ch(g, op)
+   return 0
+
+fun report_close(g, at, op, open_at):
+   if head(g, at) == 0:
+      return 0
+   c = load8(load64(g) + at)
+   if op == 0:
+      put("extra '")
+      put_ch(g, c)
+      put("' with no matching opener.")
+      show(g, at)
+      hint("Remove this closing bracket or add its opener.")
+      return 0
+   put("found '")
+   put_ch(g, c)
+   put("' but '")
+   put_opener(g, op)
+   put("' opened at ")
+   put_where(g, open_at)
+   put(" wasn't closed.")
+   show(g, at)
+   put("  Hint: Use '")
+   put_ch(g, closer_of(op))
+   put("' here (or close '")
+   put_opener(g, op)
+   put("' first).\n")
+   return 0
+
+fun report_unclosed(g, at, op):
+   if head(g, at) == 0:
+      return 0
+   put("'")
+   put_opener(g, op)
+   put("' was never closed.")
+   show(g, at)
+   put("  Hint: Add a matching '")
+   put_ch(g, closer_of(op))
+   put("' for this '")
+   put_opener(g, op)
+   put("'.\n")
+   return 0
+
+# ---------------------------------------------------------------- literals
+# two values side by side inside ( ) or [ ] need a comma
+fun value_starts(g, at):
+   op = top_opener(g)
+   if (op == 40 or op == 91) and load64(g + 56) == 2:
+      report(g, at, "missing ',' between values.", "Add a ',' before this item.")
+   return 0
+
+# inside ${ } a quote opens a new string, so the usual cause there is a lost }
+fun report_open_string(g, start):
+   if top_opener(g) == 36:
+      report(g, start, "this string is never closed.", "It opens inside '${': is the '}' before it missing?")
+   else:
+      report(g, start, "this string is never closed.", "Add a closing quote before the end of the line.")
+   return 0
+
+# the rest of a string that began at 'start'; stops after its closing quote, or
+# after the { of a template, or at the end of a line a plain string cannot cross
+fun string_rest(g, i, start, info):
+   src = load64(g)
+   n = load64(g + 8)
+   raw = 0
+   if (info & 15) == 2:
+      raw = 1
+   dollars = info / 16
+   cyc i < n:
+      c = load8(src + i)
+      if c == 36:
+         k = 0
+         cyc load8(src + i + k) == 36:
+            k = k + 1
+         if load8(src + i + k) == 123 and k >= dollars:
+            push(g, 36, i + k - 1, start, info)
+            token(g, 3, i + k, 1)
+            return i + k + 1
+         i = i + k
+      else:
+         if raw == 0 and c == 92:
+            i = i + escape(g, i)
+         else:
+            if raw == 0 and c == 10:
+               report_open_string(g, start)
+               token(g, 2, start, 1)
+               return i
+            if c == 34:
+               if raw == 0:
+                  token(g, 2, start, 1)
+                  return i + 1
+               if load8(src + i + 1) == 34 and load8(src + i + 2) == 34:
+                  m = i + 3
+                  cyc load8(src + m) == 34:
+                     m = m + 1
+                  token(g, 2, start, 1)
+                  return m
+            i = i + 1
+   if raw == 1:
+      report(g, start, "this raw string is never closed.", "Add a closing triple quote.")
+   else:
+      report_open_string(g, start)
+   return n
+
+# a string opening at i, after 'dollars' dollar signs
+fun string_open(g, i, dollars):
+   src = load64(g)
+   value_starts(g, i)
+   kind = 1
+   after = i + 1
+   if load8(src + i + 1) == 34 and load8(src + i + 2) == 34:
+      kind = 2
+      after = i + 3
+   return string_rest(g, after, i, kind + 16 * dollars)
+
+fun char_literal(g, i):
+   src = load64(g)
+   value_starts(g, i)
+   j = i + 1
+   c = load8(src + j)
+   if c == 39:
+      report(g, i, "empty character literal.", "Put one character between the quotes, or use a string.")
+      token(g, 2, i, 2)
+      return j + 1
+   if c == 92:
+      j = j + escape(g, j)
+   else:
+      if c != 10 and c != 0:
+         j = j + 1
+         cyc (load8(src + j) & 192) == 128:
+            j = j + 1
+   if j < load64(g + 8) and load8(src + j) == 39:
+      token(g, 2, i, j + 1 - i)
+      return j + 1
+   report(g, i, "this character literal is never closed.", "A Char holds one character; use a \"string\" for text.")
+   token(g, 2, i, 1)
+   j = i + 1
+   cyc load8(src + j) != 0 and load8(src + j) != 10 and load8(src + j) != 39:
+      j = j + 1
+   if load8(src + j) == 39:
+      j = j + 1
+   return j
+
+fun is_digit_of(c, base):
+   if base == 2:
+      if c == 48 or c == 49:
+         return 1
+      return 0
+   if base == 16:
+      if (c >= 65 and c <= 70) or (c >= 97 and c <= 102):
+         return 1
+   return is_digit(c)
+
+# the end of a run of digits and _ starting at j
+fun digits_end(src, j, base):
+   cyc is_digit_of(load8(src + j), base) == 1 or load8(src + j) == 95:
+      j = j + 1
+   return j
+
+# 1 when the run src[a..b] has a digit at both ends
+fun whole_run(src, a, b):
+   if b <= a:
+      return 0
+   if load8(src + a) == 95 or load8(src + b - 1) == 95:
+      return 0
+   return 1
+
+fun bad_number(g, i, j, tip):
+   src = load64(g)
+   report(g, i, "this number is not written correctly.", tip)
+   cyc is_word(load8(src + j)) == 1 and load8(src + j) < 128:
+      j = j + 1
+   token(g, 2, i, j - i)
+   return j
+
+# numbers: 1_000, 0x1F, 0b01, 1.5, 2e-3, with the suffixes L f F u U uL UL
+fun number(g, i):
+   src = load64(g)
+   value_starts(g, i)
+   base = 10
+   j = i
+   if load8(src + i) == 48:
+      c = load8(src + i + 1)
+      if c == 120 or c == 88:
+         base = 16
+         j = i + 2
+      if c == 98 or c == 66:
+         base = 2
+         j = i + 2
+   start = j
+   j = digits_end(src, j, base)
+   if whole_run(src, start, j) == 0:
+      return bad_number(g, i, j, "A number needs digits, and '_' only goes between them.")
+   real = 0
+   if base == 10:
+      if load8(src + j) == 46 and is_digit(load8(src + j + 1)) == 1:
+         real = 1
+         start = j + 1
+         j = digits_end(src, start, 10)
+         if whole_run(src, start, j) == 0:
+            return bad_number(g, i, j, "'_' only goes between digits.")
+      c = load8(src + j)
+      if c == 101 or c == 69:
+         real = 1
+         start = j + 1
+         c = load8(src + start)
+         if c == 43 or c == 45:
+            start = start + 1
+         j = digits_end(src, start, 10)
+         if whole_run(src, start, j) == 0:
+            return bad_number(g, i, j, "Add digits after the 'e'.")
+   c = load8(src + j)
+   if base == 10 and (c == 102 or c == 70):
+      real = 1
+      j = j + 1
+   else:
+      if real == 0:
+         if c == 117 or c == 85:
+            j = j + 1
+         if load8(src + j) == 76:
+            j = j + 1
+   c = load8(src + j)
+   if c == 108:
+      return bad_number(g, i, j, "Write a capital 'L' for a Long.")
+   if is_word(c) == 1 and c < 128:
+      return bad_number(g, i, j, "Put a space after the number, or fix its digits or suffix (L, f, u).")
+   if base == 10 and real == 0 and load8(src + i) == 48 and is_digit_of(load8(src + i + 1), 10) == 1:
+      return bad_number(g, i, j, "Kotlin has no octal numbers: remove the leading 0.")
+   token(g, 2, i, j - i)
+   return j
+
+fun is_hex(c):
+   return is_digit_of(c, 16)
+
+# a \ escape at i inside a string or character: how many bytes it takes
+fun escape(g, i):
+   src = load64(g)
+   c = load8(src + i + 1)
+   if c == 116 or c == 98 or c == 110 or c == 114 or c == 39 or c == 34 or c == 92 or c == 36:
+      return 2
+   if c == 117:
+      k = 2
+      cyc k < 6 and is_hex(load8(src + i + k)) == 1:
+         k = k + 1
+      if k == 6:
+         return 6
+      report(g, i, "this unicode escape is cut short.", "Write four hex digits after the u, as in u0041.")
+      return k
+   # a line end after the backslash is reported as an unclosed literal
+   if c == 10 or c == 13 or c == 0:
+      return 1
+   report(g, i, "Kotlin has no such escape.", "The letters that can follow a backslash are t b n r u, or a quote, $ or backslash.")
+   return 2
+
+# nested: every /* inside needs its own */
+fun block_comment(g, i):
+   src = load64(g)
+   n = load64(g + 8)
+   start = i
+   depth = 1
+   i = i + 2
+   cyc depth > 0 and i < n:
+      c = load8(src + i)
+      if c == 47 and load8(src + i + 1) == 42:
+         depth = depth + 1
+         i = i + 2
+      else:
+         if c == 42 and load8(src + i + 1) == 47:
+            depth = depth - 1
+            i = i + 2
+         else:
+            if c == 10:
+               store64(g + 80, 1)
+            i = i + 1
+   if depth > 0:
+      report(g, start, "this block comment is never closed.", "Kotlin comments nest: every /* needs its own */.")
+   return i
+
+# ---------------------------------------------------------------- words
+# words that may stand between two names as an operator
+fun is_infix(p, n):
+   if spells(p, n, "and") == 1 or spells(p, n, "or") == 1 or spells(p, n, "xor") == 1:
+      return 1
+   if spells(p, n, "shl") == 1 or spells(p, n, "shr") == 1 or spells(p, n, "ushr") == 1:
+      return 1
+   if spells(p, n, "to") == 1 or spells(p, n, "until") == 1 or spells(p, n, "downTo") == 1:
+      return 1
+   if spells(p, n, "step") == 1 or spells(p, n, "in") == 1 or spells(p, n, "is") == 1:
+      return 1
+   if spells(p, n, "as") == 1:
+      return 1
+   return 0
+
+fun is_java_type(p, n):
+   if spells(p, n, "int") == 1 or spells(p, n, "long") == 1 or spells(p, n, "float") == 1:
+      return 1
+   if spells(p, n, "double") == 1 or spells(p, n, "boolean") == 1 or spells(p, n, "char") == 1:
+      return 1
+   if spells(p, n, "byte") == 1 or spells(p, n, "short") == 1 or spells(p, n, "String") == 1:
+      return 1
+   if spells(p, n, "Int") == 1 or spells(p, n, "Long") == 1 or spells(p, n, "Float") == 1:
+      return 1
+   if spells(p, n, "Double") == 1 or spells(p, n, "Boolean") == 1:
+      return 1
+   return 0
+
+# the name after position j on this line: its start, or 0 when there is none
+fun next_name(src, j):
+   k = skip_blank(src, j)
+   c = load8(src + k)
+   if is_word(c) == 1 and is_digit(c) == 0:
+      return k
+   return 0
+
+# a single = (not ==) after blanks
+fun assigns(src, j):
+   k = skip_blank(src, j)
+   if load8(src + k) == 61 and load8(src + k + 1) != 61:
+      return 1
+   return 0
+
+# 1 when "->" comes later on this line
+fun arrow_follows(src, i):
+   cyc load8(src + i) != 0 and load8(src + i) != 10:
+      if load8(src + i) == 45 and load8(src + i + 1) == 62:
+         return 1
+      i = i + 1
+   return 0
+
+# spellings from other languages, only in places Kotlin cannot use them
+fun foreign(g, i, j, first):
+   src = load64(g)
+   p = src + i
+   n = j - i
+   if last_sign(g, 125) == 1:
+      if spells(p, n, "elif") == 1 or spells(p, n, "elsif") == 1 or spells(p, n, "elseif") == 1:
+         report(g, i, "Kotlin has no 'elif'.", "Write 'else if'.")
+   if spells(p, n, "new") == 1:
+      if first == 1 or last_sign(g, 61) == 1 or last_sign(g, 40) == 1 or last_sign(g, 44) == 1 or last_word(g, "return") == 1:
+         k = next_name(src, j)
+         if k != 0:
+            c = load8(src + k)
+            e = word_end(src, k)
+            d = load8(src + e)
+            if c >= 65 and c <= 90 and (d == 40 or d == 60):
+               report(g, i, "'new' is not Kotlin.", "Call the constructor directly, as in Foo().")
+   if first == 0:
+      return 0
+   if spells(p, n, "case") == 1:
+      case_line(g, i, j)
+   # a parameter may be called default, so only inside { } and never before ->
+   if spells(p, n, "default") == 1 and top_opener(g) == 123:
+      c = skip_blank(src, j)
+      if load8(src + c) == 58 and load8(src + c + 1) != 58 and arrow_follows(src, c) == 0:
+         report(g, i, "Kotlin has no 'default'.", "Use 'else -> result' in a 'when'.")
+   k = next_name(src, j)
+   if k == 0:
+      return 0
+   e = word_end(src, k)
+   if spells(p, n, "def") == 1 or spells(p, n, "func") == 1 or spells(p, n, "function") == 1 or spells(p, n, "fn") == 1:
+      if is_infix(src + k, e - k) == 0 and load8(src + skip_blank(src, e)) == 40:
+         report(g, i, "functions are not declared this way in Kotlin.", "Use 'fun' to define a function.")
+   if spells(p, n, "void") == 1:
+      if load8(src + e) == 40:
+         report(g, i, "Kotlin has no 'void'.", "Write 'fun name()'; a function with no result needs no type.")
+   if spells(p, n, "let") == 1:
+      if assigns(src, e) == 1:
+         report(g, i, "'let' does not declare a variable.", "Use 'val' (fixed) or 'var' (changeable).")
+   if spells(p, n, "const") == 1:
+      if spells(src + k, e - k, "val") == 0 and assigns(src, e) == 1:
+         report(g, i, "'const' needs 'val'.", "Write 'const val name = value'.")
+   if is_java_type(p, n) == 1:
+      if is_infix(src + k, e - k) == 0 and assigns(src, e) == 1:
+         report(g, i, "the type goes after the name in Kotlin.", "Write 'val name: Int = value'.")
+   return 0
+
+# case value: at the start of a line, the value a name, a number or a string
+fun case_line(g, i, j):
+   src = load64(g)
+   k = skip_blank(src, j)
+   c = load8(src + k)
+   e = k
+   if c == 34 or c == 39:
+      e = k + 1
+      cyc load8(src + e) != 0 and load8(src + e) != 10 and load8(src + e) != c:
+         e = e + 1
+      e = e + 1
+   else:
+      e = word_end(src, k)
+   if e == k or k == j:
+      return 0
+   c = skip_blank(src, e)
+   if load8(src + c) == 58 and load8(src + c + 1) != 58:
+      report(g, i, "Kotlin has no 'case'.", "Use 'when' with 'value -> result' lines.")
+   return 0
+
+# ---------------------------------------------------------------- signs
+# 1 when the byte before i could make '=' part of a longer operator
+fun compound_before(src, i):
+   if i == 0:
+      return 0
+   c = load8(src + i - 1)
+   if c == 61 or c == 33 or c == 60 or c == 62 or c == 43 or c == 45 or c == 42 or c == 47 or c == 37:
+      return 1
+   return 0
+
+fun is_blank(c):
+   if c == 32 or c == 9:
+      return 1
+   return 0
+
+# the byte after the string or character literal that opens at k, on this line
+fun past_quoted(src, k):
+   q = load8(src + k)
+   k = k + 1
+   cyc load8(src + k) != 0 and load8(src + k) != 10 and load8(src + k) != q:
+      if load8(src + k) == 92:
+         k = k + 1
+      k = k + 1
+   return k + 1
+
+# " : " later on this line, outside strings and brackets
+fun colon_follows(src, k):
+   depth = 0
+   cyc load8(src + k) != 0 and load8(src + k) != 10:
+      c = load8(src + k)
+      if c == 34 or c == 39:
+         k = past_quoted(src, k)
+      else:
+         d = load8(src + k + 1)
+         if c == 47 and (d == 47 or d == 42):
+            return 0
+         if c == 40 or c == 91 or c == 123:
+            depth = depth + 1
+         if c == 41 or c == 93 or c == 125:
+            if depth == 0:
+               return 0
+            depth = depth - 1
+         if c == 58 and depth == 0:
+            if is_blank(load8(src + k - 1)) == 1 and is_blank(load8(src + k + 1)) == 1:
+               return 1
+         k = k + 1
+   return 0
+
+# the ? at i begins "a ? b : c": spaced, followed by a value, then " : ".
+# "?:" has no space inside, and a type like Int? has none before it.
+fun ternary(src, i):
+   if i == 0:
+      return 0
+   if is_blank(load8(src + i - 1)) == 0 or is_blank(load8(src + i + 1)) == 0:
+      return 0
+   k = skip_blank(src, i + 1)
+   c = load8(src + k)
+   # a value starts with a name, a number, a quote, ( ! or a minus sign
+   value = is_word(c)
+   if c == 34 or c == 39 or c == 40 or c == 33:
+      value = 1
+   if c == 45 and load8(src + k + 1) != 62:
+      value = 1
+   if value == 0:
+      return 0
+   # "T ? where T : Any" and "Int ? by lazy" continue a type
+   n = word_end(src, k) - k
+   if spells(src + k, n, "where") == 1 or spells(src + k, n, "by") == 1:
+      return 0
+   return colon_follows(src, k)
+
+fun bad_sign(g, i, msg, tip, n):
+   report(g, i, msg, tip)
+   token(g, 3, i, n)
+   return i + n
+
+# any other character; returns where the next one starts
+fun sign(g, i):
+   src = load64(g)
+   c = load8(src + i)
+   d = load8(src + i + 1)
+   if c == 61:
+      if d == 62 and compound_before(src, i) == 0:
+         return bad_sign(g, i, "'=>' is not Kotlin.", "Use '->'.", 2)
+      if d != 61 and compound_before(src, i) == 0 and top_mark(g) == 1:
+         report(g, i, "single '=' used inside a condition.", "Kotlin does not assign here; use '==' to compare.")
+   if c == 59 and top_mark(g) != 0:
+      report(g, i, "';' inside the parentheses.", "Kotlin loops are written 'for (i in 0 until n)'.")
+   if c == 58 and d == 61:
+      if i == 0:
+         return bad_sign(g, i, "':=' is not Kotlin.", "Use '='.", 2)
+      if load8(src + i - 1) != 58:
+         return bad_sign(g, i, "':=' is not Kotlin.", "Use '='.", 2)
+   if c == 60:
+      if d == 62:
+         return bad_sign(g, i, "'<>' is not Kotlin.", "Compare with '!=', or leave the empty <> out.", 2)
+      if d == 60:
+         return bad_sign(g, i, "'<<' is not Kotlin.", "Use 'shl' to shift left.", 2)
+   if c == 63:
+      if ternary(src, i) == 1:
+         report(g, i, "Kotlin has no '? :' operator.", "Write 'if (a) b else c'.")
+   # generics close with >> too, so only a spaced >> before a number
+   if c == 62 and d == 62 and i > 0:
+      if is_blank(load8(src + i - 1)) == 1:
+         k = i + 2
+         if load8(src + k) == 62:
+            k = k + 1
+         if is_digit(load8(src + skip_blank(src, k))) == 1:
+            return bad_sign(g, i, "'>>' is not Kotlin.", "Use 'shr' (or 'ushr') to shift right.", k - i)
+   if c == 38:
+      if d == 38:
+         token(g, 3, i, 2)
+         return i + 2
+      k = skip_blank(src, i + 1)
+      if spells(src + k, word_end(src, k) - k, "Any") == 0:
+         return bad_sign(g, i, "a single '&' is not Kotlin.", "Use 'and' for bits, or '&&' for logic.", 1)
+   if c == 124:
+      if d == 124:
+         token(g, 3, i, 2)
+         return i + 2
+      return bad_sign(g, i, "a single '|' is not Kotlin.", "Use 'or' for bits, or '||' for logic.", 1)
+   if c == 94:
+      return bad_sign(g, i, "'^' is not Kotlin.", "Use 'xor'.", 1)
+   if c == 126:
+      return bad_sign(g, i, "'~' is not Kotlin.", "Use '.inv()'.", 1)
+   if c == 35 or c == 92 or c == 127 or c < 32:
+      return bad_sign(g, i, "unexpected character.", "Check for a stray symbol or typo on this line.", 1)
+   token(g, 3, i, 1)
+   return i + 1
+
+fun closing(g, i, c):
+   d = load64(g + 48)
+   if d == 0:
+      report_close(g, i, 0, 0)
+      token(g, 3, i, 1)
+      return i + 1
+   e = entry(g, d - 1)
+   op = load64(e)
+   if op == 36:
+      if c != 125:
+         # leave the template open, or the rest of the string reads as code
+         report_close(g, i, op, load64(e + 8))
+         token(g, 3, i, 1)
+         return i + 1
+      store64(g + 48, d - 1)
+      return string_rest(g, i + 1, load64(e + 16), load64(e + 24))
+   store64(g + 48, d - 1)
+   if closer_of(op) != c:
+      report_close(g, i, op, load64(e + 8))
+   token(g, 3, i, 1)
+   return i + 1
+
+# ---------------------------------------------------------------- the scan
+fun scan(g):
+   src = load64(g)
+   n = load64(g + 8)
+   i = 0
+   if load8(src) == 239 and load8(src + 1) == 187 and load8(src + 2) == 191:
+      i = 3
+   if load8(src + i) == 35 and load8(src + i + 1) == 33:
+      cyc i < n and load8(src + i) != 10:
+         i = i + 1
+   cyc i < n:
+      i = step(g, i)
+   d = load64(g + 48)
+   cyc d > 0:
+      d = d - 1
+      e = entry(g, d)
+      report_unclosed(g, load64(e + 8), load64(e))
+   return 0
+
+# one token, comment or blank; returns where the next starts
+fun step(g, i):
+   src = load64(g)
+   c = load8(src + i)
+   if c == 10:
+      store64(g + 80, 1)
+      return i + 1
+   if c == 32 or c == 9 or c == 13 or c == 12:
+      return i + 1
+   if c == 47:
+      d = load8(src + i + 1)
+      if d == 47:
+         cyc i < load64(g + 8) and load8(src + i) != 10:
+            i = i + 1
+         return i
+      if d == 42:
+         return block_comment(g, i)
+   if c == 34:
+      return string_open(g, i, 1)
+   if c == 36:
+      k = 0
+      cyc load8(src + i + k) == 36:
+         k = k + 1
+      if load8(src + i + k) == 34:
+         return string_open(g, i + k, k)
+      report(g, i, "'$' only works inside a string.", "Put it in a string, or remove it.")
+      return i + k
+   if c == 39:
+      return char_literal(g, i)
+   if c == 96:
+      j = i + 1
+      cyc load8(src + j) != 0 and load8(src + j) != 10 and load8(src + j) != 96:
+         j = j + 1
+      if load8(src + j) != 96:
+         report(g, i, "this backtick name is never closed.", "Add a closing backtick on the same line.")
+         token(g, 1, i, 1)
+         return j
+      token(g, 1, i, j + 1 - i)
+      return j + 1
+   if is_digit(c) == 1:
+      return number(g, i)
+   if c >= 128:
+      what = pasted(src, i)
+      if what == 1:
+         report(g, i, "curly quote in the code.", "Use a straight quote.")
+         token(g, 3, i, 3)
+         return i + 3
+      if what == 2:
+         report(g, i, "invisible space in the code.", "Delete it and type a normal space.")
+         if c == 194:
+            return i + 2
+         return i + 3
+   if is_word(c) == 1:
+      j = word_end(src, i)
+      foreign(g, i, j, load64(g + 80))
+      token(g, 1, i, j - i)
+      return j
+   if c == 40:
+      mark = 0
+      if last_word(g, "if") == 1 or last_word(g, "while") == 1:
+         mark = 1
+      if last_word(g, "for") == 1:
+         mark = 2
+      push(g, c, i, 0, mark)
+      token(g, 3, i, 1)
+      return i + 1
+   if c == 91 or c == 123:
+      push(g, c, i, 0, 0)
+      token(g, 3, i, 1)
+      # a statement may start right after {
+      if c == 123:
+         store64(g + 80, 1)
+      return i + 1
+   if c == 41 or c == 93 or c == 125:
+      return closing(g, i, c)
+   if c == 59:
+      j = sign(g, i)
+      store64(g + 80, 1)
+      return j
+   return sign(g, i)
+
+# ---------------------------------------------------------------- driver
+# checks one file; returns how many errors it has
+fun check_file(name):
+   fd = syscall(56, 0 - 100, name, 0, 0)
+   if fd < 0:
+      put("proar_ktcheck halt! cannot open ")
+      put(name)
+      put("\n")
+      return 1
+   size = syscall(62, fd, 0, 2)
+   if size < 0 or size > 4000000:
+      syscall(57, fd)
+      put("proar_ktcheck halt! file too large: ")
+      put(name)
+      put("\n")
+      return 1
+   syscall(62, fd, 0, 0)
+   # zero bytes follow the text: the scan may look a few bytes past the end
+   src = alloc(size + 4096)
+   got = 0
+   cyc got < size:
+      r = syscall(63, fd, src + got, size - got)
+      if r <= 0:
+         syscall(57, fd)
+         put("proar_ktcheck halt! cannot read ")
+         put(name)
+         put("\n")
+         return 1
+      got = got + r
+   syscall(57, fd)
+   g = alloc(4096)
+   store64(g, src)
+   store64(g + 8, size)
+   store64(g + 16, name)
+   store64(g + 32, alloc(4096))
+   store64(g + 40, alloc(32768))
+   store64(g + 80, 1)
+   scan(g)
+   errs = load64(g + 24)
+   if errs > 50:
+      put("  ...and ")
+      put_num(g, errs - 50)
+      put(" more error(s).\n")
+   syscall(215, load64(g + 32), 4096)
+   syscall(215, load64(g + 40), 32768)
+   syscall(215, src, size + 4096)
+   syscall(215, g, 4096)
+   return errs
+
+fun main_entry():
+   buf = alloc(1048576)
+   fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
+   got = 0
+   if fd >= 0:
+      r = 1
+      cyc r > 0 and got < 1048000:
+         r = syscall(63, fd, buf + got, 1048000 - got)
+         if r > 0:
+            got = got + r
+      syscall(57, fd)
+   i = slen(buf) + 1
+   quiet = 0
+   files = 0
+   errs = 0
+   cyc i < got:
+      arg = buf + i
+      i = i + slen(arg) + 1
+      if files == 0 and load8(arg) == 45 and load8(arg + 1) == 113 and load8(arg + 2) == 0:
+         quiet = 1
+      else:
+         files = files + 1
+         errs = errs + check_file(arg)
+   if files == 0:
+      put("usage: proar_ktcheck [-q] FILE.kt [MORE.kt ...]\n")
+      syscall(94, 2)
+   if errs > 0:
+      put("CHECK FAIL: ")
+      g = alloc(4096)
+      store64(g + 32, alloc(4096))
+      put_num(g, errs)
+      put(" error(s). Fix and retry.\n")
+      syscall(94, 1)
+   if quiet == 0:
+      say("CHECK OK")
+   syscall(94, 0)
+   return 0
+
+main_entry()
+return 0
