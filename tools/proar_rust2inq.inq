@@ -1733,8 +1733,8 @@ fun indent(st):
    ps(st, 16, gs(st, 16) + 1)
    return 0
 
-# v1.3.7 takes a block header with nothing under it and builds a wrong program,
-# so a block that closes right after its header gets a filler line first
+# Inquisition rejects a block header with nothing under it, so a block that
+# closes right after its header gets a filler line first
 fun dedent(st):
    n = gs(st, 8)
    if n >= 2:
@@ -2680,33 +2680,6 @@ fun prelude(st):
    o(st, "fun rs_shr(x, n, w, s, ln):\n   if n < 0:\n      rs_die(6, ln)\n   if n >= w:\n      rs_die(6, ln)\n   if s == 1:\n      if x < 0:\n         y = 0 - 1\n         y = y - x\n         y = y >> n\n         r = 0 - 1\n         r = r - y\n         return r\n   r = x >> n\n   return r\n")
    return 0
 
-# Rough token count: v1.3.7 miscompiles programs above 65536 tokens.
-fun count_tokens(st):
-   p = gs(st, 7)
-   n = gs(st, 8)
-   i = 0
-   total = 0
-   cyc i < n:
-      c = load8(p + i)
-      if c == 34:
-         i = i + 1
-         cyc i < n and load8(p + i) != 34:
-            if load8(p + i) == 92:
-               i = i + 1
-            i = i + 1
-         total = total + 1
-         i = i + 1
-      else:
-         if is_word(c) == 1:
-            cyc is_word(load8(p + i)) == 1:
-               i = i + 1
-            total = total + 1
-         else:
-            if c != 32:
-               total = total + 1
-            i = i + 1
-   return total
-
 fun run(st, argc):
    if argc != 3:
       err("usage: proar_rust2inq IN.rs OUT.inq\n")
@@ -2769,9 +2742,6 @@ fun run(st, argc):
       compile_fn(st, i)
       i = i + 1
    o(st, "\nf_main()\nreturn 0\n")
-   tokens = count_tokens(st)
-   if tokens > 60000:
-      err("proar_rust2inq note: large output; Inquisition v1.3.7 and older cannot compile it correctly, use a newer compiler\n")
    fd = syscall(56, 0 - 100, outpath, 577, 420)
    if fd < 0:
       err("proar_rust2inq halt! cannot create the output file\n")

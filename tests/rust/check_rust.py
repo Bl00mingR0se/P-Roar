@@ -56,7 +56,7 @@ def both(name, rust, want=None):
     r = run(EMU + [CONV, src, name + ".inq"])
     if r.returncode:
         return fail(name, "converter: " + r.stderr.decode()[:600])
-    # v1.3.7 accepts an empty block without a word and builds a wrong program from it
+    # Inquisition rejects an empty block; name it here before the compiler does
     with open(os.path.join(WORK, name + ".inq"), encoding="utf-8") as f:
         lines = [x for x in f.read().split("\n") if x.strip()]
     for i, x in enumerate(lines):

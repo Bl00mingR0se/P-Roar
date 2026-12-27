@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # SHA-256 of the SHA256SUMS.txt published with Inquisition v2.0.0-preview
+  INQ_SUMS: 502242ba38489ae3d0f9dc235ff9ee3f9b0035d21a8d0ec1149b492572b5c668
+
 jobs:
   build-arm64:
     runs-on: ubuntu-24.04-arm
@@ -17,14 +21,18 @@ jobs:
       - name: Checkout P-Roar
         uses: actions/checkout@v4
 
-      - name: Get inq v1.3.7
+      # the sum file is pinned here, so a changed release asset stops the build
+      - name: Get inq v2.0.0-preview
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download v1.3.7 -R Bl00mingR0se/Inquisition-language -p 'inq-arm64-*' -p SHA256SUMS.txt
-          grep inq-arm64- SHA256SUMS.txt|sha256sum -c
-          for k in checker lex parse driver;do mv inq-arm64-$k inq_$k;done
-          mv inq-arm64-emit inq_arm64;chmod +x inq_*
+          set -euo pipefail
+          gh release download v2.0.0-preview -R Bl00mingR0se/Inquisition-language -p 'inq-arm64-*' -p SHA256SUMS.txt
+          echo "$INQ_SUMS  SHA256SUMS.txt" | sha256sum -c
+          diff <(grep "  inq-arm64-" SHA256SUMS.txt | sort -k2) <(sha256sum inq-arm64-* | sort -k2)
+          for k in checker lex parse driver; do mv "inq-arm64-$k" "inq_$k"; done
+          mv inq-arm64-emit inq_arm64; chmod +x inq_*
 
       - name: Emit all 57 P-Roar ARM64 ELF64 binaries
         shell: bash
@@ -41,17 +49,8 @@ jobs:
           cp tools/android/android_public.tbl out/
           ls -lh out/
 
-      # v1.3.7 silently miscompiles programs over 65,536 tokens
-      - name: Check the Kotlin compiler's source
-        run: |
-          set -euo pipefail
-          python3 tests/check_precedence.py tools/proar_ktc.inq tools/proar_ktgen.inq tools/proar_ktcheck.inq
-          for t in proar_ktc proar_ktgen proar_ktcheck; do
-            cp "tools/$t.inq" in.inq
-            n=$(./inq_lex | sed -n 's/^tokens=\([0-9]*\).*/\1/p')
-            echo "$t: $n tokens"
-            test "$n" -lt 65536
-          done
+      - name: Check operator precedence in the Kotlin compiler's source
+        run: python3 tests/check_precedence.py tools/proar_ktc.inq tools/proar_ktgen.inq tools/proar_ktcheck.inq
 
       - name: Test the manifest compiler against aapt2
         run: |
@@ -153,6 +152,13 @@ jobs:
           python3 tests/cpp/check_cpp.py out/proar_cpp2inq-arm64 "$PWD/inqc.sh" --random 120
 
       # The boot image module must write exactly what AOSP's mkbootimg writes.
+      - name: Benchmark converted C++ against clang -O0 and -O2
+        run: |
+          set -euo pipefail
+          command -v clang++ || { sudo apt-get update -q; sudo apt-get install -y -q clang; }
+          clang++ --version
+          python3 tests/cpp/bench_cpp.py out/proar_cpp2inq-arm64 "$PWD/inqc.sh" --md "$GITHUB_STEP_SUMMARY"
+
       - name: Check proar --bootimg against AOSP mkbootimg
         run: |
           set -euo pipefail
@@ -309,40 +315,25 @@ jobs:
           rm -f "$nobase/lib/server/classes.jsa" "$nobase/lib/server/classes_nocoops.jsa" "$nobase/lib/classlist"
           HOME=$(mktemp -d) JAVA_HOME="$nobase" PATH="$nobase/bin:$PATH" python3 tests/jvm/check_jvm.py bin-jvm --seeds 2
 
-  # The typed C compiler and block linker need compiler fixes newer than the v1.3.7 release:
-  # v1.3.7 silently miscompiles programs over 65,536 tokens, and proar_cc1 is larger.
   cc1-arm64:
     runs-on: ubuntu-24.04-arm
-    env:
-      INQ_REF: ci/pre-v2-verify
     steps:
       - name: Checkout P-Roar
         uses: actions/checkout@v4
-      - name: Checkout Inquisition
-        uses: actions/checkout@v4
-        env:
-          GIT_DEFAULT_HASH: sha256  # the Inquisition repository uses SHA-256 object names
-        with:
-          repository: Bl00mingR0se/Inquisition-language
-          ref: ${{ env.INQ_REF }}
-          path: inq-src
-      - name: Build the current Inquisition toolchain from the v1.3.7 seeds
+      - name: Get inq v2.0.0-preview
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p sh_work inq-new
-          gh release download v1.3.7 -R Bl00mingR0se/Inquisition-language -p 'inq-arm64-*' -p SHA256SUMS.txt -D sh_work
-          (cd sh_work && diff <(grep "  inq-arm64-" SHA256SUMS.txt | sort -k2) <(sha256sum inq-arm64-* | sort -k2))
+          gh release download v2.0.0-preview -R Bl00mingR0se/Inquisition-language -p 'inq-arm64-*' -p SHA256SUMS.txt -D sh_work
           cd sh_work
-          for k in checker lex parse driver; do cp "inq-arm64-$k" "inq_$k"; done
-          cp inq-arm64-emit inq_arm64
-          chmod +x inq_*
-          build() { cp "$1" in.inq; rm -f tok.tmp ir.tmp out.elf; ./inq_driver; cp out.elf "$2"; chmod +x "$2"; }
-          for m in inq_checker inq_lex inq_parse inq_driver inq_arm64; do build "../inq-src/selfhost/$m.inq" "${m}_s2"; done
-          rm -f out.elf && ./inq_arm64_s2 && cp out.elf inq_arm64_s3 && chmod +x inq_arm64_s3
-          for m in inq_checker inq_lex inq_parse inq_driver; do cp "${m}_s2" "../inq-new/$m"; done
-          cp inq_arm64_s3 ../inq-new/inq_arm64
+          echo "$INQ_SUMS  SHA256SUMS.txt" | sha256sum -c
+          diff <(grep "  inq-arm64-" SHA256SUMS.txt | sort -k2) <(sha256sum inq-arm64-* | sort -k2)
+          for k in checker lex parse driver; do cp "inq-arm64-$k" "../inq-new/inq_$k"; done
+          cp inq-arm64-emit ../inq-new/inq_arm64
+          chmod +x ../inq-new/inq_*
       - name: Build the C compiler and linkers
         run: |
           set -euo pipefail

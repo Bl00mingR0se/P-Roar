@@ -70,7 +70,7 @@ def both(name, code):
         return fail(name, f"the g++ build did not run cleanly ({ref.returncode})")
     if r.returncode:
         return fail(name, "converter: " + r.stderr.decode()[:600])
-    # v1.3.7 accepts an empty block without a word and builds a wrong program from it
+    # Inquisition rejects an empty block; name it here before the compiler does
     with open(out, encoding="utf-8") as f:
         lines = [x for x in f.read().split("\n") if x.strip()]
     for i, x in enumerate(lines):
@@ -219,6 +219,145 @@ int main() {
     for (;;) { return sum & 255; }
 }
 """,
+    "pointers": """
+void swap(int *a, int *b) { int t = *a; *a = *b; *b = t; }
+long *pick(long *a, long *b, bool first) { return first ? a : b; }
+void through(int **pp, int v) { **pp = v; }
+int length(const char *s) { int n = 0; while (*s++) n++; return n; }
+int main() {
+    int x = 3, y = 4;
+    swap(&x, &y); show(x); show(y);
+    int *p = &x; *p += 10; show(x); show(*p * 2);
+    p = &y; (*p)++; ++*p; show(y);
+    int *q = nullptr; if (!q) show(1); q = p; if (q && q == p) show(2);
+    q = 0; show(q == nullptr); show(p != q);
+    int **pp = &p; through(pp, 99); show(y); **pp += 1; show(y);
+    *pp = &x; show(*p);
+    long a = 1, b = 2; *pick(&a, &b, false) = 50; show(a); show(b);
+    show(length("four")); show(length("")); show(sizeof("abc")); show(sizeof(int *) + sizeof(char *) * 100);
+    int i = 7; *&i = 8; show(i); show(*&*&i);
+    bool f = false; bool *pf = &f; *pf = true; show(f);
+    int8_t small = 100; int8_t *ps = &small; *ps += 100; show(small); show((*ps)--); show(small);
+    uint32_t w = 0; uint8_t *bytes = reinterpret_cast<uint8_t *>(&w);
+    bytes[0] = 1; bytes[1] = 2; bytes[3] = 0x80; show(w);
+    return 0;
+}
+""",
+    "arrays": """
+constexpr int N = 8;
+long sum(const int a[], int n) { long s = 0; for (int i = 0; i < n; i++) s += a[i]; return s; }
+void fill(int *a, int n, int k) { for (int i = 0; i < n; ++i) *a++ = i * k; }
+int diag(int m[][3]) { return m[0][0] + m[1][1] + m[2][2]; }
+void sort(long *v, int n) {
+    for (int i = 1; i < n; i++)
+        for (int j = i; j > 0 && v[j - 1] > v[j]; j--) { long t = v[j]; v[j] = v[j - 1]; v[j - 1] = t; }
+}
+int main() {
+    int a[N] = {5, 3, 9, 1};
+    show(sum(a, N)); show(a[7]); show(sizeof(a) / sizeof(a[0])); show(sizeof a / sizeof *a);
+    fill(a, N, 3); show(sum(a, N)); show(*(a + 2)); show(*a);
+    int m[3][3] = {{1, 2, 3}, {4, 5}, {7}};
+    show(diag(m)); show(m[1][2]); show(sizeof(m)); show(sizeof(m[0]));
+    int cube[2][3][4] = {};
+    for (int i = 0; i < 24; i++) cube[i / 12][i / 4 % 3][i % 4] += i;
+    show(cube[1][2][3] + cube[0][1][2] * 100);
+    long v[] = {5, -2, 40, 0, 7, -9};
+    sort(v, 6); for (int i = 0; i < 6; i++) show(v[i]);
+    char text[16] = "hello"; text[0] -= 32; for (char *p = text; *p; p++) putchar(*p); putchar(10);
+    show(sizeof(text));
+    char exact[] = "hi"; show(sizeof(exact)); show(exact[2]);
+    short h[4] = {-1, 2}; h[2] = h[0] * 300; h[3] = 70000; show(h[2]); show(h[3]); show(sizeof h);
+    uint16_t uh[2] = {65535}; uh[0]++; show(uh[0]);
+    int *begin = a, *end = a + N; show(end - begin); show(begin < end); show(end[-1]);
+    int total = 0; for (int *p = end - 1; p >= begin; --p) total = total * 3 + *p; show(total);
+    int i = 0; a[i++] = i + 100; show(a[0]); show(a[1]); show(i);
+    a[++i] += i; show(a[i]); a[i]++; show(a[i]++); show(++a[i]); a[i] <<= 2; show(a[i]);
+    for (int k = 0; k < 3; k++) { int once[4] = {k}; once[1] += k; show(once[0] + once[1] * 10 + once[2]); }
+    return a[1] & 63;
+}
+""",
+    "references": """
+int count = 0;
+void inc(int &r) { r++; count++; }
+void add(long &r, const long &k) { r += k; }
+int twice(const int &v) { return v * 2; }
+void forward(int &r) { inc(r); inc(r); }
+int main() {
+    int x = 41; inc(x); show(x); forward(x); show(x); show(count);
+    int &r = x; r += 10; show(x); x = 5; show(r);
+    long total = 0; add(total, 7); add(total, x); add(total, total); show(total);
+    show(twice(21)); show(twice(x + 1)); const int &t = x * 3; show(t);
+    const long &widened = x; x = 100; show(widened);
+    int a[3] = {1, 2, 3}; int &mid = a[1]; mid = 20; show(a[1]); inc(a[2]); show(a[2]);
+    int *p = &r; *p = 8; show(x);
+    int *q = a; int *&rq = q; rq++; show(*q);
+    int y = 0; for (int i = 0; i < 4; i++) { int &z = y; z += i; } show(y);
+    return 0;
+}
+""",
+    "globals": """
+namespace cfg { int width = 5; int cells[4][5]; long grand; }
+int fib_memo[64];
+const char *days[] = {"mo", "tu", "we"};
+const int squares[] = {0, 1, 4, 9, 16};
+int start = 10, *where = &start;
+char banner[] = "ok";
+long fib(int n) {
+    if (n < 2) return n;
+    if (fib_memo[n]) return fib_memo[n];
+    return fib_memo[n] = static_cast<int>(fib(n - 1) + fib(n - 2));
+}
+void print(const char *s) { while (*s) putchar(*s++); }
+int twice(int v) { return v * 2; }
+int later = twice(start);
+int main() {
+    for (int y = 0; y < 4; y++) for (int x = 0; x < cfg::width; x++) cfg::cells[y][x] = y * x;
+    for (int y = 0; y < 4; y++) cfg::grand += cfg::cells[y][4];
+    show(cfg::grand); show(fib(40)); show(later);
+    for (int i = 0; i < 3; i++) { print(days[i]); putchar(' '); } putchar(10);
+    show(squares[4] + squares[sizeof(squares) / sizeof(int) - 2]);
+    *where += 5; show(start); print(banner); print("!\\tdone\\n");
+    int width = 2; show(width + cfg::width);
+    return 0;
+}
+""",
+    "many_parameters": """
+long mix(long a, int b, char c, short d, bool e, unsigned f, long g, int h, int i, int j, int k, int l, int m, int n, int o, long p) {
+    return a + b * 2 + c * 3 + d * 5 + e * 7 + f * 11 + g * 13 + h * 17 + i * 19 + j * 23 + k * 29 + l * 31 + m * 37 + n * 41 + o * 43 + p * 47;
+}
+void bump(int &a, int &b, int &c, int &d, int &e, int &f, int &g, int &h, int &i, int &j) { a++; e += 5; j += 10; }
+int main() {
+    show(mix(1, 2, 3, 4, true, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16));
+    int v[10] = {};
+    bump(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]);
+    show(v[0] + v[4] * 100 + v[9] * 10000);
+    return 0;
+}
+""",
+    "recursion_with_frames": """
+void permute(int *a, int k, int n, long &found) {
+    if (k == n) { long v = 0; for (int i = 0; i < n; i++) v = v * 10 + a[i]; found += v; return; }
+    for (int i = k; i < n; i++) {
+        int t = a[k]; a[k] = a[i]; a[i] = t;
+        permute(a, k + 1, n, found);
+        t = a[k]; a[k] = a[i]; a[i] = t;
+    }
+}
+int depth(int n) { int pad[64] = {n}; if (n == 0) return 0; return depth(n - 1) + pad[0] - n + 1; }
+int main() {
+    int a[6] = {1, 2, 3, 4, 5, 6};
+    long found = 0; permute(a, 0, 6, found); show(found);
+    show(depth(2000));
+    int board[9][9] = {};
+    int cleared[4][4] = {0};
+    char blank[8] = {0};
+    show(cleared[3][3] + blank[7]);
+    int *cursor = &board[0][0];
+    for (int i = 0; i < 81; i++) cursor[i] = i;
+    show(board[4][5]); show(board[8][8]);
+    return 0;
+}
+""",
 }
 
 REFUSED = {
@@ -229,15 +368,25 @@ REFUSED = {
     "continue_in_switch": "int main() { switch (1) { case 1: continue; } return 0; }\n",
     "before_case": "int main() { switch (1) { return 1; case 1: break; } return 0; }\n",
     "struct": "struct P { int x; };\nint main() { return 0; }\n",
-    "pointer": "int main() { int x = 0; int *p = &x; return *p; }\n",
-    "reference": "void f(int &x) {}\nint main() { return 0; }\n",
+    "void_pointer": "int main() { void *p = 0; return 0; }\n",
+    "return_reference": "int g;\nint &f() { return g; }\nint main() { return 0; }\n",
+    "array_assign": "int main() { int a[2], b[2]; a = b; return 0; }\n",
+    "array_address": "int main() { int a[2]; auto p = &a; return 0; }\n",
+    "too_many_values": "int main() { int a[2] = {1, 2, 3}; return 0; }\n",
+    "string_too_long": "int main() { char a[2] = \"ab\"; return 0; }\n",
+    "no_size": "int main() { int a[]; return 0; }\n",
+    "vla": "int main() { int n = 3; int a[n]; return 0; }\n",
+    "brace_elision": "int main() { int a[2][2] = {1, 2, 3, 4}; return 0; }\n",
+    "pointer_as_number": "int main() { int x = 0; long v = &x; return 0; }\n",
+    "bad_escape": "int main() { const char *s = \"\\x41\"; return 0; }\n",
+    "huge_array": "int big[100000][100000];\nint main() { return 0; }\n",
+    "range_for": "int main() { int a[2] = {}; for (int v : a) {} return 0; }\n",
+    "members": "int main() { int x = 0; return x.y; }\n",
     "template": "template <class T> T f(T x) { return x; }\nint main() { return 0; }\n",
     "float": "int main() { double d = 1.5; return 0; }\n",
-    "array": "int main() { int a[3]; return 0; }\n",
     "overload": "int f(int x) { return x; }\nint f(long x) { return 1; }\nint main() { return 0; }\n",
     "throw": "int main() { throw 1; }\n",
     "stl": "int main() { std::vector<int> v; return 0; }\n",
-    "global": "int g = 1;\nint main() { return g; }\n",
     "const_write": "int main() { const int x = 1; x = 2; return x; }\n",
     "macro": "#define A 1\nint main() { return A; }\n",
     "unknown": "int main() { return nothing(); }\n",
@@ -367,6 +516,120 @@ def program(seed):
     return HEAD + PRINT + "\n".join(code) + "\n"
 
 
+# random programs that move data through arrays, pointers, references and globals
+MEM_TYPES = ["char", "int8_t", "int16_t", "int", "long", "uint8_t", "uint16_t", "unsigned", "unsigned long"]
+
+
+def memory_program(seed):
+    r = random.Random(seed)
+    code, globals_ = [], []
+    for g in range(r.randrange(1, 4)):
+        t, n = r.choice(MEM_TYPES), r.randrange(2, 9)
+        values = ", ".join(str(r.randrange(100)) for _ in range(r.randrange(0, n + 1)))
+        code.append(f"{t} g{g}[{n}] = {{{values}}};")
+        globals_.append((f"g{g}", t, n))
+    t = r.choice(MEM_TYPES)
+    code += [
+        f"void bump({t} &r, int by) {{ r += by; }}",
+        f"void poke({t} *p, int by) {{ *p ^= by; }}",
+        f"long total(const {t} *p, int n) {{ long s = 0; while (n-- > 0) s = s * 31 + *p++; return s; }}",
+    ]
+    body = []
+    arrays = []
+    for a in range(r.randrange(1, 4)):
+        n = r.randrange(2, 9)
+        values = ", ".join(str(r.randrange(-100, 100)) for _ in range(r.randrange(1, n + 1)))
+        body.append(f"{t} a{a}[{n}] = {{{values.replace('-', '0 - ')}}};")
+        arrays.append((f"a{a}", n))
+    arrays += [(name, n) for name, ty, n in globals_ if ty == t]
+    rows, cols = r.randrange(2, 5), r.randrange(2, 5)
+    body.append(f"{t} m[{rows}][{cols}] = {{}};")
+    scalars = []
+    for v in range(3):
+        body.append(f"{t} x{v} = {r.randrange(100)};")
+        scalars.append(f"x{v}")
+    body.append(f"{t} *p = &x0;")
+    body.append(f"{t} *q = {arrays[0][0]};")
+    body.append(f"{t} &ref = x1;")
+
+    def index(n):
+        k = r.random()
+        if k < 0.4:
+            return str(r.randrange(n))
+        return f"((int)({value(1)}) & 1023) % {n}"
+
+    def place():
+        k = r.random()
+        if k < 0.3:
+            name, n = r.choice(arrays)
+            return f"{name}[{index(n)}]"
+        if k < 0.4:
+            return f"m[{index(rows)}][{index(cols)}]"
+        if k < 0.5:
+            name, n = r.choice(arrays)
+            return f"(*({name} + {index(n)}))"
+        if k < 0.65:
+            return "(*p)"
+        if k < 0.75:
+            return "ref"
+        return r.choice(scalars)
+
+    def value(depth):
+        k = r.random()
+        if depth <= 0 or k < 0.3:
+            return r.choice(scalars) if r.random() < 0.5 else str(r.randrange(300))
+        if k < 0.6:
+            return place() if depth > 0 else r.choice(scalars)
+        if k < 0.65:
+            name, n = r.choice(arrays)
+            return f"total({name}, {r.randrange(n + 1)})"
+        if k < 0.7:
+            return f"(int)sizeof({r.choice(arrays)[0]})"
+        op = r.choice(["+", "-", "*", "&", "|", "^", "<", "=="])
+        return f"({value(depth - 1)} {op} {value(depth - 1)})"
+
+    for step in range(r.randrange(10, 30)):
+        k = r.random()
+        if k < 0.3:
+            body.append(f"{place()} {r.choice(['=', '+=', '-=', '*=', '^=', '|=', '&='])} {value(2)};")
+        elif k < 0.4:
+            where = place()
+            body.append(r.choice([f"++{where};", f"{where}++;", f"--{where};", f"show({where}--);", f"show(++{where});"]))
+        elif k < 0.48:
+            where = place()
+            body.append(f"p = &{where};")
+        elif k < 0.55:
+            name, n = r.choice(arrays)
+            body.append(f"q = {name} + {r.randrange(n)}; show(q - {name}); show(*q);")
+        elif k < 0.62:
+            body.append(f"bump({place()}, {r.randrange(200)});")
+        elif k < 0.69:
+            body.append(f"poke(&{place()}, {r.randrange(200)});")
+        elif k < 0.76:
+            name, n = r.choice(arrays)
+            body.append(f"for (int i = 0; i < {n}; i++) {name}[i] += i * {r.randrange(9)};")
+        elif k < 0.83:
+            # C++17 works out the right side first
+            name, n = r.choice(arrays)
+            body.append(f"{{ int i = 0; {name}[i++] = i + {r.randrange(50)}; show({name}[0]); show(i); "
+                        f"i = 0; {name}[i] += ++i; show({name}[0]); show({name}[1]); }}")
+        elif k < 0.9:
+            body.append(f"if ({value(2)}) {{ {t} fresh[3] = {{{r.randrange(50)}}}; "
+                        f"fresh[{r.randrange(3)}] += {r.randrange(50)}; show(total(fresh, 3)); }}")
+        else:
+            body.append(f"show({value(3)});")
+        if r.random() < 0.4:
+            body.append(f"show({place()});")
+    for name, n in arrays:
+        body.append(f"show(total({name}, {n}));")
+    body.append(f"show(total(&m[0][0], {rows * cols}));")
+    body.append("show(x0); show(x1); show(x2); show(*p);")
+    for name, ty, n in globals_:
+        body.append(f"for (int i = 0; i < {n}; i++) show({name}[i]);")
+    code += ["int main() {"] + ["    " + b for b in body] + [f"    return {r.randrange(200)};", "}"]
+    return HEAD + PRINT + "\n".join(code) + "\n"
+
+
 def main():
     for name, code in HAND.items():
         both(name, HEAD + PRINT + code)
@@ -376,7 +639,9 @@ def main():
             fail("refuse " + name, f"rc={r.returncode} wrote={os.path.exists(out)} {r.stderr.decode()[:300]}")
     for seed in range(1, RANDOM + 1):
         both(f"random{seed}", program(seed))
-    print(f"CPP {'OK' if BAD == 0 else 'FAILED'} bad={BAD} ({len(HAND)} hand-written, {len(REFUSED)} refused, {RANDOM} random)")
+    for seed in range(1, RANDOM + 1):
+        both(f"memory{seed}", memory_program(seed))
+    print(f"CPP {'OK' if BAD == 0 else 'FAILED'} bad={BAD} ({len(HAND)} hand-written, {len(REFUSED)} refused, {RANDOM}+{RANDOM} random)")
     sys.exit(1 if BAD else 0)
 
 
