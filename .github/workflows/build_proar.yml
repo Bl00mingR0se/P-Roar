@@ -69,6 +69,15 @@ jobs:
           python3 tests/kt/check_kt.py bin-test/proar_kotlin
           ANDROID_JAR=/usr/lib/android-sdk/platforms/android-23/android.jar python3 tests/front/check_proar.py bin-test
 
+      # ---- Ninja executor: differential test against the real ninja ----
+      - name: Test proar_ninja against ninja
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -q ninja-build
+          chmod +x out/proar_ninja-arm64
+          python3 tests/check_precedence.py tools/proar_ninja.inq
+          python3 tests/ninja/check_ninja.py out/proar_ninja-arm64
+
       - name: Upload P-Roar ARM64 artifacts
         uses: actions/upload-artifact@v4
         with:

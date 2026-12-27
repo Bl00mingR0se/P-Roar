@@ -1,1434 +1,1727 @@
 # Copyright 2026 Bl00mingR0se
 # SPDX-License-Identifier: Apache-2.0
-# Apache License 2.0 - Copyright (c) 2026 Bl00mingR0se
 # Adapted in part from Ninja (Copyright Google Inc., Apache License 2.0)
-# tools/proar_ninja.inq v4 - Full Zero-GC Ninja Core (Phase 1+2+3+4, AArch64)
-# Flat 1 MiB mmap arena | Zero libc | Zero heap | Zero GC | Zero recursion
-# Features:
-#   - 256 rules (command, depfile, rspfile, rspfile_content, restat, pool)
-#   - 256 global vars + per-edge variable shadowing ($var / ${var})
-#   - 256 build edges with iterative Kahn DAG topological sort + cycle detection
-#   - multi-input / multi-output, implicit (|), order-only (||), .d depfiles
-#   - rspfile write/cleanup, restat=1 re-stat check, dyndep field, pool depth
-#   - FNV-1a 32-bit command-hash dirty check in .proar_ninja_log
-#   - 4-level iterative include / subninja file stack
-#   - -t subtools: clean, graph, query, compdb, recompact
-#   - uname(160) arch gate: ARM64=sequential(j=1), non-ARM=parallel-ready(-jN)
+# tools/proar_ninja.inq: P-Roar's build executor for build.ninja files, in pure
+# Inquisition. 64-bit ARM only.
+#
+# It reads the Ninja manifest format (rules, build statements with implicit and
+# order-only inputs and validations, pools, default, include, subninja, $
+# escapes, phony, depfiles, rspfiles, restat, generator, dyndep) and follows
+# Ninja's rules for what is out of date, with a command log. Anything it cannot
+# do stops with an error naming the file and line. Nothing is cut short: every
+# list and string grows as needed, and graph walks use their own stack.
+#
+# Commands run one at a time on 64-bit ARM to keep memory low.
+#
+# usage: proar_ninja build FILE [-jN] [-kN] [targets...]
+#        proar_ninja plan FILE
+#        proar_ninja -t <clean|graph|compdb> FILE
+#        proar_ninja -t query FILE TARGET
+#        proar_ninja -t recompact [FILE]
+#        proar_ninja <version|vercheck|dist|json|hash|mtime|uptodate|hcache-get> ...
+#
+# st slots:   0 arena cur      8 arena end     16 envp           24 argv
+#   32 argc    40 root scope   48 node map     56 edges          64 defaults
+#   72 pools   80 log map      88 log fd       96 log path      104 built
+#  112 skipped 120 failed     128 stat buf    136 jobs          144 keep
+#  152 lock    160 nodes      168 ready       176 ready head    184 running
+#  192 check sources          200 shell       208 hc ptr        216 hc count
+#  224 hc size 232 hc strings 240 hc loaded   248 phony rule    256 log lines
+#  264 job slots              272 include depth                 280 validations
+#  288 rule count             296 global var count              304 pool count
+#  312 planned                320 done        328 stopped       336 numbuf
+#
+# rule: 0 name, 8 bindings.   scope: 0 parent, 8 vars, 16 rules (0 for a build's own)
+# edge: 0 rule, 8 scope, 16 outputs, 24 explicit outputs, 32 inputs, 40 explicit,
+#   48 implicit, 56 order-only, 64 validations, 72 pool, 80 state (0 unplanned,
+#   1 planning, 2 waiting, 3 ready, 4 running, 5 done, 6 failed), 88 found inputs,
+#   96 pending, 104 waiters, 112 line, 120 file, 128 deps loaded, 136 start time,
+#   144 hash a, 152 hash b, 160 needs run (0 unknown, 1 no, 2 yes), 168 flags
+#   (1 depfile missing, 2 named in its dyndep file)
+# node: 0 path, 8 in edge, 16 consumers, 24 stat (0 unknown, 1 missing,
+#   2 present, 3 phony), 32 mtime ns, 40 changed, 48 used as input, 56 dyndep read
 
-fun c_strlen(p):
+# ---------------------------------------------------------------- basics
+
+fun n_len(s):
    n = 0
-   cyc load8(p + n) != 0:
+   cyc load8(s + n) != 0:
       n = n + 1
    return n
 
-fun str_eq(a, b):
+fun n_eq(a, b):
    i = 0
-   cyc 1 == 1:
-      ca = load8(a + i)
-      cb = load8(b + i)
-      if ca != cb:
-         return 0
-      if ca == 0:
+   cyc load8(a + i) == load8(b + i):
+      if load8(a + i) == 0:
          return 1
       i = i + 1
    return 0
 
-fun copy_cstr(dst, src, max_len):
-   i = 0
-   cyc i < max_len:
-      ch = load8(src + i)
-      store8(dst + i, ch)
-      if ch == 0:
-         return i
-      i = i + 1
-   store8(dst + max_len, 0)
-   return max_len
+fun n_write(fd, p, n):
+   off = 0
+   cyc off < n:
+      w = syscall(64, fd, p + off, n - off)
+      if w <= 0:
+         return 1
+      off = off + w
+   return 0
 
-fun starts_with(p, n, kw, kn):
-   if n < kn:
-      return 0
+fun n_out(s):
+   n_write(1, s, n_len(s))
+   return 0
+
+fun n_err(s):
+   n_write(2, s, n_len(s))
+   return 0
+
+fun n_die(msg, detail):
+   n_err("proar_ninja: error: ")
+   n_err(msg)
+   n_err(detail)
+   n_err("\n")
+   syscall(94, 1)
+   return 0
+
+fun n_die_code(code, msg, detail):
+   n_err("proar_ninja: error: ")
+   n_err(msg)
+   n_err(detail)
+   n_err("\n")
+   syscall(94, code)
+   return 0
+
+fun n_map(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if p < 0:
+      n_die("out of memory", "")
+   return p
+
+# zeroed, 16-byte aligned; never freed
+fun n_alloc(st, n):
+   n = ((n + 15) >> 4) << 4
+   if load64(st) + n > load64(st + 8):
+      size = 16777216
+      if n + 65536 > size:
+         size = n + 65536
+      p = n_map(size)
+      store64(st, p)
+      store64(st + 8, p + size)
+   p = load64(st)
+   store64(st, p + n)
+   return p
+
+fun n_copy(dst, src, n):
    i = 0
-   cyc i < kn:
-      if load8(p + i) != load8(kw + i):
-         return 0
+   cyc i + 8 <= n:
+      store64(dst + i, load64(src + i))
+      i = i + 8
+   cyc i < n:
+      store8(dst + i, load8(src + i))
       i = i + 1
+   return 0
+
+fun s_dup_n(st, p, n):
+   d = n_alloc(st, n + 1)
+   n_copy(d, p, n)
+   store8(d + n, 0)
+   return d
+
+fun s_dup(st, p):
+   return s_dup_n(st, p, n_len(p))
+
+# growable list: 0 data, 8 length, 16 capacity
+fun v_new(st):
+   v = n_alloc(st, 24)
+   store64(v, n_alloc(st, 32))
+   store64(v + 16, 4)
+   return v
+
+fun v_push(st, v, x):
+   n = load64(v + 8)
+   if n == load64(v + 16):
+      d = n_alloc(st, n * 16)
+      n_copy(d, load64(v), n * 8)
+      store64(v, d)
+      store64(v + 16, n * 2)
+   store64(load64(v) + n * 8, x)
+   store64(v + 8, n + 1)
+   return n
+
+fun v_len(v):
+   return load64(v + 8)
+
+fun v_at(v, i):
+   return load64(load64(v) + i * 8)
+
+fun v_set(v, i, x):
+   store64(load64(v) + i * 8, x)
+   return 0
+
+fun v_drop(v, i):
+   n = load64(v + 8)
+   cyc i + 1 < n:
+      v_set(v, i, v_at(v, i + 1))
+      i = i + 1
+   store64(v + 8, n - 1)
+   return 0
+
+# growable string: 0 data, 8 length, 16 capacity, 24 raw (no shell quoting)
+fun sb_new(st):
+   sb = n_alloc(st, 32)
+   store64(sb, n_alloc(st, 128))
+   store64(sb + 16, 127)
+   return sb
+
+fun sb_byte(st, sb, c):
+   n = load64(sb + 8)
+   if n == load64(sb + 16):
+      d = n_alloc(st, (n + 1) * 2)
+      n_copy(d, load64(sb), n)
+      store64(sb, d)
+      store64(sb + 16, (n + 1) * 2 - 1)
+   store8(load64(sb) + n, c)
+   store8(load64(sb) + n + 1, 0)
+   store64(sb + 8, n + 1)
+   return 0
+
+fun sb_str(st, sb, s):
+   i = 0
+   cyc load8(s + i) != 0:
+      sb_byte(st, sb, load8(s + i))
+      i = i + 1
+   return 0
+
+fun sb_cstr(sb):
+   return load64(sb)
+
+fun sb_len(sb):
+   return load64(sb + 8)
+
+fun n_dec(st, v):
+   sb = sb_new(st)
+   if v < 0:
+      sb_byte(st, sb, 45)
+      v = 0 - v
+   d = 1
+   cyc v / d >= 10:
+      d = d * 10
+   cyc d > 0:
+      q = v / d
+      sb_byte(st, sb, 48 + q - (q / 10) * 10)
+      d = d / 10
+   return sb_cstr(sb)
+
+fun n_putnum(st, v):
+   n_out(n_dec(st, v))
+   return 0
+
+# decimal digits at s, or -1 if s does not start with one
+fun n_parse_num(s):
+   if load8(s) < 48:
+      return 0 - 1
+   if load8(s) > 57:
+      return 0 - 1
+   v = 0
+   i = 0
+   done = 0
+   cyc done == 0:
+      c = load8(s + i)
+      if c < 48:
+         done = 1
+      else:
+         if c > 57:
+            done = 1
+         else:
+            v = v * 10 + (c - 48)
+            i = i + 1
+   return v
+
+# ---------------------------------------------------------------- hash map
+# map: 0 buckets, 8 bucket count (power of two); entry: 0 next, 8 key, 16 value
+
+fun h_hash(s):
+   h = 2166136261
+   i = 0
+   cyc load8(s + i) != 0:
+      h = ((h ^ load8(s + i)) * 16777619) & 4294967295
+      i = i + 1
+   return h
+
+fun h_new(st, nb):
+   m = n_alloc(st, 16)
+   store64(m, n_alloc(st, nb * 8))
+   store64(m + 8, nb)
+   return m
+
+fun h_find(m, key):
+   b = h_hash(key) & (load64(m + 8) - 1)
+   e = load64(load64(m) + b * 8)
+   cyc e != 0:
+      if n_eq(load64(e + 8), key) == 1:
+         return e
+      e = load64(e)
+   return 0
+
+fun h_get(m, key):
+   e = h_find(m, key)
+   if e == 0:
+      return 0
+   return load64(e + 16)
+
+fun h_set(st, m, key, value):
+   e = h_find(m, key)
+   if e != 0:
+      store64(e + 16, value)
+      return 0
+   b = h_hash(key) & (load64(m + 8) - 1)
+   e = n_alloc(st, 24)
+   store64(e, load64(load64(m) + b * 8))
+   store64(e + 8, key)
+   store64(e + 16, value)
+   store64(load64(m) + b * 8, e)
+   return 0
+
+# ---------------------------------------------------------------- files
+
+# the whole file, NUL terminated; 0 if it cannot be opened. info gets length, mapping size
+fun read_file(path, info):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      return 0
+   cap = 65536
+   buf = n_map(cap)
+   total = 0
+   done = 0
+   cyc done == 0:
+      r = syscall(63, fd, buf + total, cap - total - 16)
+      if r < 0:
+         n_die("cannot read ", path)
+      if r == 0:
+         done = 1
+      else:
+         total = total + r
+         if total >= cap - 16:
+            bigger = n_map(cap * 2)
+            n_copy(bigger, buf, total)
+            syscall(215, buf, cap)
+            buf = bigger
+            cap = cap * 2
+   syscall(57, fd)
+   store64(info, total)
+   store64(info + 8, cap)
+   return buf
+
+fun write_file(path, text, n):
+   fd = syscall(56, 0 - 100, path, 577, 420)
+   if fd < 0:
+      n_die("cannot write ", path)
+   if n_write(fd, text, n) != 0:
+      n_die("cannot write ", path)
+   syscall(57, fd)
+   return 0
+
+fun unlink_file(path):
+   return syscall(35, 0 - 100, path, 0)
+
+fun file_present(path):
+   if syscall(48, 0 - 100, path, 0) == 0:
+      return 1
+   return 0
+
+# mtime in nanoseconds, or -1 when the file does not exist
+fun stat_ns(st, path):
+   sb = load64(st + 128)
+   r = syscall(79, 0 - 100, path, sb, 0)
+   if r < 0:
+      return 0 - 1
+   return load64(sb + 88) * 1000000000 + load64(sb + 96)
+
+# create the folders above path
+fun make_parents(st, path):
+   p = s_dup(st, path)
+   i = 1
+   cyc load8(p + i) != 0:
+      if load8(p + i) == 47:
+         store8(p + i, 0)
+         syscall(34, 0 - 100, p, 511)
+         store8(p + i, 47)
+      i = i + 1
+   return 0
+
+# Ninja's path canonical form: no "." parts, no "//", "x/.." folded away
+fun canon(st, path):
+   n = n_len(path)
+   if n == 0:
+      n_die("empty path", "")
+   out = n_alloc(st, n + 2)
+   marks = n_alloc(st, (n + 2) * 8)
+   texts = n_alloc(st, (n + 2) * 8)
+   nc = 0
+   o = 0
+   i = 0
+   if load8(path) == 47:
+      store8(out, 47)
+      o = 1
+      i = 1
+   cyc i < n:
+      j = i
+      cyc load8(path + j) != 47 and j < n:
+         j = j + 1
+      len = j - i
+      kind = 1
+      if len == 0:
+         kind = 0
+      if len == 1:
+         if load8(path + i) == 46:
+            kind = 0
+      if len == 2:
+         if load8(path + i) == 46 and load8(path + i + 1) == 46:
+            kind = 2
+      if kind == 2:
+         if nc > 0:
+            t = load64(texts + (nc - 1) * 8)
+            up = 0
+            if load8(out + t) == 46 and load8(out + t + 1) == 46:
+               if o - t == 2:
+                  up = 1
+            if up == 0:
+               o = load64(marks + (nc - 1) * 8)
+               nc = nc - 1
+               kind = 0
+      if kind != 0:
+         store64(marks + nc * 8, o)
+         if o > 0:
+            if load8(out + o - 1) != 47:
+               store8(out + o, 47)
+               o = o + 1
+         store64(texts + nc * 8, o)
+         k = 0
+         cyc k < len:
+            store8(out + o, load8(path + i + k))
+            o = o + 1
+            k = k + 1
+         nc = nc + 1
+      i = j + 1
+   if o == 0:
+      store8(out, 46)
+      o = 1
+   store8(out + o, 0)
+   return out
+
+# ---------------------------------------------------------------- reading
+# lx: 0 buffer, 8 position, 16 length, 24 line, 32 file name
+
+fun lx_open(st, path):
+   info = n_alloc(st, 16)
+   buf = read_file(path, info)
+   if buf == 0:
+      return 0
+   lx = n_alloc(st, 56)
+   store64(lx, buf)
+   store64(lx + 16, load64(info))
+   store64(lx + 24, 1)
+   store64(lx + 32, path)
+   store64(lx + 40, load64(info + 8))
+   return lx
+
+fun lx_close(lx):
+   syscall(215, load64(lx), load64(lx + 40))
+   return 0
+
+fun lx_fail(st, lx, msg, detail):
+   n_err("proar_ninja: error: ")
+   n_err(load64(lx + 32))
+   n_err(":")
+   n_err(n_dec(st, load64(lx + 24)))
+   n_err(": ")
+   n_err(msg)
+   n_err(detail)
+   n_err("\n")
+   syscall(94, 2)
+   return 0
+
+fun lx_at(lx, k):
+   p = load64(lx + 8) + k
+   if p >= load64(lx + 16):
+      return 0
+   return load8(load64(lx) + p)
+
+fun lx_done(lx):
+   if load64(lx + 8) >= load64(lx + 16):
+      return 1
+   return 0
+
+fun lx_adv(lx, k):
+   store64(lx + 8, load64(lx + 8) + k)
+   return 0
+
+fun lx_line(lx):
+   store64(lx + 24, load64(lx + 24) + 1)
+   return 0
+
+# consume a newline if one is here
+fun lx_newline(lx):
+   if lx_at(lx, 0) == 10:
+      lx_adv(lx, 1)
+      lx_line(lx)
+      return 1
+   if lx_at(lx, 0) == 13:
+      if lx_at(lx, 1) == 10:
+         lx_adv(lx, 2)
+         lx_line(lx)
+         return 1
+   return 0
+
+fun lx_at_eol(lx):
+   if lx_done(lx) == 1:
+      return 1
+   if lx_at(lx, 0) == 10:
+      return 1
+   if lx_at(lx, 0) == 13:
+      if lx_at(lx, 1) == 10:
+         return 1
+   return 0
+
+# after "$" + newline: leading spaces of the next line belong to the continuation
+fun lx_after_continue(lx):
+   lx_line(lx)
+   cyc lx_at(lx, 0) == 32:
+      lx_adv(lx, 1)
+   return 0
+
+fun lx_spaces(lx):
+   done = 0
+   cyc done == 0:
+      done = 1
+      if lx_at(lx, 0) == 32:
+         lx_adv(lx, 1)
+         done = 0
+      else:
+         if lx_at(lx, 0) == 36:
+            if lx_at(lx, 1) == 10:
+               lx_adv(lx, 2)
+               lx_after_continue(lx)
+               done = 0
+            else:
+               if lx_at(lx, 1) == 13 and lx_at(lx, 2) == 10:
+                  lx_adv(lx, 3)
+                  lx_after_continue(lx)
+                  done = 0
+   return 0
+
+fun lx_expect_newline(st, lx):
+   lx_spaces(lx)
+   if lx_done(lx) == 1:
+      return 0
+   if lx_newline(lx) == 0:
+      lx_fail(st, lx, "expected a new line", "")
+   return 0
+
+fun lx_skip_line(lx):
+   done = 0
+   cyc done == 0:
+      if lx_done(lx) == 1:
+         done = 1
+      else:
+         if lx_newline(lx) == 1:
+            done = 1
+         else:
+            lx_adv(lx, 1)
+   return 0
+
+fun lx_indent(lx):
+   k = 0
+   cyc lx_at(lx, k) == 32:
+      k = k + 1
+   return k
+
+# next line with content: its indentation, or -1 at the end of the file
+fun lx_next_line(st, lx):
+   done = 0
+   cyc done == 0:
+      if lx_done(lx) == 1:
+         return 0 - 1
+      k = lx_indent(lx)
+      c = lx_at(lx, k)
+      if c == 35:
+         lx_skip_line(lx)
+      else:
+         if c == 10 or c == 13:
+            lx_adv(lx, k)
+            if lx_newline(lx) == 0:
+               lx_fail(st, lx, "stray carriage return", "")
+         else:
+            if load64(lx + 8) + k >= load64(lx + 16):
+               return 0 - 1
+            if c == 9:
+               lx_fail(st, lx, "tabs are not allowed for indentation", "")
+            return k
+   return 0 - 1
+
+# 1 if the next line (after comments) is indented under the current statement; moves past the indent
+fun lx_block_line(st, lx):
+   cyc lx_at(lx, lx_indent(lx)) == 35:
+      lx_skip_line(lx)
+   if lx_done(lx) == 1:
+      return 0
+   k = lx_indent(lx)
+   if k == 0:
+      return 0
+   c = lx_at(lx, k)
+   if c == 10 or c == 13 or c == 0:
+      return 0
+   if c == 9:
+      lx_fail(st, lx, "tabs are not allowed for indentation", "")
+   lx_adv(lx, k)
    return 1
 
-fun is_ident_char(c):
-   if c >= 48 and c <= 57:
+fun is_var_char(c):
+   if c >= 97 and c <= 122:
       return 1
    if c >= 65 and c <= 90:
       return 1
-   if c >= 97 and c <= 122:
+   if c >= 48 and c <= 57:
       return 1
    if c == 95 or c == 45:
       return 1
    return 0
 
-fun print_u64(buf, n):
-   if n == 0:
-      store8(buf, 48)
-      syscall(64, 1, buf, 1)
+fun is_name_char(c):
+   if c == 46:
+      return 1
+   return is_var_char(c)
+
+fun lx_name(st, lx):
+   k = 0
+   cyc is_name_char(lx_at(lx, k)) == 1:
+      k = k + 1
+   if k == 0:
+      lx_fail(st, lx, "expected a name", "")
+   s = s_dup_n(st, load64(lx) + load64(lx + 8), k)
+   lx_adv(lx, k)
+   return s
+
+# a variable reference is kept as byte 1, name, byte 2
+fun put_ref(st, sb, lx, start, k):
+   sb_byte(st, sb, 1)
+   i = 0
+   cyc i < k:
+      sb_byte(st, sb, load8(load64(lx) + start + i))
+      i = i + 1
+   sb_byte(st, sb, 2)
+   return 0
+
+fun lx_dollar(st, lx, sb):
+   c = lx_at(lx, 1)
+   if c == 36 or c == 32 or c == 58:
+      sb_byte(st, sb, c)
+      lx_adv(lx, 2)
       return 0
-   i = 0
-   v = n
-   cyc v > 0:
-      q = v / 10
-      r = v - q * 10
-      store8(buf + 31 - i, 48 + r)
-      v = q
-      i = i + 1
-   syscall(64, 1, buf + 32 - i, i)
-   return 0
-
-fun fnv1a_32(p):
-   h = 2166136261
-   i = 0
-   cyc 1 == 1:
-      c = load8(p + i)
-      if c == 0:
-         return h & 4294967295
-      h = (h + c) - 2 * (h & c)
-      h = (h * 16777619) & 4294967295
-      i = i + 1
-   return h & 4294967295
-
-fun fmt_hex32(dst, val):
-   i = 0
-   cyc i < 8:
-      sh = (7 - i) * 4
-      nib = (val >> sh) & 15
-      if nib < 10:
-         store8(dst + i, 48 + nib)
-      else:
-         store8(dst + i, 87 + nib)
-      i = i + 1
-   store8(dst + 8, 0)
-   return 8
-
-fun set_proc_cmdline(p):
-   store8(p + 0, 47)
-   store8(p + 1, 112)
-   store8(p + 2, 114)
-   store8(p + 3, 111)
-   store8(p + 4, 99)
-   store8(p + 5, 47)
-   store8(p + 6, 115)
-   store8(p + 7, 101)
-   store8(p + 8, 108)
-   store8(p + 9, 102)
-   store8(p + 10, 47)
-   store8(p + 11, 99)
-   store8(p + 12, 109)
-   store8(p + 13, 100)
-   store8(p + 14, 108)
-   store8(p + 15, 105)
-   store8(p + 16, 110)
-   store8(p + 17, 101)
-   store8(p + 18, 0)
-   return 0
-
-fun set_sh_path(p):
-   store8(p + 0, 47)
-   store8(p + 1, 115)
-   store8(p + 2, 121)
-   store8(p + 3, 115)
-   store8(p + 4, 116)
-   store8(p + 5, 101)
-   store8(p + 6, 109)
-   store8(p + 7, 47)
-   store8(p + 8, 98)
-   store8(p + 9, 105)
-   store8(p + 10, 110)
-   store8(p + 11, 47)
-   store8(p + 12, 115)
-   store8(p + 13, 104)
-   store8(p + 14, 0)
-   return 0
-
-fun set_sh_fallback(p):
-   store8(p + 0, 47)
-   store8(p + 1, 98)
-   store8(p + 2, 105)
-   store8(p + 3, 110)
-   store8(p + 4, 47)
-   store8(p + 5, 115)
-   store8(p + 6, 104)
-   store8(p + 7, 0)
-   return 0
-
-fun set_dash_c(p):
-   store8(p + 0, 45)
-   store8(p + 1, 99)
-   store8(p + 2, 0)
-   return 0
-
-fun set_log_path(p):
-   store8(p + 0, 46)
-   store8(p + 1, 112)
-   store8(p + 2, 114)
-   store8(p + 3, 111)
-   store8(p + 4, 97)
-   store8(p + 5, 114)
-   store8(p + 6, 95)
-   store8(p + 7, 110)
-   store8(p + 8, 105)
-   store8(p + 9, 110)
-   store8(p + 10, 106)
-   store8(p + 11, 97)
-   store8(p + 12, 95)
-   store8(p + 13, 108)
-   store8(p + 14, 111)
-   store8(p + 15, 103)
-   store8(p + 16, 0)
-   return 0
-
-fun set_log_tmp(p):
-   set_log_path(p)
-   store8(p + 16, 46)
-   store8(p + 17, 116)
-   store8(p + 18, 109)
-   store8(p + 19, 112)
-   store8(p + 20, 0)
-   return 0
-
-fun set_cmd(p, c0, c1, c2, c3, c4):
-   store8(p + 0, c0)
-   store8(p + 1, c1)
-   store8(p + 2, c2)
-   store8(p + 3, c3)
-   store8(p + 4, c4)
-   store8(p + 5, 0)
-   return 0
-
-fun is_cmd_version(cmd, p):
-   store8(p + 0, 118)
-   store8(p + 1, 101)
-   store8(p + 2, 114)
-   store8(p + 3, 115)
-   store8(p + 4, 105)
-   store8(p + 5, 111)
-   store8(p + 6, 110)
-   store8(p + 7, 0)
-   return str_eq(cmd, p)
-
-fun is_cmd_vercheck(cmd, p):
-   store8(p + 0, 118)
-   store8(p + 1, 101)
-   store8(p + 2, 114)
-   store8(p + 3, 99)
-   store8(p + 4, 104)
-   store8(p + 5, 101)
-   store8(p + 6, 99)
-   store8(p + 7, 107)
-   store8(p + 8, 0)
-   return str_eq(cmd, p)
-
-fun is_cmd_uptodate(cmd, p):
-   store8(p + 0, 117)
-   store8(p + 1, 112)
-   store8(p + 2, 116)
-   store8(p + 3, 111)
-   store8(p + 4, 100)
-   store8(p + 5, 97)
-   store8(p + 6, 116)
-   store8(p + 7, 101)
-   store8(p + 8, 0)
-   return str_eq(cmd, p)
-
-fun is_cmd_dash_t(cmd, p):
-   store8(p + 0, 45)
-   store8(p + 1, 116)
-   store8(p + 2, 0)
-   return str_eq(cmd, p)
-
-fun is_cmd_compdb(cmd, p):
-   store8(p + 0, 99)
-   store8(p + 1, 111)
-   store8(p + 2, 109)
-   store8(p + 3, 112)
-   store8(p + 4, 100)
-   store8(p + 5, 98)
-   store8(p + 6, 0)
-   return str_eq(cmd, p)
-
-fun is_cmd_recompact(cmd, p):
-   store8(p + 0, 114)
-   store8(p + 1, 101)
-   store8(p + 2, 99)
-   store8(p + 3, 111)
-   store8(p + 4, 109)
-   store8(p + 5, 112)
-   store8(p + 6, 97)
-   store8(p + 7, 99)
-   store8(p + 8, 116)
-   store8(p + 9, 0)
-   return str_eq(cmd, p)
-
-# uname(160): struct new_utsname machine field starts at offset 260
-# Returns 1 if ARM/AArch64 (sequential only), 0 if non-ARM (parallel available)
-fun is_arm_host(utsbuf):
-   rc = syscall(160, utsbuf)
-   if rc < 0:
-      return 1
-   m = utsbuf + 260
-   # "aarch64" or "arm"
-   if load8(m) == 97 and load8(m + 1) == 97 and load8(m + 2) == 114:
-      return 1
-   if load8(m) == 97 and load8(m + 1) == 114 and load8(m + 2) == 109:
-      return 1
-   return 0
-
-fun read_cmdline(cmdbuf, tbl):
-   path = cmdbuf + 4608
-   set_proc_cmdline(path)
-   fd = syscall(56, 0 - 100, path, 0, 0)
-   if fd < 0:
+   if c == 10:
+      lx_adv(lx, 2)
+      lx_after_continue(lx)
       return 0
-   total = 0
+   if c == 13 and lx_at(lx, 2) == 10:
+      lx_adv(lx, 3)
+      lx_after_continue(lx)
+      return 0
+   if c == 123:
+      lx_adv(lx, 2)
+      start = load64(lx + 8)
+      k = 0
+      cyc is_name_char(lx_at(lx, k)) == 1:
+         k = k + 1
+      if k == 0 or lx_at(lx, k) != 125:
+         lx_fail(st, lx, "bad ${...} variable", "")
+      put_ref(st, sb, lx, start, k)
+      lx_adv(lx, k + 1)
+      return 0
+   if is_var_char(c) == 1:
+      lx_adv(lx, 1)
+      start = load64(lx + 8)
+      k = 0
+      cyc is_var_char(lx_at(lx, k)) == 1:
+         k = k + 1
+      put_ref(st, sb, lx, start, k)
+      lx_adv(lx, k)
+      return 0
+   lx_fail(st, lx, "bad $ escape (write $$ for a dollar sign)", "")
+   return 0
+
+# unevaluated text up to the end of the line (path mode: also up to space, ':' or '|')
+fun lx_eval(st, lx, path):
+   sb = sb_new(st)
    done = 0
    cyc done == 0:
-      if total >= 4095:
+      c = lx_at(lx, 0)
+      if lx_at_eol(lx) == 1:
+         if path == 0:
+            lx_newline(lx)
          done = 1
       else:
-         n = syscall(63, fd, cmdbuf + total, 4095 - total)
-         if n <= 0:
+         if path == 1 and (c == 32 or c == 58 or c == 124):
             done = 1
          else:
-            total = total + n
-   syscall(57, fd)
-   store8(cmdbuf + total, 0)
-   argc = 0
-   in_arg = 0
-   i = 0
-   cyc i < total:
-      ch = load8(cmdbuf + i)
-      if ch == 0:
-         in_arg = 0
-      else:
-         if in_arg == 0:
-            if argc < 12:
-               store64(tbl + argc * 8, cmdbuf + i)
-               argc = argc + 1
-            in_arg = 1
-      i = i + 1
-   return argc
+            if c == 36:
+               lx_dollar(st, lx, sb)
+            else:
+               if c == 0 or c == 1 or c == 2:
+                  lx_fail(st, lx, "control character in file", "")
+               sb_byte(st, sb, c)
+               lx_adv(lx, 1)
+   return sb_cstr(sb)
 
-fun file_mtime_sec(path, statbuf):
-   rc = syscall(79, 0 - 100, path, statbuf, 0)
-   if rc < 0:
-      return 0 - 1
-   return load64(statbuf + 88)
+# ---------------------------------------------------------------- scopes
 
-fun unlink_file(path):
-   return syscall(35, 0 - 100, path, 0)
+fun scope_new(st, parent):
+   s = n_alloc(st, 24)
+   store64(s, parent)
+   store64(s + 8, h_new(st, 512))
+   store64(s + 16, h_new(st, 64))
+   return s
 
-# execve with this process's own environment (from /proc/self/environ)
-fun exec_with_env(sh_p, argv):
-   env = syscall(222, 0, 196608, 3, 34, 0 - 1, 0)
-   if env > 0:
-      fd = syscall(56, 0 - 100, "/proc/self/environ", 0, 0)
-      if fd >= 0:
-         total = 0
-         n = 1
-         cyc n > 0 and total < 131071:
-            n = syscall(63, fd, env + total, 131071 - total)
-            if n > 0:
-               total = total + n
-         syscall(57, fd)
-         tbl = env + 131072
-         k = 0
-         i = 0
-         start = 0
-         cyc i < total and k < 8190:
-            if load8(env + i) == 0:
-               store64(tbl + k * 8, env + start)
-               k = k + 1
-               start = i + 1
-            i = i + 1
-         store64(tbl + k * 8, 0)
-         syscall(221, sh_p, argv, tbl)
-   syscall(221, sh_p, argv, 0)
-   return 0
+fun scope_edge(st, parent):
+   s = n_alloc(st, 24)
+   store64(s, parent)
+   store64(s + 8, h_new(st, 16))
+   return s
 
-fun run_shell_cmd(cmd, exbuf, statbuf):
-   sh_p = exbuf
-   dash_c = exbuf + 32
-   argv = exbuf + 64
-   status_p = exbuf + 128
-   set_sh_path(sh_p)
-   if file_mtime_sec(sh_p, statbuf) < 0:
-      set_sh_fallback(sh_p)
-   set_dash_c(dash_c)
-   store64(argv + 0, sh_p)
-   store64(argv + 8, dash_c)
-   store64(argv + 16, cmd)
-   store64(argv + 24, 0)
-   store64(status_p, 0)
-   pid = syscall(220, 17, 0, 0, 0, 0)
-   if pid < 0:
-      return 0 - 1
-   if pid == 0:
-      exec_with_env(sh_p, argv)
-      syscall(94, 127)
-   syscall(260, pid, status_p, 0, 0)
-   st = load64(status_p) & 65535
-   return (st >> 8) & 255
-
-# Non-blocking fork+execve launcher (OG Ninja subprocess-posix.cc core)
-fun spawn_shell_cmd(cmd, exbuf, statbuf):
-   sh_p = exbuf
-   dash_c = exbuf + 32
-   argv = exbuf + 64
-   set_sh_path(sh_p)
-   if file_mtime_sec(sh_p, statbuf) < 0:
-      set_sh_fallback(sh_p)
-   set_dash_c(dash_c)
-   store64(argv + 0, sh_p)
-   store64(argv + 8, dash_c)
-   store64(argv + 16, cmd)
-   store64(argv + 24, 0)
-   pid = syscall(220, 17, 0, 0, 0, 0)
-   if pid == 0:
-      exec_with_env(sh_p, argv)
-      syscall(94, 127)
-   return pid
-
-# Global/shadow var lookup: searches edge shadow list first, then global vtab
-# vtab: 256 entries x 512 B (name[64], val[448])
-fun var_find_in(tab, cnt, name):
-   i = 0
-   cyc i < cnt:
-      vp = tab + i * 512
-      if str_eq(vp, name) == 1:
-         return vp + 64
-      i = i + 1
-   return 0
-
-fun var_set_in(tab, cnt_ptr, max_cnt, name, val):
-   cnt = load64(cnt_ptr)
-   i = 0
-   cyc i < cnt:
-      vp = tab + i * 512
-      if str_eq(vp, name) == 1:
-         copy_cstr(vp + 64, val, 446)
-         return 0
-      i = i + 1
-   if cnt < max_cnt:
-      vp = tab + cnt * 512
-      copy_cstr(vp, name, 62)
-      copy_cstr(vp + 64, val, 446)
-      store64(cnt_ptr, cnt + 1)
-   return 0
-
-# Rule table: 256 entries x 512 B
-#   +0   name[32]
-#   +32  cmd[320]
-#   +352 depfile[64]
-#   +416 rspfile[48]
-#   +464 flags_and_pool[48]: +464 restat(8), +472 pool_name[32]
-fun rule_find_slot(rtab, rcnt, name):
-   i = 0
-   cyc i < rcnt:
-      rp = rtab + i * 512
-      if str_eq(rp, name) == 1:
-         return rp
-      i = i + 1
-   return 0
-
-# Pool table: 64 entries x 64 B (name[32], depth i64 at +32)
-fun pool_set(ptab, state, name, depth_val):
-   pcnt = load64(state + 64)
-   i = 0
-   cyc i < pcnt:
-      pp = ptab + i * 64
-      if str_eq(pp, name) == 1:
-         store64(pp + 32, depth_val)
-         return 0
-      i = i + 1
-   if pcnt < 64:
-      pp = ptab + pcnt * 64
-      copy_cstr(pp, name, 30)
-      store64(pp + 32, depth_val)
-      store64(state + 64, pcnt + 1)
-   return 0
-
-fun parse_u64_str(p):
-   v = 0
-   i = 0
-   cyc 1 == 1:
-      c = load8(p + i)
-      if c < 48 or c > 57:
+fun lookup_var(scope, name):
+   s = scope
+   cyc s != 0:
+      v = h_get(load64(s + 8), name)
+      if v != 0:
          return v
-      v = v * 10 + (c - 48)
-      i = i + 1
-   return v
+      s = load64(s)
+   return 0
 
-# every fixed-size field below stops the build instead of silently cutting text
-fun too_long(what, text):
-   msg = "proar_ninja: stopped, too long for its buffer: "
-   syscall(64, 1, msg, c_strlen(msg))
-   syscall(64, 1, what, c_strlen(what))
-   syscall(64, 1, ": ", 2)
-   n = c_strlen(text)
-   if n > 80:
-      n = 80
-   syscall(64, 1, text, n)
-   say("...")
+fun lookup_rule(scope, name):
+   s = scope
+   cyc s != 0:
+      if load64(s + 16) != 0:
+         r = h_get(load64(s + 16), name)
+         if r != 0:
+            return r
+      s = load64(s)
+   return 0
+
+fun eval_scope(st, es, scope):
+   sb = sb_new(st)
+   i = 0
+   cyc load8(es + i) != 0:
+      c = load8(es + i)
+      if c == 1:
+         j = i + 1
+         cyc load8(es + j) != 2:
+            j = j + 1
+         v = lookup_var(scope, s_dup_n(st, es + i + 1, j - i - 1))
+         if v != 0:
+            sb_str(st, sb, v)
+         i = j + 1
+      else:
+         sb_byte(st, sb, c)
+         i = i + 1
+   return sb_cstr(sb)
+
+# ---------------------------------------------------------------- build variables
+
+fun shell_safe(c):
+   if is_var_char(c) == 1:
+      return 1
+   if c == 43 or c == 46 or c == 47:
+      return 1
+   return 0
+
+fun append_path(st, sb, s):
+   safe = 1
+   i = 0
+   cyc load8(s + i) != 0:
+      if shell_safe(load8(s + i)) == 0:
+         safe = 0
+      i = i + 1
+   if i == 0:
+      safe = 0
+   if safe == 1 or load64(sb + 24) == 1:
+      sb_str(st, sb, s)
+      return 0
+   sb_byte(st, sb, 39)
+   i = 0
+   cyc load8(s + i) != 0:
+      if load8(s + i) == 39:
+         sb_str(st, sb, "'\\''")
+      else:
+         sb_byte(st, sb, load8(s + i))
+      i = i + 1
+   sb_byte(st, sb, 39)
+   return 0
+
+fun append_nodes(st, sb, vec, n, sep):
+   i = 0
+   cyc i < n:
+      if i > 0:
+         sb_byte(st, sb, sep)
+      append_path(st, sb, load64(v_at(vec, i)))
+      i = i + 1
+   return 0
+
+# $name as seen by a build edge: $in/$out, then its own bindings, the rule's, the file's
+fun edge_into(st, edge, name, sb, depth):
+   if depth > 30:
+      n_die("rule variables refer to each other in a loop: ", name)
+   if n_eq(name, "in") == 1:
+      append_nodes(st, sb, load64(edge + 32), load64(edge + 40), 32)
+      return 0
+   if n_eq(name, "in_newline") == 1:
+      append_nodes(st, sb, load64(edge + 32), load64(edge + 40), 10)
+      return 0
+   if n_eq(name, "out") == 1:
+      append_nodes(st, sb, load64(edge + 16), load64(edge + 24), 32)
+      return 0
+   scope = load64(edge + 8)
+   if load64(scope + 16) == 0:
+      v = h_get(load64(scope + 8), name)
+      if v != 0:
+         sb_str(st, sb, v)
+         return 0
+      scope = load64(scope)
+   es = h_get(load64(load64(edge) + 8), name)
+   if es != 0:
+      i = 0
+      cyc load8(es + i) != 0:
+         c = load8(es + i)
+         if c == 1:
+            j = i + 1
+            cyc load8(es + j) != 2:
+               j = j + 1
+            edge_into(st, edge, s_dup_n(st, es + i + 1, j - i - 1), sb, depth + 1)
+            i = j + 1
+         else:
+            sb_byte(st, sb, c)
+            i = i + 1
+      return 0
+   v = lookup_var(scope, name)
+   if v != 0:
+      sb_str(st, sb, v)
+   return 0
+
+# shell-quoted $in/$out, as used in command, description and rspfile_content
+fun edge_var(st, edge, name):
+   sb = sb_new(st)
+   edge_into(st, edge, name, sb, 0)
+   return sb_cstr(sb)
+
+# unquoted, for file names (depfile, rspfile, dyndep) and settings
+fun edge_raw(st, edge, name):
+   sb = sb_new(st)
+   store64(sb + 24, 1)
+   edge_into(st, edge, name, sb, 0)
+   return sb_cstr(sb)
+
+fun edge_flag(st, edge, name):
+   v = edge_raw(st, edge, name)
+   if load8(v) != 0:
+      return 1
+   return 0
+
+fun edge_is_phony(st, edge):
+   if load64(edge) == load64(st + 248):
+      return 1
+   return 0
+
+fun edge_name(edge):
+   if v_len(load64(edge + 16)) == 0:
+      return "?"
+   return load64(v_at(load64(edge + 16), 0))
+
+# ---------------------------------------------------------------- the graph
+
+fun node_find(st, path):
+   return h_get(load64(st + 48), path)
+
+fun node_get(st, path):
+   nd = h_get(load64(st + 48), path)
+   if nd != 0:
+      return nd
+   nd = n_alloc(st, 64)
+   store64(nd, path)
+   h_set(st, load64(st + 48), path, nd)
+   v_push(st, load64(st + 160), nd)
+   return nd
+
+fun node_use(st, nd, edge):
+   store64(nd + 48, 1)
+   if load64(nd + 16) == 0:
+      store64(nd + 16, v_new(st))
+   v_push(st, load64(nd + 16), edge)
+   return 0
+
+# declared inputs: explicit + implicit + order-only
+fun input_count(edge):
+   return v_len(load64(edge + 32))
+
+# ---------------------------------------------------------------- statements
+
+fun check_version(st, lx, v):
+   maj = n_parse_num(v)
+   if maj < 0:
+      lx_fail(st, lx, "bad ninja_required_version: ", v)
+   i = 0
+   cyc load8(v + i) >= 48 and load8(v + i) <= 57:
+      i = i + 1
+   minv = 0
+   if load8(v + i) == 46:
+      minv = n_parse_num(v + i + 1)
+   if maj > 1 or (maj == 1 and minv > 14):
+      lx_fail(st, lx, "this build file needs ninja ", v)
+   return 0
+
+# "name = value" after the name; returns the unevaluated value
+fun lx_value(st, lx):
+   lx_spaces(lx)
+   if lx_at(lx, 0) != 61:
+      lx_fail(st, lx, "expected '='", "")
+   lx_adv(lx, 1)
+   lx_spaces(lx)
+   return lx_eval(st, lx, 0)
+
+fun rule_var_ok(k):
+   if n_eq(k, "command") == 1 or n_eq(k, "depfile") == 1 or n_eq(k, "deps") == 1:
+      return 1
+   if n_eq(k, "description") == 1 or n_eq(k, "dyndep") == 1 or n_eq(k, "generator") == 1:
+      return 1
+   if n_eq(k, "pool") == 1 or n_eq(k, "restat") == 1 or n_eq(k, "rspfile") == 1:
+      return 1
+   if n_eq(k, "rspfile_content") == 1 or n_eq(k, "msvc_deps_prefix") == 1:
+      return 1
+   return 0
+
+fun parse_rule(st, lx, scope):
+   lx_spaces(lx)
+   name = lx_name(st, lx)
+   lx_expect_newline(st, lx)
+   if h_find(load64(scope + 16), name) != 0:
+      lx_fail(st, lx, "duplicate rule: ", name)
+   rule = n_alloc(st, 16)
+   store64(rule, name)
+   store64(rule + 8, h_new(st, 16))
+   cyc lx_block_line(st, lx) == 1:
+      key = lx_name(st, lx)
+      if rule_var_ok(key) == 0:
+         lx_fail(st, lx, "unexpected variable in a rule: ", key)
+      h_set(st, load64(rule + 8), key, lx_value(st, lx))
+   b = load64(rule + 8)
+   if h_get(b, "command") == 0:
+      lx_fail(st, lx, "rule has no 'command =' line: ", name)
+   if (h_get(b, "rspfile") == 0) != (h_get(b, "rspfile_content") == 0):
+      lx_fail(st, lx, "rspfile and rspfile_content must come together: ", name)
+   h_set(st, load64(scope + 16), name, rule)
+   store64(st + 288, load64(st + 288) + 1)
+   return 0
+
+fun parse_pool(st, lx, scope):
+   lx_spaces(lx)
+   name = lx_name(st, lx)
+   lx_expect_newline(st, lx)
+   if h_find(load64(st + 72), name) != 0:
+      lx_fail(st, lx, "duplicate pool: ", name)
+   depth = 0 - 1
+   cyc lx_block_line(st, lx) == 1:
+      key = lx_name(st, lx)
+      if n_eq(key, "depth") == 0:
+         lx_fail(st, lx, "unexpected variable in a pool: ", key)
+      v = eval_scope(st, lx_value(st, lx), scope)
+      depth = n_parse_num(v)
+      if depth < 0:
+         lx_fail(st, lx, "pool depth is not a number: ", v)
+   if depth < 0:
+      lx_fail(st, lx, "pool has no 'depth =' line: ", name)
+   pool_add(st, name, depth)
+   store64(st + 304, load64(st + 304) + 1)
+   return 0
+
+fun pool_add(st, name, depth):
+   p = n_alloc(st, 40)
+   store64(p, name)
+   store64(p + 8, depth)
+   store64(p + 24, v_new(st))
+   h_set(st, load64(st + 72), name, p)
+   return p
+
+fun eval_path(st, lx, es, scope):
+   p = eval_scope(st, es, scope)
+   if load8(p) == 0:
+      lx_fail(st, lx, "a path is empty", "")
+   return canon(st, p)
+
+fun parse_default(st, lx, scope):
+   count = 0
+   done = 0
+   cyc done == 0:
+      lx_spaces(lx)
+      if lx_at_eol(lx) == 1:
+         done = 1
+      else:
+         es = lx_eval(st, lx, 1)
+         if load8(es) == 0:
+            lx_fail(st, lx, "unexpected character in default", "")
+         p = eval_path(st, lx, es, scope)
+         nd = node_find(st, p)
+         if nd == 0:
+            lx_fail(st, lx, "unknown default target: ", p)
+         v_push(st, load64(st + 64), nd)
+         count = count + 1
+   if count == 0:
+      lx_fail(st, lx, "default needs a target", "")
+   lx_newline(lx)
+   return 0
+
+fun parse_include(st, lx, scope, sub):
+   lx_spaces(lx)
+   es = lx_eval(st, lx, 1)
+   p = eval_scope(st, es, scope)
+   if load8(p) == 0:
+      lx_fail(st, lx, "expected a file name", "")
+   lx_expect_newline(st, lx)
+   if sub == 1:
+      scope = scope_new(st, scope)
+   parse_file(st, p, scope)
+   return 0
+
+# paths until ':', '|' or the end of the line
+fun path_list(st, lx, vec):
+   done = 0
+   cyc done == 0:
+      lx_spaces(lx)
+      c = lx_at(lx, 0)
+      if lx_at_eol(lx) == 1 or c == 58 or c == 124:
+         done = 1
+      else:
+         es = lx_eval(st, lx, 1)
+         v_push(st, vec, es)
+   return 0
+
+fun parse_build(st, lx, scope):
+   outs = v_new(st)
+   path_list(st, lx, outs)
+   nexp_out = v_len(outs)
+   if lx_at(lx, 0) == 124 and lx_at(lx, 1) != 124 and lx_at(lx, 1) != 64:
+      lx_adv(lx, 1)
+      path_list(st, lx, outs)
+   if v_len(outs) == 0:
+      lx_fail(st, lx, "expected an output path", "")
+   if lx_at(lx, 0) != 58:
+      lx_fail(st, lx, "expected ':'", "")
+   lx_adv(lx, 1)
+   lx_spaces(lx)
+   rname = lx_name(st, lx)
+   rule = lookup_rule(scope, rname)
+   if rule == 0:
+      lx_fail(st, lx, "unknown build rule: ", rname)
+   ins = v_new(st)
+   path_list(st, lx, ins)
+   if lx_at(lx, 0) == 58:
+      lx_fail(st, lx, "unexpected ':'", "")
+   nexp = v_len(ins)
+   if lx_at(lx, 0) == 124 and lx_at(lx, 1) != 124 and lx_at(lx, 1) != 64:
+      lx_adv(lx, 1)
+      path_list(st, lx, ins)
+   nimp = v_len(ins) - nexp
+   if lx_at(lx, 0) == 124 and lx_at(lx, 1) == 124:
+      lx_adv(lx, 2)
+      path_list(st, lx, ins)
+   norder = v_len(ins) - nexp - nimp
+   vals = v_new(st)
+   if lx_at(lx, 0) == 124 and lx_at(lx, 1) == 64:
+      lx_adv(lx, 2)
+      path_list(st, lx, vals)
+   lx_expect_newline(st, lx)
+   edge = n_alloc(st, 192)
+   store64(edge, rule)
+   store64(edge + 112, load64(lx + 24) - 1)
+   store64(edge + 120, load64(lx + 32))
+   escope = scope
+   cyc lx_block_line(st, lx) == 1:
+      key = lx_name(st, lx)
+      v = eval_scope(st, lx_value(st, lx), scope)
+      if escope == scope:
+         escope = scope_edge(st, scope)
+      h_set(st, load64(escope + 8), key, v)
+   store64(edge + 8, escope)
+   opaths = edge_paths(st, lx, outs, escope)
+   ipaths = edge_paths(st, lx, ins, escope)
+   vpaths = edge_paths(st, lx, vals, escope)
+   counts = pack4(st, nexp_out, nexp, nimp, vpaths)
+   return add_edge(st, lx, edge, opaths, ipaths, counts)
+
+fun edge_paths(st, lx, evals, scope):
+   out = v_new(st)
+   i = 0
+   cyc i < v_len(evals):
+      v_push(st, out, eval_path(st, lx, v_at(evals, i), scope))
+      i = i + 1
+   return out
+
+fun pack4(st, a, b, c, d):
+   p = n_alloc(st, 32)
+   store64(p, a)
+   store64(p + 8, b)
+   store64(p + 16, c)
+   store64(p + 24, d)
+   return p
+
+fun add_edge(st, lx, edge, outs, ins, more):
+   nexp_out = load64(more)
+   nexp = load64(more + 8)
+   nimp = load64(more + 16)
+   vals = load64(more + 24)
+   onodes = v_new(st)
+   inodes = v_new(st)
+   store64(edge + 16, onodes)
+   store64(edge + 24, nexp_out)
+   store64(edge + 32, inodes)
+   store64(edge + 40, nexp)
+   store64(edge + 48, nimp)
+   store64(edge + 56, v_len(ins) - nexp - nimp)
+   store64(edge + 64, v_new(st))
+   store64(edge + 88, v_new(st))
+   store64(edge + 104, v_new(st))
+   i = 0
+   cyc i < v_len(outs):
+      nd = node_get(st, v_at(outs, i))
+      if load64(nd + 8) != 0:
+         lx_fail(st, lx, "more than one build statement makes ", load64(nd))
+      store64(nd + 8, edge)
+      v_push(st, onodes, nd)
+      i = i + 1
+   i = 0
+   cyc i < v_len(ins):
+      v_push(st, inodes, node_get(st, v_at(ins, i)))
+      i = i + 1
+   i = 0
+   cyc i < v_len(vals):
+      v_push(st, load64(edge + 64), node_get(st, v_at(vals, i)))
+      i = i + 1
+   if edge_is_phony(st, edge) == 1:
+      phony_self(st, edge)
+   i = 0
+   cyc i < v_len(inodes):
+      node_use(st, v_at(inodes, i), edge)
+      i = i + 1
+   pname = edge_raw(st, edge, "pool")
+   if load8(pname) != 0:
+      pool = h_get(load64(st + 72), pname)
+      if pool == 0:
+         lx_fail(st, lx, "unknown pool: ", pname)
+      store64(edge + 72, pool)
+   deps = edge_raw(st, edge, "deps")
+   if load8(deps) != 0:
+      if n_eq(deps, "gcc") == 0:
+         lx_fail(st, lx, "only deps = gcc is supported, not: ", deps)
+      if edge_flag(st, edge, "depfile") == 0:
+         lx_fail(st, lx, "deps = gcc needs a depfile", "")
+   dd = edge_raw(st, edge, "dyndep")
+   if load8(dd) != 0:
+      dn = node_find(st, canon(st, dd))
+      found = 0
+      i = 0
+      cyc i < v_len(inodes):
+         if v_at(inodes, i) == dn:
+            found = 1
+         i = i + 1
+      if found == 0:
+         lx_fail(st, lx, "the dyndep file must be one of the inputs: ", dd)
+   v_push(st, load64(st + 56), edge)
+   return 0
+
+# CMake writes phony edges that list themselves; Ninja drops that input with a warning
+fun phony_self(st, edge):
+   ins = load64(edge + 32)
+   outs = load64(edge + 16)
+   i = 0
+   cyc i < v_len(ins):
+      hit = 0
+      k = 0
+      cyc k < v_len(outs):
+         if v_at(outs, k) == v_at(ins, i):
+            hit = 1
+         k = k + 1
+      if hit == 1:
+         n_err("proar_ninja: warning: phony target lists itself as an input: ")
+         n_err(load64(v_at(ins, i)))
+         n_err("\n")
+         if i < load64(edge + 40):
+            store64(edge + 40, load64(edge + 40) - 1)
+         else:
+            if i < load64(edge + 40) + load64(edge + 48):
+               store64(edge + 48, load64(edge + 48) - 1)
+            else:
+               store64(edge + 56, load64(edge + 56) - 1)
+         v_drop(ins, i)
+      else:
+         i = i + 1
+   return 0
+
+fun parse_statement(st, lx, scope, word):
+   if n_eq(word, "rule") == 1:
+      return parse_rule(st, lx, scope)
+   if n_eq(word, "build") == 1:
+      lx_spaces(lx)
+      return parse_build(st, lx, scope)
+   if n_eq(word, "pool") == 1:
+      return parse_pool(st, lx, scope)
+   if n_eq(word, "default") == 1:
+      return parse_default(st, lx, scope)
+   if n_eq(word, "include") == 1:
+      return parse_include(st, lx, scope, 0)
+   if n_eq(word, "subninja") == 1:
+      return parse_include(st, lx, scope, 1)
+   v = eval_scope(st, lx_value(st, lx), scope)
+   if scope == load64(st + 40):
+      if h_find(load64(scope + 8), word) == 0:
+         store64(st + 296, load64(st + 296) + 1)
+   h_set(st, load64(scope + 8), word, v)
+   if n_eq(word, "ninja_required_version") == 1:
+      check_version(st, lx, v)
+   return 0
+
+fun parse_file(st, path, scope):
+   depth = load64(st + 272) + 1
+   if depth > 40:
+      n_die("include files are nested too deeply at ", path)
+   store64(st + 272, depth)
+   lx = lx_open(st, path)
+   if lx == 0:
+      n_die_code(2, "cannot open ", path)
+   done = 0
+   cyc done == 0:
+      ind = lx_next_line(st, lx)
+      if ind < 0:
+         done = 1
+      else:
+         if ind > 0:
+            lx_fail(st, lx, "unexpected indentation", "")
+         word = lx_name(st, lx)
+         parse_statement(st, lx, scope, word)
+   lx_close(lx)
+   store64(st + 272, depth - 1)
+   return 0
+
+fun load_manifest(st, path):
+   root = load64(st + 40)
+   phony = n_alloc(st, 16)
+   store64(phony, "phony")
+   store64(phony + 8, h_new(st, 4))
+   h_set(st, load64(root + 16), "phony", phony)
+   store64(st + 248, phony)
+   pool_add(st, "console", 1)
+   parse_file(st, path, root)
+   return 0
+
+# ---------------------------------------------------------------- planning
+
+fun node_stat(st, nd):
+   if load64(nd + 24) != 0:
+      return load64(nd + 24)
+   m = stat_ns(st, load64(nd))
+   if m < 0:
+      store64(nd + 24, 1)
+      return 1
+   store64(nd + 24, 2)
+   store64(nd + 32, m)
+   return 2
+
+fun ready_push(st, edge):
+   store64(edge + 80, 3)
+   v_push(st, load64(st + 168), edge)
+   return 0
+
+fun wait_on(st, producer, edge):
+   v_push(st, load64(producer + 104), edge)
+   return 0
+
+# every producer of edge is planned: queue it or make it wait
+fun plan_finish(st, edge):
+   ins = load64(edge + 32)
+   pend = 0
+   i = 0
+   cyc i < v_len(ins):
+      p = load64(v_at(ins, i) + 8)
+      if p != 0:
+         if load64(p + 80) != 5:
+            pend = pend + 1
+            wait_on(st, p, edge)
+      i = i + 1
+   store64(edge + 96, pend)
+   store64(st + 312, load64(st + 312) + 1)
+   if pend == 0:
+      ready_push(st, edge)
+   else:
+      store64(edge + 80, 2)
+   vals = load64(edge + 64)
+   i = 0
+   cyc i < v_len(vals):
+      v_push(st, load64(st + 280), v_at(vals, i))
+      i = i + 1
+   return 0
+
+fun cycle_error(st, stack, p):
+   n_err("proar_ninja: error: dependency cycle: ")
+   i = 0
+   found = 0
+   cyc i < v_len(stack):
+      e = v_at(stack, i)
+      if e == p:
+         found = 1
+      if found == 1:
+         n_err(edge_name(e))
+         n_err(" -> ")
+      i = i + 1
+   n_err(edge_name(p))
+   n_err("\n")
+   syscall(94, 5)
+   return 0
+
+# plan edge and everything it needs, with an explicit stack
+fun plan_edge(st, edge):
+   if load64(edge + 80) != 0:
+      return 0
+   stack = v_new(st)
+   at = v_new(st)
+   store64(edge + 80, 1)
+   v_push(st, stack, edge)
+   v_push(st, at, 0)
+   cyc v_len(stack) > 0:
+      top = v_len(stack) - 1
+      e = v_at(stack, top)
+      i = v_at(at, top)
+      if i < input_count(e):
+         v_set(at, top, i + 1)
+         nd = v_at(load64(e + 32), i)
+         p = load64(nd + 8)
+         if p == 0:
+            if load64(st + 192) == 1:
+               if node_stat(st, nd) == 1:
+                  missing_source(load64(nd), edge_name(e))
+         else:
+            s = load64(p + 80)
+            if s == 1:
+               cycle_error(st, stack, p)
+            if s == 0:
+               store64(p + 80, 1)
+               v_push(st, stack, p)
+               v_push(st, at, 0)
+      else:
+         store64(stack + 8, top)
+         store64(at + 8, top)
+         plan_finish(st, e)
+   return 0
+
+fun missing_source(path, needer):
+   n_err("proar_ninja: error: '")
+   n_err(path)
+   n_err("', needed by '")
+   n_err(needer)
+   n_err("', missing and no known rule to make it\n")
    syscall(94, 1)
    return 0
 
-# Expand $in, $out, $var, ${var} checking edge shadow vars first, then global vars
-fun expand_vars_v4(dst, tmpl, arena, edge_p, max_len):
-   vtab = arena + 152704
-   vcnt = load64(arena + 283776 + 32)
-   ev_tab = arena + 622592
-   ev_cnt = 0
-   in_p = edge_p + 256
-   out_p = edge_p
-   vname = arena + 284032 + 3840
-   # Load shadow vars linked to this edge (stored at ev_tab, filtered by edge_id)
-   eid = load64(edge_p + 960)
-   ev_total = load64(arena + 283776 + 80)
-   ti = 0
-   di = 0
-   cyc di < max_len:
-      ch = load8(tmpl + ti)
-      if ch == 0:
-         store8(dst + di, 0)
-         return di
-      if ch == 36:
-         nxt = load8(tmpl + ti + 1)
-         if nxt == 36:
-            store8(dst + di, 36)
-            di = di + 1
-            ti = ti + 2
-         else:
-            if nxt == 123:
-               ti = ti + 2
-               vi = 0
-               cyc load8(tmpl + ti) != 0 and load8(tmpl + ti) != 125 and vi < 62:
-                  store8(vname + vi, load8(tmpl + ti))
-                  vi = vi + 1
-                  ti = ti + 1
-               if load8(tmpl + ti) == 125:
-                  ti = ti + 1
-               store8(vname + vi, 0)
-            else:
-               ti = ti + 1
-               vi = 0
-               cyc is_ident_char(load8(tmpl + ti)) == 1 and vi < 62:
-                  store8(vname + vi, load8(tmpl + ti))
-                  vi = vi + 1
-                  ti = ti + 1
-               store8(vname + vi, 0)
-            val_p = 0
-            if vi == 2 and load8(vname) == 105 and load8(vname + 1) == 110:
-               val_p = in_p
-            else:
-               if vi == 3 and load8(vname) == 111 and load8(vname + 1) == 117 and load8(vname + 2) == 116:
-                  val_p = out_p
-               else:
-                  # Check edge shadow table (128 entries x 256 B: +0 edge_id, +8 name[48], +56 val[200])
-                  si2 = 0
-                  cyc si2 < ev_total and val_p == 0:
-                     ep2 = ev_tab + si2 * 256
-                     if load64(ep2) == eid and str_eq(ep2 + 8, vname) == 1:
-                        val_p = ep2 + 56
-                     si2 = si2 + 1
-                  if val_p == 0:
-                     val_p = var_find_in(vtab, vcnt, vname)
-            if val_p != 0:
-               si = 0
-               cyc load8(val_p + si) != 0 and di < max_len:
-                  store8(dst + di, load8(val_p + si))
-                  di = di + 1
-                  si = si + 1
-               if load8(val_p + si) != 0:
-                  too_long("command after $variables are filled in", tmpl)
-      else:
-         store8(dst + di, ch)
-         di = di + 1
-         ti = ti + 1
-   if load8(tmpl + ti) != 0:
-      too_long("command after $variables are filled in", tmpl)
-   store8(dst + max_len, 0)
-   return di
-
-fun lookup_log_hash(out_p, logbuf, rbuf, lbuf, dst_hash):
-   store8(dst_hash, 0)
-   set_log_path(logbuf)
-   fd = syscall(56, 0 - 100, logbuf, 0, 0)
-   if fd < 0:
-      return 0
-   found = 0
-   llen = 0
-   done = 0
-   cyc done == 0:
-      n = syscall(63, fd, rbuf, 4096)
-      if n <= 0:
-         done = 1
-      else:
-         i = 0
-         cyc i < n:
-            ch = load8(rbuf + i)
-            if ch == 10:
-               store8(lbuf + llen, 0)
-               t = 0
-               cyc t < llen and load8(lbuf + t) != 9:
-                  t = t + 1
-               if t < llen:
-                  store8(lbuf + t, 0)
-                  if str_eq(lbuf, out_p) == 1:
-                     copy_cstr(dst_hash, lbuf + t + 1, 16)
-                     found = 1
-               llen = 0
-            else:
-               if ch != 13 and llen < 4094:
-                  store8(lbuf + llen, ch)
-                  llen = llen + 1
-            i = i + 1
-   syscall(57, fd)
-   return found
-
-fun append_log_hash(out_p, hex_h, logbuf):
-   set_log_path(logbuf)
-   fd = syscall(56, 0 - 100, logbuf, 1089, 420)
-   if fd < 0:
-      return 0
-   syscall(64, fd, out_p, c_strlen(out_p))
-   store8(logbuf + 32, 9)
-   syscall(64, fd, logbuf + 32, 1)
-   syscall(64, fd, hex_h, c_strlen(hex_h))
-   store8(logbuf + 32, 10)
-   syscall(64, fd, logbuf + 32, 1)
-   syscall(57, fd)
-   return 0
-
-fun recompact_log(arena):
-   logbuf = arena + 284032 + 3584
-   tmpbuf = arena + 284032 + 7936
-   rbuf = arena + 292224
-   lbuf = arena + 296320
-   # Dedup table in rec_bufs space (256 entries x 128 B = 32768 B: key[96], hash[32])
-   dtab = arena + 300416
-   dcnt = 0
-   set_log_path(logbuf)
-   fd = syscall(56, 0 - 100, logbuf, 0, 0)
-   if fd < 0:
-      say("proar_ninja: no log to recompact")
-      return 0
-   llen = 0
-   done = 0
-   cyc done == 0:
-      n = syscall(63, fd, rbuf, 4096)
-      if n <= 0:
-         done = 1
-      else:
-         i = 0
-         cyc i < n:
-            ch = load8(rbuf + i)
-            if ch == 10:
-               store8(lbuf + llen, 0)
-               t = 0
-               cyc t < llen and load8(lbuf + t) != 9:
-                  t = t + 1
-               if t < llen:
-                  store8(lbuf + t, 0)
-                  found_idx = 0 - 1
-                  j = 0
-                  cyc j < dcnt:
-                     if str_eq(dtab + j * 128, lbuf) == 1:
-                        found_idx = j
-                     j = j + 1
-                  if found_idx >= 0:
-                     copy_cstr(dtab + found_idx * 128 + 96, lbuf + t + 1, 30)
-                  else:
-                     if dcnt < 256:
-                        copy_cstr(dtab + dcnt * 128, lbuf, 94)
-                        copy_cstr(dtab + dcnt * 128 + 96, lbuf + t + 1, 30)
-                        dcnt = dcnt + 1
-               llen = 0
-            else:
-               if ch != 13 and llen < 4094:
-                  store8(lbuf + llen, ch)
-                  llen = llen + 1
-            i = i + 1
-   syscall(57, fd)
-   set_log_tmp(tmpbuf)
-   wfd = syscall(56, 0 - 100, tmpbuf, 577, 420)
-   if wfd < 0:
-      say("proar_ninja: recompact write failed")
-      return 2
-   k = 0
-   cyc k < dcnt:
-      kp = dtab + k * 128
-      syscall(64, wfd, kp, c_strlen(kp))
-      store8(logbuf + 32, 9)
-      syscall(64, wfd, logbuf + 32, 1)
-      hp = kp + 96
-      syscall(64, wfd, hp, c_strlen(hp))
-      store8(logbuf + 32, 10)
-      syscall(64, wfd, logbuf + 32, 1)
-      k = k + 1
-   syscall(57, wfd)
-   syscall(276, 0 - 100, tmpbuf, 0 - 100, logbuf, 0)
-   say("PROAR_NINJA RECOMPACT OK")
-   syscall(64, 1, "entries=", 8)
-   print_u64(arena + 21120, dcnt)
-   say("")
-   return 0
-
-fun scan_depfile_max_mtime(dep_p, rbuf, tok_p, statbuf):
-   fd = syscall(56, 0 - 100, dep_p, 0, 0)
-   if fd < 0:
-      return 0 - 1
-   max_mt = 0 - 1
-   past_colon = 0
-   tlen = 0
-   esc = 0
-   done = 0
-   cyc done == 0:
-      n = syscall(63, fd, rbuf, 4096)
-      if n <= 0:
-         done = 1
-      else:
-         i = 0
-         cyc i < n:
-            ch = load8(rbuf + i)
-            if past_colon == 0:
-               if ch == 58:
-                  past_colon = 1
-            else:
-               if esc == 1:
-                  esc = 0
-                  if ch != 10 and ch != 13 and tlen < 510:
-                     store8(tok_p + tlen, ch)
-                     tlen = tlen + 1
-               else:
-                  if ch == 92:
-                     esc = 1
-                  else:
-                     if ch == 32 or ch == 9 or ch == 10 or ch == 13:
-                        if tlen > 0:
-                           store8(tok_p + tlen, 0)
-                           mt = file_mtime_sec(tok_p, statbuf)
-                           if mt > max_mt:
-                              max_mt = mt
-                           tlen = 0
-                     else:
-                        if tlen < 510:
-                           store8(tok_p + tlen, ch)
-                           tlen = tlen + 1
-            i = i + 1
-   if tlen > 0:
-      store8(tok_p + tlen, 0)
-      mt = file_mtime_sec(tok_p, statbuf)
-      if mt > max_mt:
-         max_mt = mt
-   syscall(57, fd)
-   return max_mt
-
-fun write_text_file(path, text):
-   fd = syscall(56, 0 - 100, path, 577, 420)
-   if fd < 0:
-      return 0 - 1
-   syscall(64, fd, text, c_strlen(text))
-   syscall(57, fd)
-   return 0
-
-fun parse_ver_pair(p, out_pair):
-   maj = 0
-   minv = 0
+# plan the producers of validation targets found while planning
+fun plan_validations(st):
+   q = load64(st + 280)
    i = 0
-   d1 = 0
-   cyc d1 == 0:
-      c = load8(p + i)
-      if c < 48 or c > 57:
-         d1 = 1
+   cyc i < v_len(q):
+      nd = v_at(q, i)
+      p = load64(nd + 8)
+      if p == 0:
+         if load64(st + 192) == 1:
+            if node_stat(st, nd) == 1:
+               missing_source(load64(nd), "a validation")
       else:
-         maj = maj * 10 + (c - 48)
-         i = i + 1
-   if load8(p + i) == 46:
+         plan_edge(st, p)
       i = i + 1
-      d2 = 0
-      cyc d2 == 0:
-         c = load8(p + i)
-         if c < 48 or c > 57:
-            d2 = 1
-         else:
-            minv = minv * 10 + (c - 48)
-            i = i + 1
-   store64(out_pair, maj)
-   store64(out_pair + 8, minv)
    return 0
 
-fun edit_distance(s1, s2, rowbuf, max_row):
-   m = c_strlen(s1)
-   n = c_strlen(s2)
-   if n > max_row:
-      return 0 - 1
-   if m == 0:
-      return n
-   if n == 0:
-      return m
+# ---------------------------------------------------------------- dependency files
+
+fun add_found(st, edge, path):
+   nd = node_get(st, canon(st, path))
+   v_push(st, load64(edge + 88), nd)
+   return nd
+
+# Makefile-style "targets: deps" as compilers write it
+fun parse_depfile(st, edge, path):
+   info = n_alloc(st, 16)
+   buf = read_file(path, info)
+   if buf == 0:
+      return 1
+   n = load64(info)
+   words = v_new(st)
+   word = sb_new(st)
+   colon = 0
    i = 0
    cyc i <= n:
-      store64(rowbuf + i * 8, i)
-      i = i + 1
-   y = 1
-   cyc y <= m:
-      prev_diag = load64(rowbuf)
-      store64(rowbuf, y)
-      c1 = load8(s1 + y - 1)
-      x = 1
-      cyc x <= n:
-         old_top = load64(rowbuf + x * 8)
-         cost = 1
-         if c1 == load8(s2 + x - 1):
-            cost = 0
-         sub_c = prev_diag + cost
-         del_c = old_top + 1
-         ins_c = load64(rowbuf + (x - 1) * 8) + 1
-         best = sub_c
-         if del_c < best:
-            best = del_c
-         if ins_c < best:
-            best = ins_c
-         store64(rowbuf + x * 8, best)
-         prev_diag = old_top
-         x = x + 1
-      y = y + 1
-   return load64(rowbuf + n * 8)
-
-fun emit_hex_nib(buf, v):
-   if v < 10:
-      store8(buf, 48 + v)
-   else:
-      store8(buf, 87 + v)
-   return 0
-
-fun print_json_escaped(s, tmp):
-   i = 0
-   cyc 1 == 1:
-      ch = load8(s + i)
-      if ch == 0:
-         return 0
-      if ch == 34:
-         store8(tmp, 92)
-         store8(tmp + 1, 34)
-         syscall(64, 1, tmp, 2)
-      else:
-         if ch == 92:
-            store8(tmp, 92)
-            store8(tmp + 1, 92)
-            syscall(64, 1, tmp, 2)
-         else:
-            if ch == 10:
-               store8(tmp, 92)
-               store8(tmp + 1, 110)
-               syscall(64, 1, tmp, 2)
-            else:
-               if ch == 13:
-                  store8(tmp, 92)
-                  store8(tmp + 1, 114)
-                  syscall(64, 1, tmp, 2)
-               else:
-                  if ch == 9:
-                     store8(tmp, 92)
-                     store8(tmp + 1, 116)
-                     syscall(64, 1, tmp, 2)
-                  else:
-                     if ch < 32:
-                        store8(tmp, 92)
-                        store8(tmp + 1, 117)
-                        store8(tmp + 2, 48)
-                        store8(tmp + 3, 48)
-                        emit_hex_nib(tmp + 4, ch / 16)
-                        emit_hex_nib(tmp + 5, ch - (ch / 16) * 16)
-                        syscall(64, 1, tmp, 6)
-                     else:
-                        store8(tmp, ch)
-                        syscall(64, 1, tmp, 1)
-      i = i + 1
-   return 0
-
-# Edge table (256 entries x 1024 B at arena + 1048576):
-#   +0   out_first[256]
-#   +256 in_all[384]
-#   +640 dep_all[256] (implicit + order-only space-separated)
-#   +896 rule_name[32]
-#   +928 ord_start_flag (8)
-#   +936 rsp_flag (8)
-#   +944 indeg (8)
-#   +952 done (8)
-#   +960 edge_id (8)
-#   +968 dyndep_present (8)
-#   +976 out_all_idx (8)
-fun parse_manifest_line(lbuf, llen, arena):
-   state = arena + 283776
-   rtab = arena + 21632
-   vtab = arena + 152704
-   ptab = arena + 333184
-   etab = arena + 1048576
-   ev_tab = arena + 622592
-   work = arena + 284032
-   cur_rule = load64(state + 0)
-   rcnt = load64(state + 8)
-   cur_pool = load64(state + 56)
-   cur_edge = load64(state + 72)
-   ecnt = load64(state + 88)
-   if llen == 0 or load8(lbuf) == 35:
-      return 0
-   if starts_with(lbuf, llen, "rule ", 5) == 1:
-      if rcnt < 256:
-         rp = rtab + rcnt * 512
-         copy_cstr(rp, lbuf + 5, 30)
-         store8(rp + 32, 0)
-         store8(rp + 352, 0)
-         store8(rp + 416, 0)
-         store64(rp + 464, 0)
-         store8(rp + 472, 0)
-         store64(state + 0, rcnt)
-         store64(state + 8, rcnt + 1)
-         store64(state + 56, 0 - 1)
-         store64(state + 72, 0 - 1)
-      return 0
-   if starts_with(lbuf, llen, "pool ", 5) == 1:
-      pool_set(ptab, state, lbuf + 5, 1)
-      store64(state + 56, load64(state + 64) - 1)
-      store64(state + 0, 0 - 1)
-      store64(state + 72, 0 - 1)
-      return 0
-   if load8(lbuf) == 32:
-      p = 0
-      cyc p < llen and load8(lbuf + p) == 32:
-         p = p + 1
-      # Pool indented property
-      if cur_pool >= 0 and cur_pool < 64:
-         if starts_with(lbuf + p, llen - p, "depth = ", 8) == 1:
-            store64(ptab + cur_pool * 64 + 32, parse_u64_str(lbuf + p + 8))
-            return 0
-      # Edge-local variable shadowing
-      if cur_edge >= 0 and cur_edge < 2048:
-         eq = p
-         cyc eq < llen and load8(lbuf + eq) != 61:
-            eq = eq + 1
-         if eq > p and eq < llen:
-            ni = eq
-            cyc ni > p and load8(lbuf + ni - 1) == 32:
-               ni = ni - 1
-            vname = work + 3840
-            i = 0
-            cyc i < ni - p and i < 46:
-               store8(vname + i, load8(lbuf + p + i))
-               i = i + 1
-            store8(vname + i, 0)
-            vp = eq + 1
-            cyc vp < llen and load8(lbuf + vp) == 32:
-               vp = vp + 1
-            if str_eq(vname, "cfg") == 1:
-               copy_cstr(arena + 3232256 + cur_edge * 128, lbuf + vp, 126)
-               return 0
-            ev_cnt = load64(state + 80)
-            if ev_cnt < 128:
-               evp = ev_tab + ev_cnt * 256
-               store64(evp, cur_edge)
-               if c_strlen(lbuf + vp) > 198:
-                  too_long("variable on a build edge (198 bytes)", lbuf)
-               copy_cstr(evp + 8, vname, 46)
-               copy_cstr(evp + 56, lbuf + vp, 198)
-               store64(state + 80, ev_cnt + 1)
-            if str_eq(vname, "dyndep") == 1:
-               store64(etab + cur_edge * 1024 + 968, 1)
-            return 0
-      # Rule indented property
-      if cur_rule >= 0 and cur_rule < 256:
-         rp = rtab + cur_rule * 512
-         if starts_with(lbuf + p, llen - p, "command = ", 10) == 1:
-            if c_strlen(lbuf + p + 10) > 318:
-               too_long("rule command (318 bytes)", lbuf + p)
-            copy_cstr(rp + 32, lbuf + p + 10, 318)
-            return 0
-         if starts_with(lbuf + p, llen - p, "depfile = ", 10) == 1:
-            copy_cstr(rp + 352, lbuf + p + 10, 62)
-            return 0
-         if starts_with(lbuf + p, llen - p, "rspfile = ", 10) == 1:
-            copy_cstr(rp + 416, lbuf + p + 10, 46)
-            return 0
-         if starts_with(lbuf + p, llen - p, "rspfile_content = ", 18) == 1:
-            if c_strlen(lbuf + p + 18) > 254:
-               too_long("rspfile_content (254 bytes)", lbuf + p)
-            copy_cstr(arena + 3166208 + cur_rule * 256, lbuf + p + 18, 254)
-            return 0
-         if starts_with(lbuf + p, llen - p, "restat = ", 9) == 1:
-            store64(rp + 464, parse_u64_str(lbuf + p + 9))
-            return 0
-         if starts_with(lbuf + p, llen - p, "pool = ", 7) == 1:
-            copy_cstr(rp + 472, lbuf + p + 7, 30)
-            return 0
-      return 0
-   if starts_with(lbuf, llen, "default ", 8) == 1:
-      store64(state + 40, load64(state + 40) + 1)
-      return 0
-   if starts_with(lbuf, llen, "include ", 8) == 1:
-      copy_cstr(work + 7424, lbuf + 8, 510)
-      return 99
-   if starts_with(lbuf, llen, "subninja ", 9) == 1:
-      copy_cstr(work + 7424, lbuf + 9, 510)
-      return 99
-   if starts_with(lbuf, llen, "build ", 6) == 1:
-      store64(state + 0, 0 - 1)
-      store64(state + 56, 0 - 1)
-      if ecnt >= 2048:
-         say("proar_ninja: edge limit reached")
-         return 6
-      ep = etab + ecnt * 1024
-      store64(ep + 928, 0)
-      store64(ep + 936, 0)
-      store64(ep + 944, 0)
-      store64(ep + 952, 0)
-      store64(ep + 960, ecnt)
-      store64(ep + 968, 0)
-      store8(arena + 3232256 + ecnt * 128, 0)
-      p = 6
-      cyc p < llen and load8(lbuf + p) == 32:
-         p = p + 1
-      oi = 0
-      cyc p < llen and load8(lbuf + p) != 58 and load8(lbuf + p) != 32 and oi < 254:
-         store8(ep + oi, load8(lbuf + p))
-         oi = oi + 1
-         p = p + 1
-      store8(ep + oi, 0)
-      if oi >= 254:
-         too_long("output name", ep)
-      cyc p < llen and load8(lbuf + p) != 58:
-         p = p + 1
-      cyc p < llen and (load8(lbuf + p) == 32 or load8(lbuf + p) == 58):
-         p = p + 1
-      ri = 0
-      cyc p < llen and load8(lbuf + p) != 32 and ri < 31:
-         store8(ep + 896 + ri, load8(lbuf + p))
-         ri = ri + 1
-         p = p + 1
-      store8(ep + 896 + ri, 0)
-      if p < llen and load8(lbuf + p) != 32:
-         too_long("rule name", lbuf)
-      # Parse explicit inputs (in_all) & implicit/order-only deps (dep_all)
-      mode = 0
-      ii = 0
-      di = 0
-      cyc p < llen:
-         cyc p < llen and load8(lbuf + p) == 32:
-            p = p + 1
-         if p < llen:
-            if load8(lbuf + p) == 124:
-               if p + 1 < llen and load8(lbuf + p + 1) == 124:
-                  mode = 2
-                  p = p + 2
-               else:
-                  mode = 1
-                  p = p + 1
-            else:
-               if mode == 0:
-                  if ii > 0 and ii < 382:
-                     store8(ep + 256 + ii, 32)
-                     ii = ii + 1
-                  cyc p < llen and load8(lbuf + p) != 32 and load8(lbuf + p) != 124 and ii < 382:
-                     store8(ep + 256 + ii, load8(lbuf + p))
-                     ii = ii + 1
-                     p = p + 1
-                  if p < llen and load8(lbuf + p) != 32 and load8(lbuf + p) != 124:
-                     too_long("input list (382 bytes)", lbuf)
-               else:
-                  if di > 0 and di < 254:
-                     store8(ep + 640 + di, 32)
-                     di = di + 1
-                  cyc p < llen and load8(lbuf + p) != 32 and load8(lbuf + p) != 124 and di < 254:
-                     store8(ep + 640 + di, load8(lbuf + p))
-                     di = di + 1
-                     p = p + 1
-                  if p < llen and load8(lbuf + p) != 32 and load8(lbuf + p) != 124:
-                     too_long("dependency list (254 bytes)", lbuf)
-      store8(ep + 256 + ii, 0)
-      store8(ep + 640 + di, 0)
-      store64(state + 72, ecnt)
-      store64(state + 88, ecnt + 1)
-      return 0
-   # Top-level global variable
-   eq = 0
-   cyc eq < llen and load8(lbuf + eq) != 61:
-      eq = eq + 1
-   if eq > 0 and eq < llen:
-      ni = eq
-      cyc ni > 0 and load8(lbuf + ni - 1) == 32:
-         ni = ni - 1
-      if ni > 0 and ni < 62 and is_ident_char(load8(lbuf)) == 1:
-         vname = work + 3840
-         i = 0
-         cyc i < ni:
-            store8(vname + i, load8(lbuf + i))
+      c = 10
+      if i < n:
+         c = load8(buf + i)
+      d = 0
+      if i + 1 < n:
+         d = load8(buf + i + 1)
+      kind = 0
+      if c == 32 or c == 9 or c == 13:
+         kind = 1
+      if c == 10:
+         kind = 2
+      if c == 92:
+         if d == 10:
+            kind = 1
             i = i + 1
-         store8(vname + ni, 0)
-         vp = eq + 1
-         cyc vp < llen and load8(lbuf + vp) == 32:
-            vp = vp + 1
-         var_set_in(vtab, state + 32, 256, vname, lbuf + vp)
-   return 0
-
-fun load_manifest_all(path, arena):
-   state = arena + 283776
-   work = arena + 284032
-   fstack = arena + 337280
-   store64(state + 0, 0 - 1)
-   store64(state + 8, 0)
-   store64(state + 16, 0)
-   store64(state + 24, 0)
-   store64(state + 32, 0)
-   store64(state + 40, 0)
-   store64(state + 48, 0)
-   store64(state + 56, 0 - 1)
-   store64(state + 64, 0)
-   store64(state + 72, 0 - 1)
-   store64(state + 80, 0)
-   store64(state + 88, 0)
-   fd0 = syscall(56, 0 - 100, path, 0, 0)
-   if fd0 < 0:
-      say("proar_ninja: open failed")
-      return 2
-   depth = 0
-   store64(fstack + 0, fd0)
-   store64(fstack + 8, 0)
-   store64(fstack + 16, 0)
-   store64(fstack + 24, 0)
-   cyc depth >= 0:
-      fp = fstack + depth * 64
-      fd = load64(fp + 0)
-      llen = load64(fp + 8)
-      pos = load64(fp + 16)
-      n = load64(fp + 24)
-      rbuf = arena + 300416 + depth * 8192
-      lbuf = rbuf + 4096
-      if pos >= n:
-         n = syscall(63, fd, rbuf, 4096)
-         pos = 0
-         store64(fp + 16, 0)
-         store64(fp + 24, n)
-      if n <= 0:
-         if llen > 0:
-            store8(lbuf + llen, 0)
-            store64(fp + 8, 0)
-            rc = parse_manifest_line(lbuf, llen, arena)
-            if rc == 99 and depth < 3:
-               nfd = syscall(56, 0 - 100, work + 7424, 0, 0)
-               if nfd < 0:
-                  syscall(57, fd)
-                  say("proar_ninja: open failed")
-                  return 2
-               depth = depth + 1
-               nfp = fstack + depth * 64
-               store64(nfp + 0, nfd)
-               store64(nfp + 8, 0)
-               store64(nfp + 16, 0)
-               store64(nfp + 24, 0)
-            else:
-               if rc != 0 and rc != 99:
-                  syscall(57, fd)
-                  return rc
-               syscall(57, fd)
-               depth = depth - 1
          else:
-            syscall(57, fd)
-            depth = depth - 1
-      else:
-         pushed = 0
-         cyc pos < n and pushed == 0:
-            ch = load8(rbuf + pos)
-            pos = pos + 1
-            if ch == 10:
-               store8(lbuf + llen, 0)
-               store64(fp + 8, 0)
-               store64(fp + 16, pos)
-               rc = parse_manifest_line(lbuf, llen, arena)
-               llen = 0
-               if rc == 99 and depth < 3:
-                  nfd = syscall(56, 0 - 100, work + 7424, 0, 0)
-                  if nfd < 0:
-                     syscall(57, fd)
-                     say("proar_ninja: open failed")
-                     return 2
-                  depth = depth + 1
-                  nfp = fstack + depth * 64
-                  store64(nfp + 0, nfd)
-                  store64(nfp + 8, 0)
-                  store64(nfp + 16, 0)
-                  store64(nfp + 24, 0)
-                  pushed = 1
-               else:
-                  if rc != 0 and rc != 99:
-                     syscall(57, fd)
-                     return rc
+            if d == 13:
+               kind = 1
+               i = i + 2
             else:
-               if ch != 13:
-                  if llen >= 4094:
-                     store8(lbuf + llen, 0)
-                     too_long("build file line", lbuf)
-                  store8(lbuf + llen, ch)
-                  llen = llen + 1
-         if pushed == 0:
-            store64(fp + 8, llen)
-            store64(fp + 16, pos)
+               if d == 32 or d == 35 or d == 92:
+                  sb_byte(st, word, d)
+                  i = i + 1
+                  kind = 3
+      if c == 36 and d == 36:
+         i = i + 1
+      if c == 58:
+         if d == 32 or d == 9 or d == 10 or d == 13 or d == 0 or d == 92:
+            kind = 4
+      if kind == 0:
+         sb_byte(st, word, c)
+      if kind == 1 or kind == 2 or kind == 4:
+         if sb_len(word) > 0:
+            v_push(st, words, sb_cstr(word))
+            word = sb_new(st)
+      if kind == 4:
+         if colon == 1:
+            n_die("two ':' in one dependency rule: ", path)
+         colon = 1
+         store64(words + 8, 0)
+      if kind == 2:
+         if colon == 0 and v_len(words) > 0:
+            n_die("dependency file has no ':': ", path)
+         k = 0
+         cyc k < v_len(words):
+            add_found(st, edge, v_at(words, k))
+            k = k + 1
+         store64(words + 8, 0)
+         colon = 0
+      i = i + 1
+   syscall(215, buf, load64(info + 8))
    return 0
 
-# Helper: does space-separated list contain target token?
-fun list_has_tok(list_p, tok, tmp):
-   i = 0
-   cyc 1 == 1:
-      cyc load8(list_p + i) == 32:
-         i = i + 1
-      if load8(list_p + i) == 0:
-         return 0
-      ti = 0
-      cyc load8(list_p + i) != 0 and load8(list_p + i) != 32 and ti < 254:
-         store8(tmp + ti, load8(list_p + i))
-         ti = ti + 1
-         i = i + 1
-      store8(tmp + ti, 0)
-      if str_eq(tmp, tok) == 1:
-         return 1
-   return 0
-
-# Iterative Kahn topological sort over all parsed build edges (zero recursion)
-# Order output written to arena + 3145728 (256 * 8 B)
-fun topo_sort_dag(arena):
-   state = arena + 283776
-   etab = arena + 1048576
-   order = arena + 3145728
-   hc_var = var_find_in(arena + 152704, load64(state + 32), "hcache")
-   store64(arena + 3232000 + 32, 0)
-   if hc_var != 0:
-      hcache_open_mmap(arena, hc_var)
-   tmp = arena + 284032 + 3840
-   ecnt = load64(state + 88)
-   i = 0
-   cyc i < ecnt:
-      store64(etab + i * 1024 + 944, 0)
-      store64(etab + i * 1024 + 952, 0)
-      i = i + 1
-   # Build exact 4096-bit out_bloom (arena+3494400) & in_bloom (arena+3494912)
-   # Zero false negatives: turns 978+ independent edges from O(N^2) into O(N).
-   out_bl = arena + 3494400
-   in_bl = arena + 3494912
-   bi = 0
-   cyc bi < 512:
-      store8(out_bl + bi, 0)
-      store8(in_bl + bi, 0)
-      bi = bi + 1
-   i = 0
-   cyc i < ecnt:
-      ei = etab + i * 1024
-      bh = fnv1a_32(ei) & 4095
-      store8(out_bl + (bh >> 3), load8(out_bl + (bh >> 3)) | (1 << (bh & 7)))
-      li = 0
-      cyc li < 2:
-         lp = ei + 256
-         if li == 1:
-            lp = ei + 640
-         pos = 0
-         cyc load8(lp + pos) != 0:
-            cyc load8(lp + pos) == 32:
-               pos = pos + 1
-            if load8(lp + pos) != 0:
-               ti = 0
-               cyc load8(lp + pos) != 0 and load8(lp + pos) != 32 and ti < 510:
-                  store8(tmp + ti, load8(lp + pos))
-                  ti = ti + 1
-                  pos = pos + 1
-               store8(tmp + ti, 0)
-               ih = fnv1a_32(tmp) & 4095
-               store8(in_bl + (ih >> 3), load8(in_bl + (ih >> 3)) | (1 << (ih & 7)))
-         li = li + 1
-      i = i + 1
-   # Compute in-degree for each edge i (skip j-scan if no input/dep hash hits out_bloom)
-   i = 0
-   cyc i < ecnt:
-      ei = etab + i * 1024
-      deg = 0
-      any_hit = 0
-      li = 0
-      cyc li < 2 and any_hit == 0:
-         lp = ei + 256
-         if li == 1:
-            lp = ei + 640
-         pos = 0
-         cyc load8(lp + pos) != 0 and any_hit == 0:
-            cyc load8(lp + pos) == 32:
-               pos = pos + 1
-            if load8(lp + pos) != 0:
-               ti = 0
-               cyc load8(lp + pos) != 0 and load8(lp + pos) != 32 and ti < 510:
-                  store8(tmp + ti, load8(lp + pos))
-                  ti = ti + 1
-                  pos = pos + 1
-               store8(tmp + ti, 0)
-               ih = fnv1a_32(tmp) & 4095
-               if (load8(out_bl + (ih >> 3)) & (1 << (ih & 7))) != 0:
-                  any_hit = 1
-         li = li + 1
-      if any_hit == 1:
-         j = 0
-         cyc j < ecnt:
-            if j != i:
-               ej = etab + j * 1024
-               if list_has_tok(ei + 256, ej, tmp) == 1 or list_has_tok(ei + 640, ej, tmp) == 1:
-                  deg = deg + 1
-            j = j + 1
-      store64(ei + 944, deg)
-      i = i + 1
-   # Iteratively pop ready (indeg == 0, done == 0) nodes (skip k-scan if out hash not in in_bloom)
-   out_n = 0
-   progress = 1
-   cyc out_n < ecnt and progress == 1:
-      progress = 0
-      i = 0
-      cyc i < ecnt:
-         ei = etab + i * 1024
-         if load64(ei + 952) == 0 and load64(ei + 944) == 0:
-            store64(ei + 952, 1)
-            store64(order + out_n * 8, i)
-            out_n = out_n + 1
-            progress = 1
-            oh = fnv1a_32(ei) & 4095
-            if (load8(in_bl + (oh >> 3)) & (1 << (oh & 7))) != 0:
-               k = 0
-               cyc k < ecnt:
-                  ek = etab + k * 1024
-                  if load64(ek + 952) == 0:
-                     if list_has_tok(ek + 256, ei, tmp) == 1 or list_has_tok(ek + 640, ei, tmp) == 1:
-                        store64(ek + 944, load64(ek + 944) - 1)
-                  k = k + 1
-         i = i + 1
-   if out_n < ecnt:
-      say("proar_ninja: dependency cycle detected")
-      return 0 - 1
-   return out_n
-
-# Streaming dyndep file loader (reuses df_rbuf/df_lbuf, zero heap)
-fun apply_dyndep_file(arena, eidx):
-   state = arena + 283776
-   etab = arena + 1048576
-   ev_tab = arena + 622592
-   work = arena + 284032
-   rbuf = arena + 292224
-   lbuf = arena + 296320
-   tmp = work + 3840
-   ep = etab + eidx * 1024
-   ev_cnt = load64(state + 80)
-   dd_path = 0
-   ei = 0
-   cyc ei < ev_cnt and dd_path == 0:
-      evp = ev_tab + ei * 256
-      if load64(evp) == eidx and str_eq(evp + 8, "dyndep") == 1:
-         dd_path = evp + 56
-      ei = ei + 1
-   if dd_path == 0:
+# the dyndep file adds inputs and outputs that were not known when the manifest was written
+fun load_dyndep(st, nd):
+   if load64(nd + 56) == 1:
       return 0
-   fd = syscall(56, 0 - 100, dd_path, 0, 0)
+   store64(nd + 56, 1)
+   path = load64(nd)
+   lx = lx_open(st, path)
+   if lx == 0:
+      n_die("cannot open dyndep file ", path)
+   root = load64(st + 40)
+   if lx_next_line(st, lx) != 0:
+      lx_fail(st, lx, "expected 'ninja_dyndep_version = 1'", "")
+   word = lx_name(st, lx)
+   if n_eq(word, "ninja_dyndep_version") == 0:
+      lx_fail(st, lx, "expected 'ninja_dyndep_version = 1'", "")
+   v = eval_scope(st, lx_value(st, lx), root)
+   if n_eq(v, "1") == 0 and n_eq(v, "1.0") == 0:
+      lx_fail(st, lx, "unsupported dyndep version ", v)
+   done = 0
+   cyc done == 0:
+      ind = lx_next_line(st, lx)
+      if ind < 0:
+         done = 1
+      else:
+         if ind > 0:
+            lx_fail(st, lx, "unexpected indentation", "")
+         word = lx_name(st, lx)
+         if n_eq(word, "build") == 0:
+            lx_fail(st, lx, "only build statements are allowed here", "")
+         lx_spaces(lx)
+         dyndep_build(st, lx, nd)
+   lx_close(lx)
+   return 0
+
+fun dyndep_build(st, lx, ddnode):
+   root = load64(st + 40)
+   outs = v_new(st)
+   path_list(st, lx, outs)
+   if v_len(outs) != 1:
+      lx_fail(st, lx, "a dyndep build statement names exactly one output", "")
+   more = v_new(st)
+   if lx_at(lx, 0) == 124 and lx_at(lx, 1) != 124 and lx_at(lx, 1) != 64:
+      lx_adv(lx, 1)
+      path_list(st, lx, more)
+   if lx_at(lx, 0) != 58:
+      lx_fail(st, lx, "expected ':'", "")
+   lx_adv(lx, 1)
+   lx_spaces(lx)
+   rname = lx_name(st, lx)
+   if n_eq(rname, "dyndep") == 0:
+      lx_fail(st, lx, "the rule here must be 'dyndep'", "")
+   ins = v_new(st)
+   lx_spaces(lx)
+   if lx_at(lx, 0) == 124 and lx_at(lx, 1) != 124:
+      lx_adv(lx, 1)
+      path_list(st, lx, ins)
+   lx_expect_newline(st, lx)
+   restat = 0
+   cyc lx_block_line(st, lx) == 1:
+      key = lx_name(st, lx)
+      if n_eq(key, "restat") == 0:
+         lx_fail(st, lx, "only 'restat' is allowed here", "")
+      v = eval_scope(st, lx_value(st, lx), root)
+      if load8(v) != 0:
+         restat = 1
+   out = eval_path(st, lx, v_at(outs, 0), root)
+   on = node_find(st, out)
+   e = 0
+   if on != 0:
+      e = load64(on + 8)
+   if e == 0:
+      lx_fail(st, lx, "no build statement makes ", out)
+   want = edge_raw(st, e, "dyndep")
+   if load8(want) == 0:
+      lx_fail(st, lx, "this output does not use a dyndep file: ", out)
+   if n_eq(canon(st, want), load64(ddnode)) == 0:
+      lx_fail(st, lx, "this output uses another dyndep file: ", out)
+   store64(e + 168, load64(e + 168) | 2)
+   i = 0
+   cyc i < v_len(ins):
+      nd = add_found(st, e, eval_path(st, lx, v_at(ins, i), root))
+      if load64(nd + 8) == 0:
+         if node_stat(st, nd) == 1:
+            missing_source(load64(nd), out)
+      i = i + 1
+   i = 0
+   cyc i < v_len(more):
+      nd = node_get(st, eval_path(st, lx, v_at(more, i), root))
+      if load64(nd + 8) != 0:
+         lx_fail(st, lx, "more than one build statement makes ", load64(nd))
+      store64(nd + 8, e)
+      store64(nd + 24, 0)
+      v_push(st, load64(e + 16), nd)
+      i = i + 1
+   if restat == 1:
+      if load64(load64(e + 8) + 16) != 0:
+         store64(e + 8, scope_edge(st, load64(e + 8)))
+      h_set(st, load64(load64(e + 8) + 8), "restat", "1")
+   return 0
+
+# discovered inputs of an edge, read once; 1 if it now has to wait for some of them
+fun load_deps(st, edge):
+   if load64(edge + 128) == 1:
+      return 0
+   store64(edge + 128, 1)
+   dd = edge_raw(st, edge, "dyndep")
+   if load8(dd) != 0:
+      load_dyndep(st, node_get(st, canon(st, dd)))
+      if (load64(edge + 168) & 2) == 0:
+         n_die("the dyndep file does not mention ", edge_name(edge))
+   df = edge_raw(st, edge, "depfile")
+   if load8(df) != 0:
+      if parse_depfile(st, edge, df) != 0:
+         store64(edge + 168, load64(edge + 168) | 1)
+   found = load64(edge + 88)
+   pend = 0
+   i = 0
+   cyc i < v_len(found):
+      p = load64(v_at(found, i) + 8)
+      if p != 0:
+         if p != edge:
+            if load64(p + 80) == 0:
+               plan_edge(st, p)
+               plan_validations(st)
+            if load64(p + 80) != 5:
+               pend = pend + 1
+               wait_on(st, p, edge)
+      i = i + 1
+   if pend == 0:
+      return 0
+   store64(edge + 96, pend)
+   store64(edge + 80, 2)
+   return 1
+
+# ---------------------------------------------------------------- the log
+# one line per output: hash a, hash b, mtime, path (tab separated)
+
+fun log_header():
+   return "# proar_ninja log v2\n"
+
+fun log_line(st, path, a, b, m):
+   sb = sb_new(st)
+   sb_str(st, sb, n_dec(st, a))
+   sb_byte(st, sb, 9)
+   sb_str(st, sb, n_dec(st, b))
+   sb_byte(st, sb, 9)
+   sb_str(st, sb, n_dec(st, m))
+   sb_byte(st, sb, 9)
+   sb_str(st, sb, path)
+   sb_byte(st, sb, 10)
+   return sb
+
+fun log_entry(st, path, a, b, m):
+   e = n_alloc(st, 32)
+   store64(e, a)
+   store64(e + 8, b)
+   store64(e + 16, m)
+   store64(e + 24, path)
+   h_set(st, load64(st + 80), path, e)
+   return 0
+
+# returns the field after the next tab, or 0
+fun next_field(p):
+   cyc load8(p) != 0:
+      if load8(p) == 9:
+         return p + 1
+      p = p + 1
+   return 0
+
+fun log_load_line(st, line):
+   f2 = next_field(line)
+   if f2 == 0:
+      return 0
+   f3 = next_field(f2)
+   if f3 == 0:
+      return 0
+   f4 = next_field(f3)
+   if f4 == 0:
+      return 0
+   a = n_parse_num(line)
+   b = n_parse_num(f2)
+   m = n_parse_num(f3)
+   if a < 0 or b < 0 or m < 0 or load8(f4) == 0:
+      return 0
+   log_entry(st, s_dup(st, f4), a, b, m)
+   return 0
+
+fun log_path_for(st):
+   dir = lookup_var(load64(st + 40), "builddir")
+   sb = sb_new(st)
+   if dir != 0:
+      if load8(dir) != 0:
+         sb_str(st, sb, dir)
+         sb_byte(st, sb, 47)
+   sb_str(st, sb, ".proar_ninja_log")
+   return sb_cstr(sb)
+
+# read the log: its line count, -1 if it is not ours, -2 if it ends in half a line
+fun log_load(st, path):
+   info = n_alloc(st, 16)
+   buf = read_file(path, info)
+   if buf == 0:
+      return 0
+   n = load64(info)
+   head = log_header()
+   hn = n_len(head)
+   ok = 1
+   i = 0
+   cyc i < hn:
+      if i >= n:
+         ok = 0
+      else:
+         if load8(buf + i) != load8(head + i):
+            ok = 0
+      i = i + 1
+   lines = 0 - 1
+   if ok == 1:
+      lines = 0
+      start = hn
+      i = hn
+      cyc i < n:
+         if load8(buf + i) == 10:
+            store8(buf + i, 0)
+            log_load_line(st, buf + start)
+            lines = lines + 1
+            start = i + 1
+         i = i + 1
+      if start < n:
+         lines = 0 - 2
+   syscall(215, buf, load64(info + 8))
+   return lines
+
+fun log_rewrite(st, path):
+   sb = sb_new(st)
+   sb_str(st, sb, path)
+   sb_str(st, sb, ".tmp")
+   tmp = sb_cstr(sb)
+   fd = syscall(56, 0 - 100, tmp, 577, 420)
    if fd < 0:
-      return 0
-   li = 0
-   any_read = 0
-   eof = 0
-   cyc eof == 0:
-      n = syscall(63, fd, rbuf, 4096)
-      if n <= 0:
-         eof = 1
-      else:
-         any_read = 1
-         pos = 0
-         cyc pos < n:
-            ch = load8(rbuf + pos)
-            pos = pos + 1
-            if ch == 10:
-               store8(lbuf + li, 0)
-               if starts_with(lbuf, li, "build ", 6) == 1:
-                  col = 6
-                  cyc col < li and load8(lbuf + col) != 58:
-                     col = col + 1
-                  if col < li:
-                     bar = col + 1
-                     cyc bar < li and load8(lbuf + bar) != 124:
-                        bar = bar + 1
-                     if bar < li:
-                        cyc bar < li and (load8(lbuf + bar) == 124 or load8(lbuf + bar) == 32):
-                           bar = bar + 1
-                        cyc bar < li:
-                           ti = 0
-                           cyc bar < li and load8(lbuf + bar) != 32 and load8(lbuf + bar) != 124 and ti < 250:
-                              store8(tmp + ti, load8(lbuf + bar))
-                              ti = ti + 1
-                              bar = bar + 1
-                           store8(tmp + ti, 0)
-                           if ti > 0 and list_has_tok(ep + 640, tmp, work + 4352) == 0:
-                              dl = c_strlen(ep + 640)
-                              if dl + ti + 2 < 255:
-                                 if dl > 0:
-                                    store8(ep + 640 + dl, 32)
-                                    dl = dl + 1
-                                 copy_cstr(ep + 640 + dl, tmp, ti)
-                           cyc bar < li and (load8(lbuf + bar) == 32 or load8(lbuf + bar) == 124):
-                              bar = bar + 1
-               li = 0
-            else:
-               if ch != 13 and li < 4090:
-                  store8(lbuf + li, ch)
-                  li = li + 1
-   if li > 0:
-      store8(lbuf + li, 0)
-      if starts_with(lbuf, li, "build ", 6) == 1:
-         col = 6
-         cyc col < li and load8(lbuf + col) != 58:
-            col = col + 1
-         if col < li:
-            bar = col + 1
-            cyc bar < li and load8(lbuf + bar) != 124:
-               bar = bar + 1
-            if bar < li:
-               cyc bar < li and (load8(lbuf + bar) == 124 or load8(lbuf + bar) == 32):
-                  bar = bar + 1
-               cyc bar < li:
-                  ti = 0
-                  cyc bar < li and load8(lbuf + bar) != 32 and load8(lbuf + bar) != 124 and ti < 250:
-                     store8(tmp + ti, load8(lbuf + bar))
-                     ti = ti + 1
-                     bar = bar + 1
-                  store8(tmp + ti, 0)
-                  if ti > 0 and list_has_tok(ep + 640, tmp, work + 4352) == 0:
-                     dl = c_strlen(ep + 640)
-                     if dl + ti + 2 < 255:
-                        if dl > 0:
-                           store8(ep + 640 + dl, 32)
-                           dl = dl + 1
-                        copy_cstr(ep + 640 + dl, tmp, ti)
-                  cyc bar < li and (load8(lbuf + bar) == 32 or load8(lbuf + bar) == 124):
-                     bar = bar + 1
+      n_die("cannot write the build log ", tmp)
+   head = log_header()
+   n_write(fd, head, n_len(head))
+   m = load64(st + 80)
+   count = 0
+   b = 0
+   cyc b < load64(m + 8):
+      e = load64(load64(m) + b * 8)
+      cyc e != 0:
+         v = load64(e + 16)
+         line = log_line(st, load64(v + 24), load64(v), load64(v + 8), load64(v + 16))
+         if n_write(fd, sb_cstr(line), sb_len(line)) != 0:
+            n_die("cannot write the build log ", tmp)
+         count = count + 1
+         e = load64(e)
+      b = b + 1
    syscall(57, fd)
-   return any_read
+   if syscall(276, 0 - 100, tmp, 0 - 100, path, 0) != 0:
+      n_die("cannot replace the build log ", path)
+   return count
 
-fun write_rsp_for_edge(arena, rp, ep, rsp_p):
-   rtab = arena + 21632
-   work = arena + 284032
-   ridx = (rp - rtab) / 512
-   tmpl = arena + 3166208 + ridx * 256
-   if load8(tmpl) != 0:
-      expand_vars_v4(work + 5120, tmpl, arena, ep, 760)
-      write_text_file(rsp_p, work + 5120)
+fun log_open(st):
+   path = log_path_for(st)
+   store64(st + 96, path)
+   make_parents(st, path)
+   lines = log_load(st, path)
+   if lines < 0 or file_present(path) == 0:
+      log_rewrite(st, path)
    else:
-      write_text_file(rsp_p, ep + 256)
+      if lines > 100:
+         count = 0
+         m = load64(st + 80)
+         b = 0
+         cyc b < load64(m + 8):
+            e = load64(load64(m) + b * 8)
+            cyc e != 0:
+               count = count + 1
+               e = load64(e)
+            b = b + 1
+         if lines > count * 3:
+            log_rewrite(st, path)
+   fd = syscall(56, 0 - 100, path, 1089, 420)
+   if fd < 0:
+      n_die("cannot open the build log ", path)
+   store64(st + 88, fd)
+   sb = sb_new(st)
+   dir = lookup_var(load64(st + 40), "builddir")
+   if dir != 0:
+      if load8(dir) != 0:
+         sb_str(st, sb, dir)
+         sb_byte(st, sb, 47)
+   sb_str(st, sb, ".proar_ninja_lock")
+   store64(st + 152, sb_cstr(sb))
    return 0
 
-# HCID v2 bucket state at arena + 3232000 (+0 ptr, +8 cnt, +16 sz, +24 str_off, +32 loaded)
-# Per-edge cfg gate table at arena + 3232256 (2048 * 128 B = 262144 B; ends at 3494400 < 4194304)
+fun log_add(st, path, a, b, m):
+   line = log_line(st, path, a, b, m)
+   if n_write(load64(st + 88), sb_cstr(line), sb_len(line)) != 0:
+      n_die("cannot write the build log ", load64(st + 96))
+   log_entry(st, path, a, b, m)
+   return 0
+
+# the file system's own clock, comparable with output mtimes
+fun lock_time(st):
+   path = load64(st + 152)
+   write_file(path, "x", 1)
+   return stat_ns(st, path)
+
+# ---------------------------------------------------------------- hcache (cfg gating)
+
 fun hc_rd_u32(p):
    return load8(p) | (load8(p + 1) << 8) | (load8(p + 2) << 16) | (load8(p + 3) << 24)
 
@@ -1451,23 +1744,8 @@ fun hc_cmp_n(a, alen, b, blen):
       return 1
    return 0
 
-fun hcache_close_mmap(arena):
-   hc = arena + 3232000
-   if load64(hc + 32) == 1:
-      ptr = load64(hc)
-      sz = load64(hc + 16)
-      if ptr > 0 and sz > 0:
-         syscall(215, ptr, sz)
-   store64(hc, 0)
-   store64(hc + 8, 0)
-   store64(hc + 16, 0)
-   store64(hc + 24, 0)
-   store64(hc + 32, 0)
-   return 0
-
-fun hcache_open_mmap(arena, path):
-   hcache_close_mmap(arena)
-   if path == 0 or load8(path) == 0:
+fun hcache_open(st, path):
+   if load8(path) == 0:
       return 0
    fd = syscall(56, 0 - 100, path, 0, 0)
    if fd < 0:
@@ -1475,35 +1753,31 @@ fun hcache_open_mmap(arena, path):
    sz = syscall(62, fd, 0, 2)
    if sz >= 2064:
       ptr = syscall(222, 0, sz, 1, 2, fd, 0)
-      if ptr > 0 and hc_rd_u32(ptr) == 1145652040 and hc_rd_u32(ptr + 4) == 2:
-         cnt = hc_rd_u32(ptr + 8)
-         soff = hc_rd_u32(ptr + 12)
-         if 2064 + cnt * 16 <= soff and soff <= sz:
-            hc = arena + 3232000
-            store64(hc, ptr)
-            store64(hc + 8, cnt)
-            store64(hc + 16, sz)
-            store64(hc + 24, soff)
-            store64(hc + 32, 1)
-            syscall(57, fd)
-            return 1
       if ptr > 0:
-         syscall(215, ptr, sz)
+         good = 0
+         if hc_rd_u32(ptr) == 1145652040 and hc_rd_u32(ptr + 4) == 2:
+            cnt = hc_rd_u32(ptr + 8)
+            soff = hc_rd_u32(ptr + 12)
+            if 2064 + cnt * 16 <= soff and soff <= sz:
+               store64(st + 208, ptr)
+               store64(st + 216, cnt)
+               store64(st + 224, sz)
+               store64(st + 232, soff)
+               store64(st + 240, 1)
+               good = 1
+         if good == 0:
+            syscall(215, ptr, sz)
    syscall(57, fd)
-   return 0
+   return load64(st + 240)
 
-fun hcache_find_ep(arena, nptr, nlen):
-   if nlen <= 0:
+fun hcache_find(st, nptr, nlen):
+   if nlen <= 0 or load64(st + 240) == 0:
       return 0
-   hc = arena + 3232000
-   if load64(hc + 32) == 0:
-      return 0
-   hp = load64(hc)
-   hcnt = load64(hc + 8)
-   hsz = load64(hc + 16)
-   str_off = load64(hc + 24)
-   c0 = load8(nptr)
-   bp = hp + 16 + c0 * 8
+   hp = load64(st + 208)
+   hcnt = load64(st + 216)
+   hsz = load64(st + 224)
+   str_off = load64(st + 232)
+   bp = hp + 16 + load8(nptr) * 8
    bstart = hc_rd_u32(bp)
    bcnt = hc_rd_u32(bp + 4)
    if bcnt == 0:
@@ -1531,740 +1805,937 @@ fun hcache_find_ep(arena, nptr, nlen):
          hi = mid - 1
    return 0
 
-fun hcache_cfg_ok(arena, eidx, tok_p):
-   hc = arena + 3232000
-   if load64(hc + 32) == 0:
+# a build statement's "cfg = SYM ..." runs it only when every SYM is set
+fun cfg_ok(st, edge):
+   if load64(st + 240) == 0:
       return 1
-   cg = arena + 3232256 + eidx * 128
-   if load8(cg) == 0:
-      return 1
+   cfg = edge_raw(st, edge, "cfg")
    i = 0
-   cyc load8(cg + i) != 0:
-      cyc load8(cg + i) == 32:
+   cyc load8(cfg + i) != 0:
+      cyc load8(cfg + i) == 32:
          i = i + 1
-      if load8(cg + i) == 0:
-         return 1
-      ti = 0
-      cyc load8(cg + i) != 0 and load8(cg + i) != 32 and ti < 126:
-         store8(tok_p + ti, load8(cg + i))
-         ti = ti + 1
+      start = i
+      cyc load8(cfg + i) != 32 and load8(cfg + i) != 0:
          i = i + 1
-      store8(tok_p + ti, 0)
-      ep = hcache_find_ep(arena, tok_p, ti)
-      if ep == 0:
-         return 0
-      if load64(ep + 8) == 0:
-         return 0
+      if i > start:
+         ep = hcache_find(st, cfg + start, i - start)
+         if ep == 0:
+            return 0
+         if load64(ep + 8) == 0:
+            return 0
    return 1
 
-fun exec_single_edge(arena, eidx):
-   state = arena + 283776
-   rtab = arena + 21632
-   etab = arena + 1048576
-   work = arena + 284032
-   statbuf = arena + 21376
-   df_rbuf = arena + 292224
-   df_lbuf = arena + 296320
-   ep = etab + eidx * 1024
-   rcnt = load64(state + 8)
-   rp = rule_find_slot(rtab, rcnt, ep + 896)
-   if rp == 0:
-      say("proar_ninja: missing rule")
-      return 3
-   cmd_out = work + 2048
-   exbuf = work + 3072
-   logbuf = work + 3584
-   tok_p = work + 3840
-   dep_p = work + 4352
-   prev_h = work + 5888
-   cur_h = work + 6912
-   rsp_p = work + 4864
-   expand_vars_v4(cmd_out, rp + 32, arena, ep, 1022)
-   if hcache_cfg_ok(arena, eidx, tok_p) == 0:
-      syscall(64, 1, "[skip:cfg] ", 11)
-      syscall(64, 1, ep, c_strlen(ep))
-      say("")
-      store64(state + 24, load64(state + 24) + 1)
-      return 0
-   hval = fnv1a_32(cmd_out)
-   fmt_hex32(cur_h, hval)
-   t_mt = file_mtime_sec(ep, statbuf)
-   need_rebuild = 0
-   if t_mt < 0:
-      need_rebuild = 1
-   if load64(ep + 968) == 1:
-      apply_dyndep_file(arena, eidx)
-   max_dep_mt = 0 - 1
-   # Scan explicit inputs (ep+256) and implicit/order-only deps (ep+640)
+# ---------------------------------------------------------------- what is out of date
+
+fun edge_hash(st, edge):
+   sb = sb_new(st)
+   edge_into(st, edge, "command", sb, 0)
+   if edge_flag(st, edge, "rspfile") == 1:
+      sb_str(st, sb, ";rspfile=")
+      edge_into(st, edge, "rspfile_content", sb, 0)
+   s = sb_cstr(sb)
+   a = 2166136261
+   b = 3421674724
    i = 0
-   done_in = 0
-   cyc done_in == 0:
-      cyc load8(ep + 256 + i) == 32:
-         i = i + 1
-      if load8(ep + 256 + i) == 0:
-         done_in = 1
-      else:
-         ti = 0
-         cyc load8(ep + 256 + i) != 0 and load8(ep + 256 + i) != 32 and ti < 510:
-            store8(tok_p + ti, load8(ep + 256 + i))
-            ti = ti + 1
-            i = i + 1
-         store8(tok_p + ti, 0)
-         d_mt = file_mtime_sec(tok_p, statbuf)
-         if d_mt < 0:
-            need_rebuild = 1
-         else:
-            if d_mt > max_dep_mt:
-               max_dep_mt = d_mt
-   i = 0
-   done_dep = 0
-   cyc done_dep == 0:
-      cyc load8(ep + 640 + i) == 32:
-         i = i + 1
-      if load8(ep + 640 + i) == 0:
-         done_dep = 1
-      else:
-         ti = 0
-         cyc load8(ep + 640 + i) != 0 and load8(ep + 640 + i) != 32 and ti < 510:
-            store8(tok_p + ti, load8(ep + 640 + i))
-            ti = ti + 1
-            i = i + 1
-         store8(tok_p + ti, 0)
-         d_mt = file_mtime_sec(tok_p, statbuf)
-         if d_mt < 0:
-            need_rebuild = 1
-         else:
-            if d_mt > max_dep_mt:
-               max_dep_mt = d_mt
-   if load8(rp + 352) != 0 and need_rebuild == 0:
-      expand_vars_v4(dep_p, rp + 352, arena, ep, 510)
-      df_mt = scan_depfile_max_mtime(dep_p, df_rbuf, tok_p, statbuf)
-      if df_mt > max_dep_mt:
-         max_dep_mt = df_mt
-   if need_rebuild == 0 and max_dep_mt > t_mt:
-      need_rebuild = 1
-   if need_rebuild == 0:
-      has_h = lookup_log_hash(ep, logbuf, df_rbuf, df_lbuf, prev_h)
-      if has_h == 1 and str_eq(prev_h, cur_h) == 0:
-         need_rebuild = 1
-   if need_rebuild == 0:
-      syscall(64, 1, "[skip] ", 7)
-      syscall(64, 1, ep, c_strlen(ep))
-      say("")
-      store64(state + 24, load64(state + 24) + 1)
-      return 0
-   # Write rspfile if defined
-   has_rsp = 0
-   if load8(rp + 416) != 0:
-      expand_vars_v4(rsp_p, rp + 416, arena, ep, 510)
-      write_rsp_for_edge(arena, rp, ep, rsp_p)
-      has_rsp = 1
-   syscall(64, 1, "[run] ", 6)
-   syscall(64, 1, cmd_out, c_strlen(cmd_out))
-   say("")
-   erc = run_shell_cmd(cmd_out, exbuf, statbuf)
-   if erc != 0:
-      say("proar_ninja: command failed")
-      return erc
-   if has_rsp == 1:
-      unlink_file(rsp_p)
-   # restat=1 re-checks output mtime after command completes
-   if load64(rp + 464) == 1:
-      file_mtime_sec(ep, statbuf)
-   append_log_hash(ep, cur_h, logbuf)
-   store64(state + 16, load64(state + 16) + 1)
+   cyc load8(s + i) != 0:
+      a = ((a ^ load8(s + i)) * 16777619) & 4294967295
+      b = ((b ^ load8(s + i)) * 16777619) & 4294967295
+      i = i + 1
+   store64(edge + 144, a)
+   store64(edge + 152, b)
    return 0
 
-# OG Ninja Builder::Build() core: -jN parallel clone/wait4 + -kN keep-going
-# run_slots at arena + 3162112 (64 slots x 64 B: +0 pid, +8 eidx, +16 has_rsp, +24 restat, +32 cur_h[32])
-fun prep_and_spawn_edge(arena, eidx, slot_p):
-   state = arena + 283776
-   rtab = arena + 21632
-   etab = arena + 1048576
-   work = arena + 284032
-   statbuf = arena + 21376
-   df_rbuf = arena + 292224
-   df_lbuf = arena + 296320
-   ep = etab + eidx * 1024
-   rcnt = load64(state + 8)
-   rp = rule_find_slot(rtab, rcnt, ep + 896)
-   if rp == 0:
-      say("proar_ninja: missing rule")
-      return 0 - 3
-   cmd_out = work + 2048
-   exbuf = work + 3072
-   logbuf = work + 3584
-   tok_p = work + 3840
-   dep_p = work + 4352
-   prev_h = work + 5888
-   cur_h = work + 6912
-   rsp_p = work + 4864
-   expand_vars_v4(cmd_out, rp + 32, arena, ep, 1022)
-   hval = fnv1a_32(cmd_out)
-   fmt_hex32(cur_h, hval)
-   t_mt = file_mtime_sec(ep, statbuf)
-   need_rebuild = 0
-   if t_mt < 0:
-      need_rebuild = 1
-   if load64(ep + 968) == 1:
-      apply_dyndep_file(arena, eidx)
-   max_dep_mt = 0 - 1
+# newest input time, or -1; bit 62 of the result marks "something changed or is missing"
+fun scan_inputs(st, vec, n, most):
    i = 0
-   done_in = 0
-   cyc done_in == 0:
-      cyc load8(ep + 256 + i) == 32:
-         i = i + 1
-      if load8(ep + 256 + i) == 0:
-         done_in = 1
+   cyc i < n:
+      nd = v_at(vec, i)
+      s = node_stat(st, nd)
+      if load64(nd + 40) == 1:
+         store64(most + 8, 1)
+      if s == 1:
+         store64(most + 8, 1)
       else:
-         ti = 0
-         cyc load8(ep + 256 + i) != 0 and load8(ep + 256 + i) != 32 and ti < 510:
-            store8(tok_p + ti, load8(ep + 256 + i))
-            ti = ti + 1
-            i = i + 1
-         store8(tok_p + ti, 0)
-         d_mt = file_mtime_sec(tok_p, statbuf)
-         if d_mt < 0:
-            need_rebuild = 1
-         else:
-            if d_mt > max_dep_mt:
-               max_dep_mt = d_mt
+         if load64(nd + 32) > load64(most):
+            store64(most, load64(nd + 32))
+      i = i + 1
+   return 0
+
+fun needs_run(st, edge):
+   edge_hash(st, edge)
+   most = n_alloc(st, 16)
+   store64(most, 0 - 1)
+   scan_inputs(st, load64(edge + 32), load64(edge + 40) + load64(edge + 48), most)
+   found = load64(edge + 88)
+   scan_inputs(st, found, v_len(found), most)
+   newest = load64(most)
+   dirty = load64(most + 8)
+   if (load64(edge + 168) & 1) != 0:
+      dirty = 1
+   generator = edge_flag(st, edge, "generator")
+   restat = edge_flag(st, edge, "restat")
+   outs = load64(edge + 16)
    i = 0
-   done_dep = 0
-   cyc done_dep == 0:
-      cyc load8(ep + 640 + i) == 32:
-         i = i + 1
-      if load8(ep + 640 + i) == 0:
-         done_dep = 1
+   cyc i < v_len(outs):
+      o = v_at(outs, i)
+      s = node_stat(st, o)
+      entry = h_get(load64(st + 80), load64(o))
+      if s == 1:
+         dirty = 1
       else:
-         ti = 0
-         cyc load8(ep + 640 + i) != 0 and load8(ep + 640 + i) != 32 and ti < 510:
-            store8(tok_p + ti, load8(ep + 640 + i))
-            ti = ti + 1
-            i = i + 1
-         store8(tok_p + ti, 0)
-         d_mt = file_mtime_sec(tok_p, statbuf)
-         if d_mt < 0:
-            need_rebuild = 1
+         used = 0
+         if restat == 1 and entry != 0:
+            used = 1
+         if used == 0:
+            if newest > load64(o + 32):
+               dirty = 1
+      if entry == 0:
+         if generator == 0:
+            dirty = 1
+      else:
+         if generator == 0:
+            if load64(entry) != load64(edge + 144) or load64(entry + 8) != load64(edge + 152):
+               dirty = 1
+         if newest > load64(entry + 16):
+            dirty = 1
+      i = i + 1
+   return dirty
+
+# ---------------------------------------------------------------- running
+
+fun edge_done(st, edge):
+   store64(edge + 80, 5)
+   store64(st + 320, load64(st + 320) + 1)
+   w = load64(edge + 104)
+   i = 0
+   cyc i < v_len(w):
+      e = v_at(w, i)
+      pend = load64(e + 96) - 1
+      store64(e + 96, pend)
+      if pend == 0:
+         if load64(e + 80) == 2:
+            ready_push(st, e)
+      i = i + 1
+   return 0
+
+# a phony edge runs nothing; its outputs stand for their inputs
+fun finish_phony(st, edge):
+   most = n_alloc(st, 16)
+   store64(most, 0 - 1)
+   ins = load64(edge + 32)
+   scan_inputs(st, ins, load64(edge + 40) + load64(edge + 48), most)
+   found = load64(edge + 88)
+   scan_inputs(st, found, v_len(found), most)
+   outs = load64(edge + 16)
+   i = 0
+   cyc i < v_len(outs):
+      o = v_at(outs, i)
+      if load64(most + 8) == 1:
+         store64(o + 40, 1)
+      if node_stat(st, o) == 1:
+         if input_count(edge) == 0:
+            store64(o + 40, 1)
          else:
-            if d_mt > max_dep_mt:
-               max_dep_mt = d_mt
-   if load8(rp + 352) != 0 and need_rebuild == 0:
-      expand_vars_v4(dep_p, rp + 352, arena, ep, 510)
-      df_mt = scan_depfile_max_mtime(dep_p, df_rbuf, tok_p, statbuf)
-      if df_mt > max_dep_mt:
-         max_dep_mt = df_mt
-   if need_rebuild == 0 and max_dep_mt > t_mt:
-      need_rebuild = 1
-   if need_rebuild == 0:
-      has_h = lookup_log_hash(ep, logbuf, df_rbuf, df_lbuf, prev_h)
-      if has_h == 1 and str_eq(prev_h, cur_h) == 0:
-         need_rebuild = 1
-   if need_rebuild == 0:
-      syscall(64, 1, "[skip] ", 7)
-      syscall(64, 1, ep, c_strlen(ep))
-      say("")
-      store64(state + 24, load64(state + 24) + 1)
-      return 0
-   has_rsp = 0
-   if load8(rp + 416) != 0:
-      expand_vars_v4(rsp_p, rp + 416, arena, ep, 510)
-      write_rsp_for_edge(arena, rp, ep, rsp_p)
-      has_rsp = 1
-   syscall(64, 1, "[run] ", 6)
-   syscall(64, 1, cmd_out, c_strlen(cmd_out))
-   say("")
-   pid = spawn_shell_cmd(cmd_out, exbuf, statbuf)
+            store64(o + 24, 3)
+            if load64(most) > 0:
+               store64(o + 32, load64(most))
+      i = i + 1
+   edge_done(st, edge)
+   return 0
+
+fun make_env(st):
+   info = n_alloc(st, 16)
+   buf = read_file("/proc/self/environ", info)
+   list = v_new(st)
+   if buf != 0:
+      n = load64(info)
+      i = 0
+      cyc i < n:
+         v_push(st, list, s_dup(st, buf + i))
+         i = i + n_len(buf + i) + 1
+   env = n_alloc(st, (v_len(list) + 1) * 8)
+   i = 0
+   cyc i < v_len(list):
+      store64(env + i * 8, v_at(list, i))
+      i = i + 1
+   store64(st + 16, env)
+   return 0
+
+fun spawn(st, cmd):
+   sh = load64(st + 200)
+   argv = n_alloc(st, 32)
+   store64(argv, sh)
+   store64(argv + 8, "-c")
+   store64(argv + 16, cmd)
+   pid = syscall(220, 17, 0, 0, 0, 0)
    if pid < 0:
-      say("proar_ninja: fork failed")
-      return 0 - 1
-   store64(slot_p + 0, pid)
-   store64(slot_p + 8, eidx)
-   store64(slot_p + 16, has_rsp)
-   store64(slot_p + 24, load64(rp + 464))
-   copy_cstr(slot_p + 32, cur_h, 31)
+      n_die("cannot start a process", "")
+   if pid == 0:
+      syscall(221, sh, argv, load64(st + 16))
+      n_err("proar_ninja: error: cannot run ")
+      n_err(sh)
+      n_err("\n")
+      syscall(94, 127)
    return pid
 
-fun run_dag_build(path, arena, req_jobs, keep_going):
-   rc = load_manifest_all(path, arena)
-   if rc != 0:
-      return rc
-   out_n = topo_sort_dag(arena)
-   if out_n < 0:
-      return 5
-   state = arena + 283776
-   etab = arena + 1048576
-   work = arena + 284032
-   statbuf = arena + 21376
-   order = arena + 3145728
-   slots = arena + 3162112
-   numbuf = arena + 21120
-   logbuf = work + 3584
-   status_p = work + 3072 + 128
-   arm = is_arm_host(arena + 660000)
-   eff_j = 1
-   if arm == 0:
-      eff_j = req_jobs
-      if eff_j <= 0:
-         eff_j = 4
-      if eff_j > 16:
-         eff_j = 16
-   failed = 0
-   stop_launch = 0
-   if eff_j == 1:
-      i = 0
-      cyc i < out_n and stop_launch == 0:
-         erc = exec_single_edge(arena, load64(order + i * 8))
-         if erc != 0:
-            failed = failed + 1
-            if keep_going > 0 and failed >= keep_going:
-               stop_launch = 1
-         i = i + 1
+fun start_edge(st, edge):
+   cmd = edge_var(st, edge, "command")
+   if n_len(cmd) >= 131000:
+      n_die("command is too long for one shell argument (use an rspfile): ", edge_name(edge))
+   outs = load64(edge + 16)
+   i = 0
+   cyc i < v_len(outs):
+      make_parents(st, load64(v_at(outs, i)))
+      i = i + 1
+   df = edge_raw(st, edge, "depfile")
+   if load8(df) != 0:
+      make_parents(st, df)
+   rsp = edge_raw(st, edge, "rspfile")
+   if load8(rsp) != 0:
+      make_parents(st, rsp)
+      content = edge_var(st, edge, "rspfile_content")
+      write_file(rsp, content, n_len(content))
+   store64(edge + 136, lock_time(st))
+   desc = edge_var(st, edge, "description")
+   n_out("[run] ")
+   if load8(desc) != 0:
+      n_out(desc)
    else:
-      si = 0
-      cyc si < eff_j:
-         store64(slots + si * 64, 0)
-         si = si + 1
-      # Re-init runtime state: +952 = 0 pending, 1 running, 2 done_ok, 3 done_fail
-      ecnt = load64(state + 88)
-      i = 0
-      cyc i < ecnt:
-         store64(etab + i * 1024 + 952, 0)
-         i = i + 1
-      running = 0
-      next_i = 0
-      cyc (next_i < out_n and stop_launch == 0) or running > 0:
-         # Launch ready edges up to eff_j (respecting order[] and running-dep barrier)
-         blocked = 0
-         cyc next_i < out_n and running < eff_j and stop_launch == 0 and blocked == 0:
-            eidx = load64(order + next_i * 8)
-            ep_chk = etab + eidx * 1024
-            tmp_d = work + 3840
-            si_d = 0
-            cyc si_d < eff_j and blocked == 0:
-               rpid = load64(slots + si_d * 64)
-               if rpid != 0:
-                  re_p = etab + load64(slots + si_d * 64 + 8) * 1024
-                  if list_has_tok(ep_chk + 256, re_p, tmp_d) == 1 or list_has_tok(ep_chk + 640, re_p, tmp_d) == 1:
-                     blocked = 1
-               si_d = si_d + 1
-            if blocked == 1:
-               blocked = 1
-            else:
-               next_i = next_i + 1
-               # Find free slot
-               fs = 0
-               cyc fs < eff_j and load64(slots + fs * 64) != 0:
-                  fs = fs + 1
-               slot_p = slots + fs * 64
-               if hcache_cfg_ok(arena, eidx, work + 3840) == 0:
-                  syscall(64, 1, "[skip:cfg] ", 11)
-                  sep = etab + eidx * 1024
-                  syscall(64, 1, sep, c_strlen(sep))
-                  say("")
-                  store64(state + 24, load64(state + 24) + 1)
-                  spid = 0
-               else:
-                  spid = prep_and_spawn_edge(arena, eidx, slot_p)
-               if spid > 0:
-                  store64(etab + eidx * 1024 + 952, 1)
-                  running = running + 1
-               else:
-                  if spid < 0:
-                     store64(etab + eidx * 1024 + 952, 3)
-                     failed = failed + 1
-                     if keep_going > 0 and failed >= keep_going:
-                        stop_launch = 1
-                  else:
-                     store64(etab + eidx * 1024 + 952, 2)
-         # Reap one finished child
-         if running > 0:
-            store64(status_p, 0)
-            wpid = syscall(260, 0 - 1, status_p, 0, 0)
-            if wpid > 0:
-               wst = load64(status_p) & 65535
-               wcode = (wst >> 8) & 255
-               fs = 0
-               cyc fs < eff_j and load64(slots + fs * 64) != wpid:
-                  fs = fs + 1
-               if fs < eff_j:
-                  slot_p = slots + fs * 64
-                  feidx = load64(slot_p + 8)
-                  fep = etab + feidx * 1024
-                  if wcode == 0:
-                     if load64(slot_p + 16) == 1:
-                        frp = rule_find_slot(arena + 21632, load64(state + 8), fep + 896)
-                        if frp != 0 and load8(frp + 416) != 0:
-                           expand_vars_v4(work + 4864, frp + 416, arena, fep, 510)
-                           unlink_file(work + 4864)
-                     if load64(slot_p + 24) == 1:
-                        file_mtime_sec(fep, statbuf)
-                     append_log_hash(fep, slot_p + 32, logbuf)
-                     store64(state + 16, load64(state + 16) + 1)
-                     store64(fep + 952, 2)
-                  else:
-                     say("proar_ninja: command failed")
-                     failed = failed + 1
-                     store64(fep + 952, 3)
-                     if keep_going > 0 and failed >= keep_going:
-                        stop_launch = 1
-                  store64(slot_p + 0, 0)
-               running = running - 1
-            else:
-               running = 0
-   if failed == 0:
-      say("PROAR_NINJA BUILD OK")
+      n_out(cmd)
+   n_out("\n")
+   slots = load64(st + 264)
+   k = 0
+   cyc load64(slots + k * 32) != 0:
+      k = k + 1
+   pid = spawn(st, cmd)
+   store64(slots + k * 32, pid)
+   store64(slots + k * 32 + 8, edge)
+   store64(edge + 80, 4)
+   pool = load64(edge + 72)
+   if pool != 0:
+      store64(pool + 16, load64(pool + 16) + 1)
+   store64(st + 184, load64(st + 184) + 1)
+   return 0
+
+fun finish_success(st, edge):
+   rsp = edge_raw(st, edge, "rspfile")
+   if load8(rsp) != 0:
+      unlink_file(rsp)
+   df = edge_raw(st, edge, "depfile")
+   if load8(df) != 0:
+      if load8(edge_raw(st, edge, "deps")) != 0:
+         if file_present(df) == 0:
+            write_file(df, "", 0)
+   restat = edge_flag(st, edge, "restat")
+   generator = edge_flag(st, edge, "generator")
+   newest = 0
+   kept = 0
+   outs = load64(edge + 16)
+   i = 0
+   cyc i < v_len(outs):
+      o = v_at(outs, i)
+      before = load64(o + 24)
+      was = load64(o + 32)
+      store64(o + 24, 0)
+      now = node_stat(st, o)
+      same = 0
+      if before == 1 and now == 1:
+         same = 1
+      if before == 2 and now == 2:
+         if was == load64(o + 32):
+            same = 1
+      if restat == 1 and same == 1:
+         store64(o + 40, 0)
+         kept = 1
+      else:
+         store64(o + 40, 1)
+      if now == 2:
+         if load64(o + 32) > newest:
+            newest = load64(o + 32)
+      i = i + 1
+   record = load64(edge + 136)
+   if restat == 1 or generator == 1:
+      if kept == 0:
+         if newest > record:
+            record = newest
+   i = 0
+   cyc i < v_len(outs):
+      log_add(st, load64(v_at(outs, i)), load64(edge + 144), load64(edge + 152), record)
+      i = i + 1
+   store64(st + 104, load64(st + 104) + 1)
+   edge_done(st, edge)
+   return 0
+
+fun failed_message(st, edge, status):
+   n_err("proar_ninja: command failed (")
+   if (status & 127) != 0:
+      n_err("signal ")
+      n_err(n_dec(st, status & 127))
    else:
-      say("PROAR_NINJA BUILD FAILED")
-   syscall(64, 1, "built=", 6)
-   print_u64(numbuf, load64(state + 16))
-   syscall(64, 1, " skipped=", 9)
-   print_u64(numbuf, load64(state + 24))
-   syscall(64, 1, " failed=", 8)
-   print_u64(numbuf, failed)
-   syscall(64, 1, " jobs=", 6)
-   print_u64(numbuf, eff_j)
-   say("")
-   hcache_close_mmap(arena)
-   if failed > 0:
+      n_err("exit ")
+      n_err(n_dec(st, (status >> 8) & 255))
+   n_err("): ")
+   n_err(edge_var(st, edge, "command"))
+   n_err("\n")
+   return 0
+
+# wait for one running command
+fun reap(st):
+   stat = n_alloc(st, 16)
+   pid = syscall(260, 0 - 1, stat, 0, 0)
+   if pid < 0:
+      n_die("lost track of a running command", "")
+   slots = load64(st + 264)
+   k = 0
+   cyc k < 16:
+      if load64(slots + k * 32) == pid:
+         edge = load64(slots + k * 32 + 8)
+         store64(slots + k * 32, 0)
+         store64(st + 184, load64(st + 184) - 1)
+         pool = load64(edge + 72)
+         if pool != 0:
+            store64(pool + 16, load64(pool + 16) - 1)
+            pool_release(st, pool)
+         status = load64(stat) & 65535
+         if status == 0:
+            finish_success(st, edge)
+         else:
+            failed_message(st, edge, status)
+            store64(edge + 80, 6)
+            store64(st + 120, load64(st + 120) + 1)
+            if load64(st + 144) > 0:
+               if load64(st + 120) >= load64(st + 144):
+                  store64(st + 328, 1)
+      k = k + 1
+   return 0
+
+fun pool_release(st, pool):
+   q = load64(pool + 24)
+   if v_len(q) == 0:
+      return 0
+   e = v_at(q, 0)
+   v_drop(q, 0)
+   ready_push(st, e)
+   return 0
+
+fun pool_full(edge):
+   pool = load64(edge + 72)
+   if pool == 0:
+      return 0
+   if load64(pool + 8) == 0:
+      return 0
+   if load64(pool + 16) >= load64(pool + 8):
       return 1
    return 0
 
-fun run_tool_clean(path, arena):
-   rc = load_manifest_all(path, arena)
-   if rc != 0:
-      return rc
-   state = arena + 283776
-   etab = arena + 1048576
-   ecnt = load64(state + 88)
+fun skip_edge(st, edge, why):
+   n_out(why)
+   n_out(edge_name(edge))
+   n_out("\n")
+   store64(st + 112, load64(st + 112) + 1)
+   edge_done(st, edge)
+   return 0
+
+fun process_edge(st, edge):
+   if load_deps(st, edge) == 1:
+      return 0
+   if edge_is_phony(st, edge) == 1:
+      return finish_phony(st, edge)
+   if load64(edge + 160) == 0:
+      if cfg_ok(st, edge) == 0:
+         return skip_edge(st, edge, "[skip:cfg] ")
+      if needs_run(st, edge) == 0:
+         return skip_edge(st, edge, "[skip] ")
+      store64(edge + 160, 2)
+   if pool_full(edge) == 1:
+      v_push(st, load64(load64(edge + 72) + 24), edge)
+      return 0
+   return start_edge(st, edge)
+
+fun add_target(st, nd):
+   p = load64(nd + 8)
+   if p != 0:
+      plan_edge(st, p)
+      return 0
+   if node_stat(st, nd) == 1:
+      missing_source(load64(nd), "the command line")
+   return 0
+
+# the targets to build: those named, else the defaults, else every output nothing else uses
+fun pick_targets(st, names):
+   if v_len(names) > 0:
+      i = 0
+      cyc i < v_len(names):
+         nd = node_find(st, canon(st, v_at(names, i)))
+         if nd == 0:
+            n_die("unknown target: ", v_at(names, i))
+         add_target(st, nd)
+         i = i + 1
+      return 0
+   defaults = load64(st + 64)
+   if v_len(defaults) > 0:
+      i = 0
+      cyc i < v_len(defaults):
+         add_target(st, v_at(defaults, i))
+         i = i + 1
+      return 0
+   edges = load64(st + 56)
+   roots = 0
+   i = 0
+   cyc i < v_len(edges):
+      outs = load64(v_at(edges, i) + 16)
+      k = 0
+      cyc k < v_len(outs):
+         if load64(v_at(outs, k) + 48) == 0:
+            add_target(st, v_at(outs, k))
+            roots = roots + 1
+         k = k + 1
+      i = i + 1
+   if roots == 0 and v_len(edges) > 0:
+      n_die("every output is used by another build: there is a dependency cycle", "")
+   return 0
+
+fun run_build(st, names):
+   store64(st + 192, 1)
+   pick_targets(st, names)
+   plan_validations(st)
+   log_open(st)
+   make_env(st)
+   store64(st + 264, n_alloc(st, 16 * 32))
+   sh = "/system/bin/sh"
+   if file_present(sh) == 0:
+      sh = "/bin/sh"
+   store64(st + 200, sh)
+   hc = lookup_var(load64(st + 40), "hcache")
+   if hc != 0:
+      hcache_open(st, hc)
+   ready = load64(st + 168)
+   done = 0
+   cyc done == 0:
+      head = load64(st + 176)
+      busy = load64(st + 184)
+      if head < v_len(ready) and busy < load64(st + 136) and load64(st + 328) == 0:
+         store64(st + 176, head + 1)
+         process_edge(st, v_at(ready, head))
+      else:
+         if busy > 0:
+            reap(st)
+         else:
+            done = 1
+   syscall(57, load64(st + 88))
+   unlink_file(load64(st + 152))
+   if load64(st + 120) == 0 and load64(st + 320) < load64(st + 312):
+      stuck_report(st)
+   return 0
+
+# planned edges that never became ready wait on each other: a cycle through found inputs
+fun stuck_report(st):
+   n_err("proar_ninja: error: dependency cycle among:")
+   edges = load64(st + 56)
+   i = 0
+   cyc i < v_len(edges):
+      e = v_at(edges, i)
+      if load64(e + 80) == 2:
+         n_err(" ")
+         n_err(edge_name(e))
+      i = i + 1
+   n_err("\n")
+   syscall(94, 5)
+   return 0
+
+fun summary(st):
+   if load64(st + 120) == 0:
+      n_out("PROAR_NINJA BUILD OK\n")
+   else:
+      n_out("PROAR_NINJA BUILD FAILED\n")
+   n_out("built=")
+   n_putnum(st, load64(st + 104))
+   n_out(" skipped=")
+   n_putnum(st, load64(st + 112))
+   n_out(" failed=")
+   n_putnum(st, load64(st + 120))
+   n_out(" jobs=")
+   n_putnum(st, load64(st + 136))
+   n_out("\n")
+   if load64(st + 120) > 0:
+      return 1
+   return 0
+
+fun is_arm64(st):
+   u = n_alloc(st, 400)
+   if syscall(160, u) < 0:
+      return 1
+   m = u + 260
+   if load8(m) == 97 and load8(m + 1) == 97 and load8(m + 2) == 114:
+      return 1
+   if load8(m) == 97 and load8(m + 1) == 114 and load8(m + 2) == 109:
+      return 1
+   return 0
+
+# ---------------------------------------------------------------- tools
+
+fun tool_plan(st, path):
+   load_manifest(st, path)
+   store64(st + 192, 0)
+   edges = load64(st + 56)
+   i = 0
+   cyc i < v_len(edges):
+      plan_edge(st, v_at(edges, i))
+      i = i + 1
+   n_out("PROAR_NINJA PLAN OK\n")
+   n_out("rules=")
+   n_putnum(st, load64(st + 288))
+   n_out(" vars=")
+   n_putnum(st, load64(st + 296))
+   n_out(" edges=")
+   n_putnum(st, v_len(edges))
+   n_out(" pools=")
+   n_putnum(st, load64(st + 304))
+   n_out("\n")
+   return 0
+
+fun tool_clean(st, path):
+   load_manifest(st, path)
+   edges = load64(st + 56)
    removed = 0
    i = 0
-   cyc i < ecnt:
-      ep = etab + i * 1024
-      if unlink_file(ep) == 0:
-         removed = removed + 1
+   cyc i < v_len(edges):
+      e = v_at(edges, i)
+      if edge_is_phony(st, e) == 0:
+         if edge_flag(st, e, "generator") == 0:
+            outs = load64(e + 16)
+            k = 0
+            cyc k < v_len(outs):
+               if unlink_file(load64(v_at(outs, k))) == 0:
+                  removed = removed + 1
+               k = k + 1
+            df = edge_raw(st, e, "depfile")
+            if load8(df) != 0:
+               if unlink_file(df) == 0:
+                  removed = removed + 1
+            rsp = edge_raw(st, e, "rspfile")
+            if load8(rsp) != 0:
+               if unlink_file(rsp) == 0:
+                  removed = removed + 1
       i = i + 1
-   logbuf = arena + 284032 + 3584
-   set_log_path(logbuf)
-   unlink_file(logbuf)
-   say("PROAR_NINJA CLEAN OK")
-   syscall(64, 1, "removed=", 8)
-   print_u64(arena + 21120, removed)
-   say("")
+   unlink_file(log_path_for(st))
+   n_out("PROAR_NINJA CLEAN OK\n")
+   n_out("removed=")
+   n_putnum(st, removed)
+   n_out("\n")
    return 0
 
-fun run_tool_graph(path, arena):
-   rc = load_manifest_all(path, arena)
-   if rc != 0:
-      return rc
-   state = arena + 283776
-   etab = arena + 1048576
-   ecnt = load64(state + 88)
-   say("digraph ninja {")
+fun dot_name(s):
+   n_out("\"")
    i = 0
-   cyc i < ecnt:
-      ep = etab + i * 1024
-      syscall(64, 1, "  ", 2)
-      syscall(64, 1, ep, c_strlen(ep))
-      syscall(64, 1, " [label=", 8)
-      syscall(64, 1, ep + 896, c_strlen(ep + 896))
-      say("];")
+   cyc load8(s + i) != 0:
+      if load8(s + i) == 34 or load8(s + i) == 92:
+         n_out("\\")
+      n_write(1, s + i, 1)
       i = i + 1
-   say("}")
+   n_out("\"")
    return 0
 
-fun run_tool_query(path, target, arena):
-   rc = load_manifest_all(path, arena)
-   if rc != 0:
-      return rc
-   state = arena + 283776
-   etab = arena + 1048576
-   rtab = arena + 21632
-   ecnt = load64(state + 88)
-   rcnt = load64(state + 8)
+fun tool_graph(st, path):
+   load_manifest(st, path)
+   edges = load64(st + 56)
+   n_out("digraph ninja {\n")
    i = 0
-   cyc i < ecnt:
-      ep = etab + i * 1024
-      if str_eq(ep, target) == 1:
-         syscall(64, 1, "target: ", 8)
-         syscall(64, 1, ep, c_strlen(ep))
-         say("")
-         syscall(64, 1, "rule: ", 6)
-         syscall(64, 1, ep + 896, c_strlen(ep + 896))
-         say("")
-         syscall(64, 1, "inputs: ", 8)
-         syscall(64, 1, ep + 256, c_strlen(ep + 256))
-         say("")
-         rp = rule_find_slot(rtab, rcnt, ep + 896)
-         if rp != 0:
-            expand_vars_v4(arena + 284032 + 2048, rp + 32, arena, ep, 1022)
-            syscall(64, 1, "command: ", 9)
-            syscall(64, 1, arena + 284032 + 2048, c_strlen(arena + 284032 + 2048))
-            say("")
-         return 0
+   cyc i < v_len(edges):
+      e = v_at(edges, i)
+      outs = load64(e + 16)
+      ins = load64(e + 32)
+      k = 0
+      cyc k < v_len(outs):
+         n_out("  ")
+         dot_name(load64(v_at(outs, k)))
+         n_out(" [label=")
+         dot_name(load64(load64(e)))
+         n_out("];\n")
+         j = 0
+         cyc j < v_len(ins):
+            n_out("  ")
+            dot_name(load64(v_at(ins, j)))
+            n_out(" -> ")
+            dot_name(load64(v_at(outs, k)))
+            n_out(";\n")
+            j = j + 1
+         k = k + 1
       i = i + 1
-   say("proar_ninja: target not found")
-   return 2
-
-fun run_tool_compdb(path, arena):
-   rc = load_manifest_all(path, arena)
-   if rc != 0:
-      return rc
-   state = arena + 283776
-   etab = arena + 1048576
-   rtab = arena + 21632
-   ecnt = load64(state + 88)
-   rcnt = load64(state + 8)
-   tmp = arena + 21120
-   cmd_out = arena + 284032 + 2048
-   say("[")
-   i = 0
-   cyc i < ecnt:
-      ep = etab + i * 1024
-      rp = rule_find_slot(rtab, rcnt, ep + 896)
-      if rp != 0:
-         expand_vars_v4(cmd_out, rp + 32, arena, ep, 1022)
-         store8(tmp, 123)
-         syscall(64, 1, tmp, 1)
-         syscall(64, 1, "directory", 9)
-         say(" : .,")
-         syscall(64, 1, "command: ", 9)
-         print_json_escaped(cmd_out, tmp)
-         syscall(64, 1, ", file: ", 8)
-         print_json_escaped(ep + 256, tmp)
-         if i + 1 < ecnt:
-            say("},")
-         else:
-            say("}")
-      i = i + 1
-   say("]")
+   n_out("}\n")
    return 0
 
-# Main entry - flat 1 MiB mmap arena (1048576 B)
-arena = syscall(222, 0, 4194304, 3, 34, 0 - 1, 0)
-if arena == 0:
-   return 1
-
-cmdbuf = arena
-tbl = arena + 4096
-rowbuf = arena + 12928
-numbuf = arena + 21120
-pairbuf = arena + 21248
-statbuf = arena + 21376
-
-argc = read_cmdline(cmdbuf, tbl)
-if argc < 2:
-   say("usage: proar_ninja <version|vercheck|hcache-get|dist|json|hash|plan|mtime|uptodate|build|-t> ...")
-   syscall(215, arena, 4194304)
-   return 1
-
-cmd = load64(tbl + 8)
-sp = pairbuf + 32
-
-if is_cmd_version(cmd, sp) == 1:
-   say("proar_ninja 1.14.0-proar v5.4.2 (Apache-2.0, zero-GC DAG + HCID v2 + O(N) bloom)")
-   arm = is_arm_host(arena + 660000)
-   if arm == 1:
-      say("scheduler: ARM64 sequential (jobs=1)")
-   else:
-      say("scheduler: non-ARM parallel available (-jN)")
-   syscall(215, arena, 4194304)
-   return 0
-
-if is_cmd_vercheck(cmd, sp) == 1:
-   if argc < 3:
-      say("usage: proar_ninja vercheck <major.minor>")
-      syscall(215, arena, 4194304)
-      return 1
-   parse_ver_pair(load64(tbl + 16), pairbuf)
-   rmaj = load64(pairbuf)
-   rmin = load64(pairbuf + 8)
-   if rmaj > 1 or (rmaj == 1 and rmin > 14):
-      say("INCOMPATIBLE")
-      syscall(215, arena, 4194304)
-      return 3
-   say("OK")
-   syscall(215, arena, 4194304)
-   return 0
-
-if set_cmd(sp, 100, 105, 115, 116, 0) == 0 and str_eq(cmd, sp) == 1:
-   if argc < 4:
-      say("usage: proar_ninja dist <a> <b>")
-      syscall(215, arena, 4194304)
-      return 1
-   d = edit_distance(load64(tbl + 16), load64(tbl + 24), rowbuf, 1024)
-   if d < 0:
-      say("proar_ninja: string too long")
-      syscall(215, arena, 4194304)
-      return 4
-   print_u64(numbuf, d)
-   say("")
-   syscall(215, arena, 4194304)
-   return 0
-
-if set_cmd(sp, 106, 115, 111, 110, 0) == 0 and str_eq(cmd, sp) == 1:
-   if argc < 3:
-      say("usage: proar_ninja json <text>")
-      syscall(215, arena, 4194304)
-      return 1
-   print_json_escaped(load64(tbl + 16), numbuf)
-   say("")
-   syscall(215, arena, 4194304)
-   return 0
-
-if set_cmd(sp, 104, 97, 115, 104, 0) == 0 and str_eq(cmd, sp) == 1:
-   if argc < 3:
-      say("usage: proar_ninja hash <text>")
-      syscall(215, arena, 4194304)
-      return 1
-   fmt_hex32(numbuf, fnv1a_32(load64(tbl + 16)))
-   syscall(64, 1, numbuf, 8)
-   say("")
-   syscall(215, arena, 4194304)
-   return 0
-
-if set_cmd(sp, 112, 108, 97, 110, 0) == 0 and str_eq(cmd, sp) == 1:
-   if argc < 3:
-      say("usage: proar_ninja plan <build.ninja>")
-      syscall(215, arena, 4194304)
-      return 1
-   rc = load_manifest_all(load64(tbl + 16), arena)
-   if rc != 0:
-      syscall(215, arena, 4194304)
-      return rc
-   out_n = topo_sort_dag(arena)
-   if out_n < 0:
-      syscall(215, arena, 4194304)
-      return 5
-   state = arena + 283776
-   say("PROAR_NINJA PLAN OK")
-   syscall(64, 1, "rules=", 6)
-   print_u64(numbuf, load64(state + 8))
-   syscall(64, 1, " vars=", 6)
-   print_u64(numbuf, load64(state + 32))
-   syscall(64, 1, " edges=", 7)
-   print_u64(numbuf, load64(state + 88))
-   syscall(64, 1, " pools=", 7)
-   print_u64(numbuf, load64(state + 64))
-   say("")
-   syscall(215, arena, 4194304)
-   return 0
-
-if set_cmd(sp, 109, 116, 105, 109, 101) == 0 and str_eq(cmd, sp) == 1:
-   if argc < 3:
-      say("usage: proar_ninja mtime <path>")
-      syscall(215, arena, 4194304)
-      return 1
-   mt = file_mtime_sec(load64(tbl + 16), statbuf)
-   if mt < 0:
-      say("MISSING")
-      syscall(215, arena, 4194304)
+fun tool_query(st, path, target):
+   load_manifest(st, path)
+   nd = node_find(st, canon(st, target))
+   if nd == 0:
+      n_err("proar_ninja: target not found\n")
       return 2
-   print_u64(numbuf, mt)
-   say("")
-   syscall(215, arena, 4194304)
+   n_out("target: ")
+   n_out(load64(nd))
+   n_out("\n")
+   e = load64(nd + 8)
+   if e != 0:
+      n_out("rule: ")
+      n_out(load64(load64(e)))
+      n_out("\ninputs:")
+      ins = load64(e + 32)
+      i = 0
+      cyc i < v_len(ins):
+         n_out(" ")
+         n_out(load64(v_at(ins, i)))
+         i = i + 1
+      n_out("\n")
+      if edge_is_phony(st, e) == 0:
+         n_out("command: ")
+         n_out(edge_var(st, e, "command"))
+         n_out("\n")
+   c = load64(nd + 16)
+   if c != 0:
+      n_out("used by:")
+      i = 0
+      cyc i < v_len(c):
+         n_out(" ")
+         n_out(edge_name(v_at(c, i)))
+         i = i + 1
+      n_out("\n")
    return 0
 
-if is_cmd_uptodate(cmd, sp) == 1:
-   if argc < 4:
-      say("usage: proar_ninja uptodate <target> <dep>")
-      syscall(215, arena, 4194304)
-      return 1
-   t_mt = file_mtime_sec(load64(tbl + 16), statbuf)
-   d_mt = file_mtime_sec(load64(tbl + 24), statbuf)
-   if t_mt >= 0 and d_mt >= 0 and t_mt >= d_mt:
-      say("UPTODATE")
-      syscall(215, arena, 4194304)
-      return 0
-   say("REBUILD")
-   syscall(215, arena, 4194304)
-   return 1
-
-if is_cmd_dash_t(cmd, sp) == 1:
-   if argc < 3:
-      say("usage: proar_ninja -t <clean|graph|query|compdb|recompact> [args]")
-      syscall(215, arena, 4194304)
-      return 1
-   sub = load64(tbl + 16)
-   if is_cmd_recompact(sub, sp) == 1:
-      rc = recompact_log(arena)
-      syscall(215, arena, 4194304)
-      return rc
-   if argc < 4:
-      say("proar_ninja: missing build.ninja for -t tool")
-      syscall(215, arena, 4194304)
-      return 1
-   if set_cmd(sp, 99, 108, 101, 97, 110) == 0 and str_eq(sub, sp) == 1:
-      rc = run_tool_clean(load64(tbl + 24), arena)
-      syscall(215, arena, 4194304)
-      return rc
-   if set_cmd(sp, 103, 114, 97, 112, 104) == 0 and str_eq(sub, sp) == 1:
-      rc = run_tool_graph(load64(tbl + 24), arena)
-      syscall(215, arena, 4194304)
-      return rc
-   if set_cmd(sp, 113, 117, 101, 114, 121) == 0 and str_eq(sub, sp) == 1:
-      if argc < 5:
-         say("usage: proar_ninja -t query <build.ninja> <target>")
-         syscall(215, arena, 4194304)
-         return 1
-      rc = run_tool_query(load64(tbl + 24), load64(tbl + 32), arena)
-      syscall(215, arena, 4194304)
-      return rc
-   if is_cmd_compdb(sub, sp) == 1:
-      rc = run_tool_compdb(load64(tbl + 24), arena)
-      syscall(215, arena, 4194304)
-      return rc
-   say("proar_ninja: unknown -t tool")
-   syscall(215, arena, 4194304)
-   return 1
-
-if set_cmd(sp, 98, 117, 105, 108, 100) == 0 and str_eq(cmd, sp) == 1:
-   if argc < 3:
-      say("usage: proar_ninja build <build.ninja> [-jN] [-kN]")
-      syscall(215, arena, 4194304)
-      return 1
-   req_j = 1
-   keep_g = 1
-   ai = 3
-   cyc ai < argc:
-      fa = load64(tbl + ai * 8)
-      if load8(fa) == 45 and load8(fa + 1) == 106:
-         req_j = parse_u64_str(fa + 2)
-      else:
-         if load8(fa) == 45 and load8(fa + 1) == 107:
-            keep_g = parse_u64_str(fa + 2)
-      ai = ai + 1
-   rc = run_dag_build(load64(tbl + 16), arena, req_j, keep_g)
-   syscall(215, arena, 4194304)
-   return rc
-
-if str_eq(cmd, "hcache-get") == 1:
-   if argc < 4:
-      say("usage: proar_ninja hcache-get <hcache_idx.bin> <SYMBOL>")
-      syscall(215, arena, 4194304)
-      return 1
-   if hcache_open_mmap(arena, load64(tbl + 16)) == 0:
-      say("MISS")
-      syscall(215, arena, 4194304)
-      return 1
-   sym_p = load64(tbl + 24)
-   hep = hcache_find_ep(arena, sym_p, c_strlen(sym_p))
-   if hep == 0:
-      say("MISS")
-      hcache_close_mmap(arena)
-      syscall(215, arena, 4194304)
-      return 1
-   hv = load64(hep + 8)
-   if hv < 0:
-      syscall(64, 1, "-", 1)
-      print_u64(numbuf, 0 - hv)
+fun emit_hex_nib(buf, v):
+   if v < 10:
+      store8(buf, 48 + v)
    else:
-      print_u64(numbuf, hv)
-   say("")
-   hcache_close_mmap(arena)
-   syscall(215, arena, 4194304)
+      store8(buf, 87 + v)
    return 0
 
-say("proar_ninja: unknown command")
-syscall(215, arena, 4194304)
-return 1
+fun print_json_escaped(s, tmp):
+   i = 0
+   cyc load8(s + i) != 0:
+      ch = load8(s + i)
+      n = 2
+      store8(tmp, 92)
+      if ch == 34 or ch == 92:
+         store8(tmp + 1, ch)
+      else:
+         if ch == 10:
+            store8(tmp + 1, 110)
+         else:
+            if ch == 13:
+               store8(tmp + 1, 114)
+            else:
+               if ch == 9:
+                  store8(tmp + 1, 116)
+               else:
+                  if ch < 32:
+                     store8(tmp + 1, 117)
+                     store8(tmp + 2, 48)
+                     store8(tmp + 3, 48)
+                     emit_hex_nib(tmp + 4, ch / 16)
+                     emit_hex_nib(tmp + 5, ch - (ch / 16) * 16)
+                     n = 6
+                  else:
+                     store8(tmp, ch)
+                     n = 1
+      n_write(1, tmp, n)
+      i = i + 1
+   return 0
+
+fun json_field(st, key, value, comma):
+   n_out("    \"")
+   n_out(key)
+   n_out("\": \"")
+   print_json_escaped(value, n_alloc(st, 8))
+   n_out("\"")
+   if comma == 1:
+      n_out(",")
+   n_out("\n")
+   return 0
+
+fun tool_compdb(st, path):
+   load_manifest(st, path)
+   cwd = n_alloc(st, 4096)
+   if syscall(17, cwd, 4096) < 0:
+      n_die("cannot read the current folder", "")
+   edges = load64(st + 56)
+   n_out("[")
+   first = 1
+   i = 0
+   cyc i < v_len(edges):
+      e = v_at(edges, i)
+      if edge_is_phony(st, e) == 0 and load64(e + 40) > 0:
+         if first == 0:
+            n_out(",")
+         first = 0
+         n_out("\n  {\n")
+         json_field(st, "directory", cwd, 1)
+         json_field(st, "command", edge_var(st, e, "command"), 1)
+         json_field(st, "file", load64(v_at(load64(e + 32), 0)), 1)
+         json_field(st, "output", edge_name(e), 0)
+         n_out("  }")
+      i = i + 1
+   n_out("\n]\n")
+   return 0
+
+fun tool_recompact(st, file):
+   if file != 0:
+      load_manifest(st, file)
+   path = log_path_for(st)
+   if file_present(path) == 0:
+      n_out("proar_ninja: no log to recompact\n")
+      return 0
+   if log_load(st, path) == 0 - 1:
+      n_die("this is not a proar_ninja log: ", path)
+   count = log_rewrite(st, path)
+   n_out("PROAR_NINJA RECOMPACT OK\n")
+   n_out("entries=")
+   n_putnum(st, count)
+   n_out("\n")
+   return 0
+
+# ---------------------------------------------------------------- small commands
+
+fun edit_distance(st, s1, s2):
+   m = n_len(s1)
+   n = n_len(s2)
+   row = n_alloc(st, (n + 1) * 8)
+   i = 0
+   cyc i <= n:
+      store64(row + i * 8, i)
+      i = i + 1
+   y = 1
+   cyc y <= m:
+      diag = load64(row)
+      store64(row, y)
+      c1 = load8(s1 + y - 1)
+      x = 1
+      cyc x <= n:
+         top = load64(row + x * 8)
+         best = diag + 1
+         if c1 == load8(s2 + x - 1):
+            best = diag
+         if top + 1 < best:
+            best = top + 1
+         if load64(row + (x - 1) * 8) + 1 < best:
+            best = load64(row + (x - 1) * 8) + 1
+         store64(row + x * 8, best)
+         diag = top
+         x = x + 1
+      y = y + 1
+   return load64(row + n * 8)
+
+fun fnv1a_hex(st, p):
+   h = h_hash(p)
+   d = n_alloc(st, 16)
+   i = 0
+   cyc i < 8:
+      nib = (h >> ((7 - i) * 4)) & 15
+      emit_hex_nib(d + i, nib)
+      i = i + 1
+   return d
+
+fun usage():
+   n_err("usage: proar_ninja build FILE [-jN] [-kN] [targets...]\n")
+   n_err("       proar_ninja plan FILE | -t <clean|graph|query|compdb|recompact> FILE\n")
+   n_err("       proar_ninja <version|vercheck|dist|json|hash|mtime|uptodate|hcache-get> ...\n")
+   return 1
+
+fun version_ok(st, v):
+   maj = n_parse_num(v)
+   i = 0
+   cyc load8(v + i) >= 48 and load8(v + i) <= 57:
+      i = i + 1
+   minv = 0
+   if load8(v + i) == 46:
+      minv = n_parse_num(v + i + 1)
+   if maj > 1 or (maj == 1 and minv > 14):
+      n_out("INCOMPATIBLE\n")
+      return 3
+   n_out("OK\n")
+   return 0
+
+fun arg(st, i):
+   return load64(load64(st + 24) + i * 8)
+
+fun cmd_build(st):
+   argc = load64(st + 32)
+   if argc < 3:
+      return usage()
+   jobs = 1
+   keep = 1
+   names = v_new(st)
+   i = 3
+   cyc i < argc:
+      a = arg(st, i)
+      if load8(a) == 45:
+         digits = a + 2
+         if load8(a + 1) != 0 and load8(a + 2) == 0 and i + 1 < argc:
+            i = i + 1
+            digits = arg(st, i)
+         v = n_parse_num(digits)
+         if load8(a + 1) == 106 and v >= 0:
+            jobs = v
+         else:
+            if load8(a + 1) == 107 and v >= 0:
+               keep = v
+            else:
+               n_die("unknown option: ", a)
+      else:
+         v_push(st, names, a)
+      i = i + 1
+   if jobs == 0:
+      jobs = 4
+   if jobs > 16:
+      jobs = 16
+   if jobs > 1:
+      if is_arm64(st) == 1:
+         n_err("proar_ninja: note: 64-bit ARM builds run one command at a time to save memory\n")
+         jobs = 1
+   store64(st + 136, jobs)
+   store64(st + 144, keep)
+   load_manifest(st, arg(st, 2))
+   run_build(st, names)
+   return summary(st)
+
+fun cmd_tool(st):
+   argc = load64(st + 32)
+   if argc < 3:
+      return usage()
+   sub = arg(st, 2)
+   if n_eq(sub, "recompact") == 1:
+      file = 0
+      if argc > 3:
+         file = arg(st, 3)
+      return tool_recompact(st, file)
+   if argc < 4:
+      n_err("proar_ninja: missing build file for -t ")
+      n_err(sub)
+      n_err("\n")
+      return 1
+   file = arg(st, 3)
+   if n_eq(sub, "clean") == 1:
+      return tool_clean(st, file)
+   if n_eq(sub, "graph") == 1:
+      return tool_graph(st, file)
+   if n_eq(sub, "compdb") == 1:
+      return tool_compdb(st, file)
+   if n_eq(sub, "query") == 1:
+      if argc < 5:
+         return usage()
+      return tool_query(st, file, arg(st, 4))
+   n_err("proar_ninja: unknown -t tool\n")
+   return 1
+
+fun cmd_hcache_get(st):
+   if load64(st + 32) < 4:
+      return usage()
+   if hcache_open(st, arg(st, 2)) == 0:
+      n_out("MISS\n")
+      return 1
+   sym = arg(st, 3)
+   hep = hcache_find(st, sym, n_len(sym))
+   if hep == 0:
+      n_out("MISS\n")
+      return 1
+   n_putnum(st, load64(hep + 8))
+   n_out("\n")
+   return 0
+
+fun dispatch(st):
+   argc = load64(st + 32)
+   if argc < 2:
+      return usage()
+   cmd = arg(st, 1)
+   if n_eq(cmd, "build") == 1:
+      return cmd_build(st)
+   if n_eq(cmd, "-t") == 1:
+      return cmd_tool(st)
+   if n_eq(cmd, "plan") == 1:
+      if argc < 3:
+         return usage()
+      return tool_plan(st, arg(st, 2))
+   if n_eq(cmd, "version") == 1 or n_eq(cmd, "--version") == 1:
+      n_out("proar_ninja 1.14.0-proar v6.0 (Apache-2.0)\n")
+      if is_arm64(st) == 1:
+         n_out("scheduler: ARM64 sequential (jobs=1)\n")
+      else:
+         n_out("scheduler: non-ARM parallel available (-jN)\n")
+      return 0
+   if n_eq(cmd, "vercheck") == 1:
+      if argc < 3:
+         return usage()
+      return version_ok(st, arg(st, 2))
+   if n_eq(cmd, "dist") == 1:
+      if argc < 4:
+         return usage()
+      n_putnum(st, edit_distance(st, arg(st, 2), arg(st, 3)))
+      n_out("\n")
+      return 0
+   if n_eq(cmd, "json") == 1:
+      if argc < 3:
+         return usage()
+      print_json_escaped(arg(st, 2), n_alloc(st, 8))
+      n_out("\n")
+      return 0
+   if n_eq(cmd, "hash") == 1:
+      if argc < 3:
+         return usage()
+      n_out(fnv1a_hex(st, arg(st, 2)))
+      n_out("\n")
+      return 0
+   if n_eq(cmd, "mtime") == 1:
+      if argc < 3:
+         return usage()
+      m = stat_ns(st, arg(st, 2))
+      if m < 0:
+         n_out("MISSING\n")
+         return 2
+      n_putnum(st, m / 1000000000)
+      n_out("\n")
+      return 0
+   if n_eq(cmd, "uptodate") == 1:
+      if argc < 4:
+         return usage()
+      t = stat_ns(st, arg(st, 2))
+      d = stat_ns(st, arg(st, 3))
+      if t >= 0 and d >= 0 and t >= d:
+         n_out("UPTODATE\n")
+         return 0
+      n_out("REBUILD\n")
+      return 1
+   if n_eq(cmd, "hcache-get") == 1:
+      return cmd_hcache_get(st)
+   return usage()
+
+fun main_entry():
+   st = n_map(4096)
+   store64(st + 128, n_alloc(st, 256))
+   store64(st + 40, scope_new(st, 0))
+   store64(st + 48, h_new(st, 65536))
+   store64(st + 56, v_new(st))
+   store64(st + 64, v_new(st))
+   store64(st + 72, h_new(st, 64))
+   store64(st + 80, h_new(st, 8192))
+   store64(st + 160, v_new(st))
+   store64(st + 168, v_new(st))
+   store64(st + 280, v_new(st))
+   info = n_alloc(st, 16)
+   buf = read_file("/proc/self/cmdline", info)
+   if buf == 0:
+      n_die("cannot read /proc/self/cmdline", "")
+   argv = v_new(st)
+   i = 0
+   cyc i < load64(info):
+      v_push(st, argv, s_dup(st, buf + i))
+      i = i + n_len(buf + i) + 1
+   list = n_alloc(st, (v_len(argv) + 1) * 8)
+   i = 0
+   cyc i < v_len(argv):
+      store64(list + i * 8, v_at(argv, i))
+      i = i + 1
+   store64(st + 24, list)
+   store64(st + 32, v_len(argv))
+   syscall(94, dispatch(st))
+   return 0
+
+main_entry()
+return 0
