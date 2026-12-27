@@ -267,6 +267,13 @@ jobs:
             chmod +x "out/cc1/$t"
           done
           python3 tests/soong/check_soong.py out/cc1
+          # the short form builds the same tree and hands over the program
+          mkdir -p aosp-demo/src
+          printf 'cc_binary {\n    name: "hello",\n    srcs: ["main.c"],\n}\n' > aosp-demo/src/Android.bp
+          printf 'int main(void) { return 7; }\n' > aosp-demo/src/main.c
+          out/cc1/proar -aosp -comp -source:"$PWD/aosp-demo/src" -out:aosp-demo/result
+          set +e; aosp-demo/result/hello; rc=$?; set -e
+          test "$rc" = 7
       - name: Compile and link with the compiler alone, then run the program
         run: |
           printf 'int main(void){ int s = 0; for (int i = 1; i <= 100; i++) s += i; return s == 5050 ? 7 : 1; }\n' > t.c

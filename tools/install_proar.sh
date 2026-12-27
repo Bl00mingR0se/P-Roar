@@ -11,6 +11,10 @@ for t in inq_imgbuild proar proar_aapt proar_abi_a64 proar_aidl proar_apex proar
     echo "Installed $t"
   fi
 done
+if [ -x "$PREFIX/bin/proar" ]; then
+  ln -sf proar "$PREFIX/bin/P-Roar"
+  echo "P-Roar is also a command"
+fi
 if [ -f "$SRC/android_public.tbl" ]; then
   cp -f "$SRC/android_public.tbl" "$PREFIX/bin/android_public.tbl"
   echo "Installed the Android attribute table for proar_aapt"

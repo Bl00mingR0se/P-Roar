@@ -76,6 +76,26 @@ with zipfile.ZipFile(a[a.index("-d") + 1], "w") as z:
     z.writestr("META-INF/main.kotlin_module", b"x")
 '''
 
+FAKE_GIT = '''#!/usr/bin/env python3
+# stand-in for git: checks the arguments and "fetches" a copy of $FAKE_REPO
+import os, shutil, sys
+a = sys.argv[1:]
+open(sys.argv[0] + ".log", "a").write(" ".join(a) + "\\n")
+assert a[:6] == ["-c", "core.symlinks=false", "-c", "protocol.ext.allow=never", "-c", "fetch.fsckObjects=true"], a
+a = a[6:]
+cwd = None
+if a[0] == "-C":
+    cwd, a = a[1], a[2:]
+if a[0] == "init":
+    os.makedirs(a[-1], exist_ok=True)
+elif a[0] == "fetch":
+    assert "--" in a and a[-2].startswith("https://"), a
+    open(os.path.join(cwd, ".fetched"), "w").write(a[-1])
+elif a[0] == "checkout":
+    shutil.copytree(os.environ["FAKE_REPO"], cwd, dirs_exist_ok=True)
+elif a[0] == "rev-parse":
+    print(os.environ.get("FAKE_HEAD") or open(os.path.join(cwd, ".fetched")).read())
+'''
 M = '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.proar.%s">\n  <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="36"/>\n  <application android:hasCode="%s"%s>\n%s  </application>\n</manifest>\n'
 ACT = '    <activity android:name="%s" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity>\n'
 
@@ -99,6 +119,7 @@ with tempfile.TemporaryDirectory() as t:
     shutil.copy(os.path.join(BINDIR, "android_public.tbl"), mods)
     script(os.path.join(tools, "d8"), FAKE_D8)
     script(os.path.join(tools, "kotlinc"), FAKE_KOTLINC)
+    script(os.path.join(tools, "git"), FAKE_GIT)
     with zipfile.ZipFile(os.path.join(t, "sdk/lib/kotlin-stdlib.jar"), "w") as z:
         z.writestr("kotlin/stdlib.txt", b"x")
     real_jar = JAR
@@ -333,6 +354,66 @@ public class Main extends Activity {
     r = run("--module:zip", "pack", "z2.apk", "AndroidManifest.xml=native/AndroidManifest.xml")
     if r.returncode or not os.path.exists(os.path.join(t, "z2.apk")):
         fail("--module:zip pass-through " + r.stderr)
+    # the short form: -apk -comp -module: -source: -out: -name:
+    repo = os.path.join(t, "repo")
+    main = os.path.join(repo, "app/src/main")
+    write(repo, "app/build.gradle", "plugins {}\n")
+    write(main, "AndroidManifest.xml", (M % ("g", "false", "", ACT % "android.app.NativeActivity")).replace(
+        'package="org.proar.g"', 'package="org.proar.g" android:versionName="3.1"'))
+    write(main, "jniLibs/arm64-v8a/libg.so", b"\x7fELF" + os.urandom(3000))
+    write(main, "jniLibs/armeabi-v7a/lib32.so", b"\x7fELF" + os.urandom(3000))
+    write(main, "assets/a.txt", "asset\n")
+    fake = {"FAKE_REPO": repo}
+    url = "-source:https://example.invalid/someone/demo.git"
+    commit = "-hash:" + "AB12" * 10
+    want = ["AndroidManifest.xml", "lib/arm64-v8a/libg.so", "assets/a.txt"]  # never the 32-bit library
+    r = run("-apk", "-comp", "-module:manifest, zip, sign", url, commit, "-out:res/apks", extra=fake)
+    made = os.path.join(t, "res/apks/org.proar.g-3.1-debug.apk")
+    if r.returncode or not os.path.exists(made):
+        fail("url build " + r.stdout[-300:] + r.stderr[-300:])
+    else:
+        apk_ok(made, want)
+        if "source verified, commit " + "ab12" * 10 not in r.stdout or "Gradle project" not in r.stdout:
+            fail("url build output " + r.stdout)
+        if "fetch -q --depth 1 -- https://example.invalid/someone/demo.git " + "ab12" * 10 not in open(os.path.join(tools, "git.log")).read():
+            fail("git arguments " + open(os.path.join(tools, "git.log")).read())
+    r = run(url, commit, "-out:res/apks", "-name:Mine.apk", extra=fake)  # again: the old clone is replaced
+    if r.returncode or not os.path.exists(os.path.join(t, "res/apks/Mine.apk")):
+        fail("-name: " + r.stderr[-300:])
+    r = run("-apk", "-comp", "-module:", "manifest,", "zip,", "sign", "-source:native", "-out:~/built", "-name:n_1-2.x")
+    if r.returncode or not os.path.exists(os.path.join(home, "built/n_1-2.x.apk")):
+        fail("unquoted module list and ~ " + r.stderr[-300:])
+    os.remove(out)
+    r = run("-apk", "-comp", "-source:native")
+    if r.returncode or not os.path.exists(out) or open(out, "rb").read() != first:
+        fail("-source: alone " + r.stderr[-300:])
+    r = run("-source:native", "-release", "-name:Rel", extra={"HOME": nohome})
+    if r.returncode or not os.path.exists(os.path.join(native, "build/Rel-unsigned.apk")) or "Rel.apk" not in r.stdout:
+        fail("short release " + r.stdout + r.stderr[-300:])
+    short_halts = [(["-source:native", "-name:" + n], "takes only letters, digits and . _ -") for n in
+                   ("a;b", "a b", "x+y", "a*b", "a|b", "a&b", "$(id)", "`id`", "a>b", "a=b", "../x", "a/b", "-x", ".x", "a%b", "~x", "a!b")]
+    short_halts += [
+        ([url], "only fetched with -hash:"),
+        ([url, "-hash:abc123"], "full commit hash"),
+        ([url, "-hash:" + "g" * 40], "full commit hash"),
+        (["-source:native", commit], "-hash: is for https sources"),
+        (["-source:http://example.invalid/x"], "only https"),
+        (["-source:nothing-here"], "no such folder"),
+        (["-source:native/assets/a.txt"], "archives are not read yet"),
+        (["-apk"], "no -source: given"),
+        (["-apk", "native"], "not a setting"),
+        (["-source:native", "-colour:red"], "unknown setting"),
+        (["-source:native", "-module:zip, sign"], 'modules: manifest\n  Hint: proar -apk -comp -module:"manifest, zip, sign" -source:native'),
+        (["-aosp", "-source:native"], "needs an Android.bp tree"),
+        (["-source:empty"], "cannot build this yet"),
+    ]
+    for args, msg in short_halts:
+        r = run(*args, extra=fake)
+        if r.returncode != 1 or msg not in r.stderr:
+            fail("halt %s rc %d %r" % (args, r.returncode, r.stderr[-300:]))
+    r = run(url, commit, "-out:res/apks", extra=dict(fake, FAKE_HEAD="0" * 40))
+    if r.returncode != 1 or "does not match -hash:" not in r.stderr or os.path.exists(os.path.join(t, "res/apks/.proar-src/demo")):
+        fail("wrong commit " + r.stderr[-300:])
     # module pass-through
     r = run("--zip", "pack", "z.apk", "AndroidManifest.xml=native/AndroidManifest.xml")
     if r.returncode or not os.path.exists(os.path.join(t, "z.apk")):
@@ -340,6 +421,6 @@ public class Main extends Activity {
     r = run("--manifest", "native/AndroidManifest.xml", "m.bin")
     if r.returncode or open(os.path.join(t, "m.bin"), "rb").read(2) != b"\x03\x00":
         fail("--manifest pass-through " + r.stderr)
-print("PROAR %s bad=%d (%d halt cases; d8 and kotlinc are stand-ins here%s)" % ("OK" if bad == 0 else "FAIL", bad, len(halts) + len(module_halts) + 1,
+print("PROAR %s bad=%d (%d halt cases; d8 and kotlinc are stand-ins here%s)" % ("OK" if bad == 0 else "FAIL", bad, len(halts) + len(module_halts) + len(short_halts) + 2,
       "; so is the core library jar" if stand_in else ""))
 sys.exit(1 if bad else 0)

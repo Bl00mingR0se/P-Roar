@@ -519,11 +519,16 @@ fun p_needs(st, has_res, kt, java):
       i = i + 1
    if load8(missing) != 0:
       line = p_cat("proar --module:\"", need, "\" ")
-      p_halt("this build also needs these modules:", missing, p_cat(line, load64(st + 16), ""))
+      end = load64(st + 16)
+      if load64(st + 144) == 1:
+         line = p_cat("proar -apk -comp -module:\"", need, "\" -source:")
+         end = load64(st + 152)
+      p_halt("this build also needs these modules:", missing, p_cat(line, end, ""))
    return 0
 
 # ---- the app's own name, for the default output file
-# only letters, digits and . _ + - may go into a file name
+# only letters, digits and . _ - may go into a file name, so no shell or math
+# operator can; it may not start with . or -
 fun p_safe(s, n):
    if n < 1 or n > 120:
       return 0
@@ -539,7 +544,7 @@ fun p_safe(s, n):
          ok = 1
       if c >= 97 and c <= 122:
          ok = 1
-      if c == 46 or c == 95 or c == 43 or c == 45:
+      if c == 46 or c == 95 or c == 45:
          ok = 1
       if ok == 0:
          return 0
@@ -920,6 +925,7 @@ fun p_java(st, jar, kotlin):
    p_add2(av, "-source", "21")
    p_add2(av, "-target", "21")
    p_add2(av, "-encoding", "UTF-8")
+   p_add(av, "-proc:none")
    p_add2(av, "-classpath", cp)
    p_add2(av, "-d", classes)
    p_add(av, p_cat("@", listfile, ""))
@@ -1061,6 +1067,9 @@ fun p_apk(st):
       p_add2(av, "-C", p_cat(work, "/dex", ""))
    if p_isdir(p_cat(app, "/lib", "")) == 1:
       p_add(av, p_cat("lib/=", app, "/lib"))
+   else:
+      if p_isdir(p_cat(app, "/jniLibs/arm64-v8a", "")) == 1:
+         p_add(av, p_cat("lib/arm64-v8a/=", app, "/jniLibs/arm64-v8a"))
    if p_isdir(p_cat(app, "/assets", "")) == 1:
       p_add(av, p_cat("assets/=", app, "/assets"))
    p_step(st, "packing", av)
@@ -1095,6 +1104,10 @@ fun p_split(buf, len, out, max):
 
 fun p_usage():
    p_out("P-Roar\n")
+   p_out("  proar -apk -comp -module:\"NAME, NAME\" -source:FOLDER_OR_URL -out:FOLDER -name:NAME\n")
+   p_out("    only -source: is needed; -aosp builds an Android.bp tree instead of an app\n")
+   p_out("    an https -source: also needs -hash:FULL_COMMIT_HASH, which is verified\n")
+   p_out("    also -release, -android-jar:JAR, -ks:FILE\n")
    p_out("  proar --apk APPDIR [-o OUT.apk] [--release] [--ks FILE] [--key PEM --cert PEM]\n")
    p_out("        [--android-jar JAR] [--kotlin-stdlib JAR] [--min-sdk N] [--target-sdk N]\n")
    p_out("  proar --aosp [FOLDER] [targets...]   build the Android.bp tree in FOLDER\n")
@@ -1162,6 +1175,435 @@ fun p_apk_options(st, argc, args):
          i = i + 2
    return 0
 
+# ---- the short form, the main way to call P-Roar:
+#   proar -apk -comp -module:"a, b" -source:FOLDER_OR_URL -out:FOLDER -name:NAME
+# Only -source: has to be given.
+fun p_setting(i):
+   if i == 0:
+      return "module"
+   if i == 1:
+      return "source"
+   if i == 2:
+      return "out"
+   if i == 3:
+      return "name"
+   if i == 4:
+      return "android-jar"
+   if i == 5:
+      return "kotlin-stdlib"
+   if i == 6:
+      return "ks"
+   if i == 7:
+      return "key"
+   if i == 8:
+      return "cert"
+   if i == 9:
+      return "min-sdk"
+   if i == 10:
+      return "target-sdk"
+   if i == 11:
+      return "hash"
+   return 0
+
+# the argument without its one or two leading dashes, or 0 when it has none
+fun p_bare(a):
+   if load8(a) != 45:
+      return 0
+   a = a + 1
+   if load8(a) == 45:
+      a = a + 1
+   return a
+
+# the shell does not expand ~ after a colon, so it is done here
+fun p_home_path(st, v):
+   if load8(v) != 126:
+      return v
+   if load8(v + 1) != 0 and load8(v + 1) != 47:
+      return v
+   home = p_env(st, "HOME")
+   if home == 0:
+      return v
+   return p_cat(home, v + 1, "")
+
+fun p_is_short(argc, args):
+   if argc < 2:
+      return 0
+   first = load64(args + 8)
+   if p_eq(first, "-apk") == 1 or p_eq(first, "-aosp") == 1 or p_eq(first, "-gki") == 1:
+      return 1
+   if p_eq(first, "-comp") == 1 or p_starts(first, "-module:") == 1:
+      return 1
+   i = 1
+   cyc i < argc:
+      a = load64(args + i * 8)
+      if p_starts(a, "-source:") == 1 or p_starts(a, "--source:") == 1:
+         return 1
+      i = i + 1
+   return 0
+
+# opts: 0 kind (1 apk, 2 aosp), 8 modules, 16 source, 24 out, 32 name, 40 hash
+fun p_read_short(st, argc, args, opts):
+   i = 1
+   cyc i < argc:
+      a = load64(args + i * 8)
+      k = p_bare(a)
+      if k == 0:
+         p_halt("not a setting: ", a, "settings start with a dash, such as -source:FOLDER")
+      hit = 0
+      if p_eq(k, "apk") == 1:
+         store64(opts, 1)
+         hit = 1
+      if p_eq(k, "aosp") == 1:
+         store64(opts, 2)
+         hit = 1
+      if p_eq(k, "gki") == 1:
+         store64(opts, 2)
+         hit = 1
+      if p_eq(k, "comp") == 1:
+         hit = 1
+      if p_eq(k, "release") == 1:
+         store64(st + 32, 1)
+         hit = 1
+      if hit == 0:
+         which = 0 - 1
+         v = 0
+         j = 0
+         cyc p_setting(j) != 0:
+            word = p_setting(j)
+            n = p_len(word)
+            if p_starts(k, word) == 1:
+               if load8(k + n) == 58:
+                  which = j
+                  v = k + n + 1
+            j = j + 1
+         if which < 0:
+            p_halt("unknown setting: ", a, "proar with no arguments shows the settings")
+         if load8(v) == 0:
+            if i + 1 >= argc:
+               p_halt("a value is missing after ", a, "write it right after the colon")
+            i = i + 1
+            v = load64(args + i * 8)
+         if which == 0:
+            # "and" does not short-circuit, so test the index before reading
+            more = 1
+            cyc more == 1:
+               more = 0
+               if i + 1 < argc:
+                  next = load64(args + (i + 1) * 8)
+                  if load8(next) != 45:
+                     i = i + 1
+                     v = p_cat(v, ", ", next)
+                     more = 1
+         else:
+            if which != 3:
+               v = p_home_path(st, v)
+         if which < 4:
+            store64(opts + 8 + which * 8, v)
+         if which == 4:
+            store64(st + 64, v)
+         if which == 5:
+            store64(st + 72, v)
+         if which == 6:
+            store64(st + 40, v)
+         if which == 7:
+            store64(st + 48, v)
+         if which == 8:
+            store64(st + 56, v)
+         if which == 9:
+            store64(st + 80, v)
+            store64(st + 112, 1)
+         if which == 10:
+            store64(st + 88, v)
+            store64(st + 112, 1)
+         if which == 11:
+            store64(opts + 40, v)
+      i = i + 1
+   return 0
+
+# mkdir -p
+fun p_mkdirs(path):
+   n = p_len(path)
+   part = p_cat(path, "", "")
+   i = 1
+   cyc i < n:
+      if load8(part + i) == 47:
+         store8(part + i, 0)
+         p_mkdir(part, 493)
+         store8(part + i, 47)
+      i = i + 1
+   p_mkdir(part, 493)
+   return 0
+
+# the last part of a repository URL, without .git
+fun p_repo_name(url):
+   end = p_len(url)
+   cyc end > 0 and load8(url + end - 1) == 47:
+      end = end - 1
+   at = end
+   cyc at > 0 and load8(url + at - 1) != 47:
+      at = at - 1
+   n = end - at
+   if n > 4:
+      if p_starts(url + end - 4, ".git") == 1:
+         n = n - 4
+   if p_safe(url + at, n) == 0:
+      return "source"
+   name = p_alloc(4096)
+   i = 0
+   cyc i < n:
+      store8(name + i, load8(url + at + i))
+      i = i + 1
+   return name
+
+# a full commit hash in lower case (40 or 64 hex digits), or 0
+fun p_commit(v):
+   n = p_len(v)
+   if n != 40 and n != 64:
+      return 0
+   h = p_alloc(4096)
+   i = 0
+   cyc i < n:
+      c = load8(v + i)
+      if c >= 65 and c <= 70:
+         c = c + 32
+      ok = 0
+      if c >= 48 and c <= 57:
+         ok = 1
+      if c >= 97 and c <= 102:
+         ok = 1
+      if ok == 0:
+         return 0
+      store8(h + i, c)
+      i = i + 1
+   return h
+
+# git with objects checked on arrival and links checked out as plain files
+fun p_git(st, dir):
+   av = p_args(p_tool(st, "git", "pkg install git"))
+   p_add2(av, "-c", "core.symlinks=false")
+   p_add2(av, "-c", "protocol.ext.allow=never")
+   p_add2(av, "-c", "fetch.fsckObjects=true")
+   if dir != 0:
+      p_add2(av, "-C", dir)
+   return av
+
+# fetch exactly the commit -hash: names into DIR/.proar-src, then check that it
+# is what was checked out. Nothing from the repository is run.
+fun p_fetch(st, url, dir, hash):
+   root = p_cat(dir, "/.proar-src", "")
+   p_mkdir(root, 493)
+   dest = p_cat(root, "/", p_repo_name(url))
+   mark = p_cat(dest, ".proar-made", "")
+   if p_exists(dest) == 1:
+      if p_exists(mark) == 0:
+         p_halt("this folder was not made by P-Roar: ", dest, "move it away, then build again")
+      p_rmtree(dest, 0)
+   syscall(57, p_create(mark, 420))
+   av = p_git(st, 0)
+   p_add2(av, "init", "-q")
+   if p_len(hash) == 64:
+      p_add(av, "--object-format=sha256")
+   p_add2(av, "--", dest)
+   p_step(st, "preparing the source folder", av)
+   av = p_git(st, dest)
+   p_add2(av, "fetch", "-q")
+   p_add2(av, "--depth", "1")
+   p_add(av, "--")
+   p_add2(av, url, hash)
+   p_step(st, "fetching the source", av)
+   av = p_git(st, dest)
+   p_add2(av, "checkout", "-q")
+   p_add2(av, "--detach", "FETCH_HEAD")
+   p_step(st, "checking out the source", av)
+   head = p_cat(root, "/head.txt", "")
+   av = p_git(st, dest)
+   p_add2(av, "rev-parse", "HEAD")
+   if p_run(st, av, head) != 0:
+      p_halt("cannot read the fetched commit in ", dest, "the message above says why")
+   got = p_read(head, 255, 0)
+   i = 0
+   cyc load8(got + i) != 0 and load8(got + i) != 10:
+      i = i + 1
+   store8(got + i, 0)
+   syscall(35, 0 - 100, head, 0)
+   if p_eq(got, hash) == 0:
+      p_rmtree(dest, 0)
+      p_halt("the fetched source does not match -hash:, it was removed. Got ", got, "check the address and the hash")
+   p_out("proar: source verified, commit ")
+   p_out(got)
+   p_out("\n")
+   return dest
+
+# the folder that holds AndroidManifest.xml, res/, java/ and kotlin/, or 0
+fun p_app_dir(src):
+   if p_exists(p_cat(src, "/AndroidManifest.xml", "")) == 1:
+      return src
+   main = p_cat(src, "/app/src/main", "")
+   if p_exists(p_cat(main, "/AndroidManifest.xml", "")) == 1:
+      return main
+   main = p_cat(src, "/src/main", "")
+   if p_exists(p_cat(main, "/AndroidManifest.xml", "")) == 1:
+      return main
+   return 0
+
+fun p_gradle(src):
+   n = p_exists(p_cat(src, "/build.gradle", "")) + p_exists(p_cat(src, "/build.gradle.kts", ""))
+   n = n + p_exists(p_cat(src, "/app/build.gradle", "")) + p_exists(p_cat(src, "/app/build.gradle.kts", ""))
+   if n > 0:
+      p_out("proar: note: this is a Gradle project; libraries and settings in its build files are not read yet\n")
+   return 0
+
+# the file -name: asks for, without .apk
+fun p_wanted_name(name):
+   n = p_len(name)
+   v = p_cat(name, "", "")
+   if n > 4:
+      if p_ends(v, ".apk") == 1:
+         n = n - 4
+         store8(v + n, 0)
+   if p_safe(v, n) == 0:
+      p_halt("-name: takes only letters, digits and . _ - (no operators or spaces): ", name, "start it with a letter, digit or _")
+   return v
+
+fun p_absolute(path):
+   if load8(path) == 47:
+      return path
+   here = p_alloc(8192)
+   if syscall(17, here, 8000) < 0:
+      p_halt("cannot tell which folder this is", "", "give a full path")
+   return p_cat(here, "/", path)
+
+# copy the programs in DIR/out_soong/bin to OUT, ready to run
+fun p_deliver(st, out):
+   if p_isdir("out_soong/bin") == 0:
+      p_out("proar: there are no programs to copy; libraries are under out_soong/\n")
+      return 0
+   fd = syscall(56, 0 - 100, "out_soong/bin", 16384, 0)
+   buf = p_alloc(65536)
+   more = 1
+   cyc more == 1:
+      r = syscall(61, fd, buf, 65536)
+      if r <= 0:
+         more = 0
+      at = 0
+      cyc at < r:
+         d = buf + at
+         if load8(d + 18) == 8:
+            to = p_cat(out, "/", d + 19)
+            p_copy(p_cat("out_soong/bin/", d + 19, ""), to)
+            syscall(53, 0 - 100, to, 493, 0)
+            p_out("proar: built ")
+            p_out(to)
+            p_out("\n")
+         at = at + load8(d + 16) + load8(d + 17) * 256
+   syscall(57, fd)
+   return 0
+
+# Soong only takes paths inside the source folder, so the build runs there
+fun p_aosp_short(st, src, out):
+   if out != 0:
+      out = p_absolute(out)
+   if syscall(49, src) < 0:
+      p_halt("cannot open the folder ", src, "check -source:")
+   three = p_alloc(64)
+   p_aosp(st, 2, three)
+   if out != 0:
+      p_deliver(st, out)
+   else:
+      p_out("proar: built under ")
+      p_out(src)
+      p_out("/out_soong/\n")
+   return 0
+
+fun p_short(st, argc, args):
+   opts = p_alloc(4096)
+   p_read_short(st, argc, args, opts)
+   kind = load64(opts)
+   list = load64(opts + 8)
+   source = load64(opts + 16)
+   out = load64(opts + 24)
+   name = load64(opts + 32)
+   if list == 0:
+      list = "all"
+   p_check_list(list)
+   if name != 0:
+      p_wanted_name(name)
+   if source == 0:
+      p_halt("no -source: given", "", "such as -source:~/myapp or -source:https://github.com/NAME/APP")
+   src = source
+   if p_starts(source, "http://") == 1:
+      p_halt("only https addresses are fetched: ", source, "use https://")
+   hash = load64(opts + 40)
+   remote = p_starts(source, "https://")
+   if remote == 1:
+      if hash == 0:
+         p_halt("an address is only fetched with -hash: ", source, "add -hash: and the full commit hash you trust")
+      hash = p_commit(hash)
+      if hash == 0:
+         p_halt("-hash: must be a full commit hash: ", load64(opts + 40), "40 or 64 hex digits, not shortened")
+   else:
+      if hash != 0:
+         p_halt("-hash: is for https sources", "", "leave it out for a folder")
+   if out != 0:
+      p_mkdirs(out)
+   if remote == 1:
+      if out == 0:
+         here = p_alloc(8192)
+         if syscall(17, here, 8000) < 0:
+            p_halt("cannot tell which folder this is", "", "give -out:FOLDER")
+         out = here
+      src = p_fetch(st, source, out, hash)
+   else:
+      if p_isdir(src) == 0:
+         if p_exists(src) == 1:
+            p_halt("-source: must be a folder or an https address: ", src, "archives are not read yet; unpack it first")
+         p_halt("no such folder: ", src, "check -source:")
+   app = p_app_dir(src)
+   bp = p_exists(p_cat(src, "/Android.bp", ""))
+   if bp == 0 and p_exists(p_cat(src, "/arch/arm64/configs", "")) == 1:
+      p_halt("P-Roar cannot build a kernel yet: ", source, "its C compiler does not handle all the C a kernel uses")
+   if kind == 0:
+      if app != 0:
+         kind = 1
+      else:
+         if bp == 1:
+            kind = 2
+         else:
+            p_halt("no AndroidManifest.xml or Android.bp in ", source, "P-Roar cannot build this yet")
+   if kind == 2:
+      if name != 0:
+         p_halt("-name: is for APKs: ", name, "programs from Android.bp keep the names it gives them")
+      if bp == 0:
+         p_halt("no Android.bp in ", source, "-aosp needs an Android.bp tree")
+      if p_listed(list, "soong") == 0 or p_listed(list, "ninja") == 0:
+         p_halt("an Android.bp tree needs the modules soong and ninja", "", "use -module:\"soong, ninja\"")
+      p_aosp_short(st, src, out)
+      return 0
+   if app == 0:
+      p_halt("no AndroidManifest.xml in ", source, "-apk needs an app")
+   p_gradle(src)
+   store64(st + 16, app)
+   store64(st + 136, list)
+   store64(st + 144, 1)
+   store64(st + 152, source)
+   if out != 0 or name != 0:
+      if out == 0:
+         out = p_cat(app, "/build", "")
+         p_mkdirs(out)
+      tail = "-debug.apk"
+      if load64(st + 32) == 1:
+         tail = "-release-unsigned.apk"
+      if name != 0:
+         base = p_wanted_name(name)
+         tail = ".apk"
+         if load64(st + 32) == 1:
+            tail = "-unsigned.apk"
+      else:
+         base = p_app_name(app)
+      store64(st + 24, p_cat(p_cat(out, "/", base), tail, ""))
+   p_apk(st)
+   return 0
+
 fun proar_cli():
    st = p_alloc(4096)
    len = p_alloc(4096)
@@ -1186,6 +1628,8 @@ fun proar_cli():
    if argc < 2:
       return p_usage()
    first = load64(args + 8)
+   if p_is_short(argc, args) == 1:
+      return p_short(st, argc, args)
    if p_starts(first, "--module:") == 1:
       return p_module_call(st, argc, args)
    return p_dispatch(st, first, argc, args)
@@ -1221,6 +1665,18 @@ fun p_dispatch(st, first, argc, args):
    p_err("\n  Hint: proar --list\n")
    return 1
 
+# every name must be a module; returns how many there are
+fun p_check_list(list):
+   count = 0
+   cyc p_item(list, count) != 0:
+      name = p_item(list, count)
+      if p_row(name) == 0 and p_eq(name, "apk") == 0 and p_eq(name, "aosp") == 0 and p_eq(name, "all") == 0:
+         p_halt("unknown module: ", name, "proar --list")
+      count = count + 1
+   if count == 0:
+      p_halt("no module named", "", "for example -module:\"manifest, zip, sign\"")
+   return count
+
 # --module:"a" runs one module with the arguments after it.
 # --module:"a, b, c" builds a source folder using those modules.
 fun p_module_call(st, argc, args):
@@ -1231,14 +1687,7 @@ fun p_module_call(st, argc, args):
          return p_usage()
       list = load64(args + 16)
       from = 3
-   count = 0
-   cyc p_item(list, count) != 0:
-      name = p_item(list, count)
-      if p_row(name) == 0 and p_eq(name, "apk") == 0 and p_eq(name, "aosp") == 0 and p_eq(name, "all") == 0:
-         p_halt("unknown module: ", name, "proar --list")
-      count = count + 1
-   if count == 0:
-      p_halt("no module named after --module:", "", "for example --module:\"zip\"")
+   count = p_check_list(list)
    view = args + (from - 2) * 8
    left = argc - (from - 2)
    if count == 1 and p_eq(p_item(list, 0), "all") == 0:
