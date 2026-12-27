@@ -38,7 +38,7 @@ def stand_in_platform(jar, out):
                 if n.startswith("classes/") and m not in seen and (m.startswith(("java/lang/invoke/", "java/lang/runtime/")) or m == "java/lang/Record.class"):
                     z.writestr(m, src.read(n))
     return os.path.join(out, "android.jar")
-MODULES = ["proar_aapt", "proar_zip", "proar_sign", "proar_kotlin", "proar_unpack"]
+MODULES = ["proar_aapt", "proar_zip", "proar_sign", "proar_kotlin", "proar_unpack", "proar_ktc"]
 bad = 0
 
 

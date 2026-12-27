@@ -1,0 +1,1485 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
+# proar_ktc: P-Roar's own Kotlin compiler, front end (lexer and parser).
+#
+#   proar_ktc FILE.kt OUTDIR [METADATA-VERSION]
+#
+# The metadata version is what the @Metadata note claims, 2.2 unless given. A
+# Kotlin compiler reads its own version and one newer at most.
+#
+# Reads one file, writes its syntax tree to disk and hands it to proar_ktgen,
+# which checks types and writes the .class file. Each program holds one stage
+# only, and its memory is freed before the next starts.
+#
+# Stage 1 of the language: top-level functions on Int, Long, Boolean and String.
+# Anything else stops with FILE:LINE:COLUMN. Nothing is guessed.
+
+# ---- state p: 0 source, 8 length, 16 tokens, 24 token count, 32 cursor,
+# 40 nodes, 48 node count, 56 pool, 64 pool length, 72 path, 80 name table,
+# 88 newlines ignored (inside brackets), 96 line, 104 line start, 112 newline
+# seen, 120 string chunk, 128 chunk length, 136 package, 144 expression depth
+
+fun slen(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
+
+fun same(a, b):
+   i = 0
+   cyc load8(a + i) == load8(b + i):
+      if load8(a + i) == 0:
+         return 1
+      i = i + 1
+   return 0
+
+fun err(s):
+   syscall(64, 2, s, slen(s))
+   return 0
+
+fun err_num(n):
+   buf = alloc(4096)
+   i = 30
+   cyc n >= 10:
+      store8(buf + i, 48 + n % 10)
+      n = n / 10
+      i = i - 1
+   store8(buf + i, 48 + n)
+   err(buf + i)
+   return 0
+
+fun alloc(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if p < 0:
+      syscall(64, 2, "proar_ktc halt! out of memory\n", 30)
+      syscall(94, 1)
+   return p
+
+fun mcopy(d, s, n):
+   i = 0
+   cyc i < n:
+      store8(d + i, load8(s + i))
+      i = i + 1
+   return 0
+
+# stop at position pos = line * 65536 + column
+fun die(p, pos, why, detail):
+   err("proar_ktc halt! ")
+   err(load64(p + 72))
+   err(":")
+   err_num(pos / 65536)
+   err(":")
+   err_num(pos & 65535)
+   err(": ")
+   err(why)
+   err(detail)
+   err("\n")
+   syscall(94, 1)
+   return 0
+
+# ---------------------------------------------------------------- names
+# the pool holds NUL-ended strings, each once; offset 0 is the empty string
+fun intern(p, s, n):
+   h = 2166136261
+   i = 0
+   cyc i < n:
+      h = ((h ^ load8(s + i)) * 16777619) & 4294967295
+      i = i + 1
+   table = load64(p + 80)
+   pool = load64(p + 56)
+   slot = h & 65535
+   found = 0 - 1
+   probes = 0
+   cyc found < 0:
+      v = load64(table + slot * 8)
+      if v == 0:
+         at = load64(p + 64)
+         if at + n + 1 >= 4194304:
+            die(p, 65537, "too much text in one file", "")
+         mcopy(pool + at, s, n)
+         store8(pool + at + n, 0)
+         store64(p + 64, at + n + 1)
+         store64(table + slot * 8, at + 1)
+         found = at
+      else:
+         off = v - 1
+         k = 0
+         eq = 1
+         cyc k < n and eq == 1:
+            if load8(pool + off + k) != load8(s + k):
+               eq = 0
+            k = k + 1
+         if eq == 1:
+            if load8(pool + off + n) == 0:
+               found = off
+         slot = (slot + 1) & 65535
+         probes = probes + 1
+         if probes > 60000:
+            die(p, 65537, "too many different names in one file", "")
+   return found
+
+# ---------------------------------------------------------------- lexer
+# token: 0 kind, 8 value, 16 extra, 24 position, 32 newline before
+# kinds: 1 name, 2 number, 3 sign, 4 string start, 5 string text,
+# 6 template start, 7 template end, 8 string end, 9 end of file
+fun at(p, i):
+   if i >= load64(p + 8):
+      return 0
+   return load8(load64(p) + i)
+
+fun here(p, i):
+   return load64(p + 96) * 65536 + (i - load64(p + 104) + 1)
+
+fun add_tok(p, kind, value, extra, i):
+   n = load64(p + 24)
+   if n >= 400000:
+      die(p, here(p, i), "file too large", "")
+   t = load64(p + 16) + n * 40
+   store64(t, kind)
+   store64(t + 8, value)
+   store64(t + 16, extra)
+   store64(t + 24, here(p, i))
+   store64(t + 32, load64(p + 112))
+   store64(p + 112, 0)
+   store64(p + 24, n + 1)
+   return 0
+
+fun is_alpha(c):
+   if c >= 65 and c <= 90:
+      return 1
+   if c >= 97 and c <= 122:
+      return 1
+   if c == 95:
+      return 1
+   return 0
+
+fun is_digit(c):
+   if c >= 48 and c <= 57:
+      return 1
+   return 0
+
+fun is_word(c):
+   return is_alpha(c) | is_digit(c)
+
+fun newline(p, i):
+   store64(p + 96, load64(p + 96) + 1)
+   store64(p + 104, i + 1)
+   store64(p + 112, 1)
+   return 0
+
+fun lex_block_comment(p, i):
+   start = here(p, i)
+   depth = 1
+   i = i + 2
+   cyc depth > 0:
+      c = at(p, i)
+      if i >= load64(p + 8):
+         die(p, start, "comment is never closed", "")
+      step = 1
+      if c == 10:
+         newline(p, i)
+      if c == 47:
+         if at(p, i + 1) == 42:
+            depth = depth + 1
+            step = 2
+      if c == 42:
+         if at(p, i + 1) == 47:
+            depth = depth - 1
+            step = 2
+      i = i + step
+   return i
+
+fun digit_value(c):
+   if c >= 48 and c <= 57:
+      return c - 48
+   if c >= 65 and c <= 70:
+      return c - 55
+   if c >= 97 and c <= 102:
+      return c - 87
+   return 99
+
+fun lex_number(p, i):
+   start = i
+   base = 10
+   if at(p, i) == 48:
+      c = at(p, i + 1)
+      if c == 120 or c == 88:
+         base = 16
+         i = i + 2
+      if c == 98 or c == 66:
+         base = 2
+         i = i + 2
+      if is_digit(c) == 1 or c == 95:
+         die(p, here(p, start), "a number cannot start with 0", "")
+   v = 0
+   digits = 0
+   more = 1
+   cyc more == 1:
+      c = at(p, i)
+      d = digit_value(c)
+      if d < base:
+         if v > (9223372036854775807 - d) / base:
+            die(p, here(p, start), "number is too large", "")
+         v = v * base + d
+         digits = digits + 1
+         i = i + 1
+      else:
+         if c == 95:
+            i = i + 1
+         else:
+            more = 0
+   if digits == 0:
+      die(p, here(p, start), "number has no digits", "")
+   if at(p, i - 1) == 95:
+      die(p, here(p, start), "a number cannot end with _", "")
+   c = at(p, i)
+   if base == 10:
+      if c == 46:
+         if is_digit(at(p, i + 1)) == 1:
+            die(p, here(p, start), "floating point numbers are not supported yet", "")
+      if c == 101 or c == 69 or c == 102 or c == 70:
+         die(p, here(p, start), "floating point numbers are not supported yet", "")
+   long = 0
+   if at(p, i) == 76:
+      long = 1
+      i = i + 1
+   c = at(p, i)
+   if c == 117 or c == 85:
+      die(p, here(p, start), "unsigned numbers are not supported yet", "")
+   if is_word(c) == 1:
+      die(p, here(p, start), "this is not a number", "")
+   add_tok(p, 2, v, long, start)
+   return i
+
+fun chunk_add(p, c):
+   n = load64(p + 128)
+   if n >= 60000:
+      die(p, load64(p + 96) * 65536 + 1, "string is too long", "")
+   store8(load64(p + 120) + n, c)
+   store64(p + 128, n + 1)
+   return 0
+
+# one UTF-16 unit in the class file's form of UTF-8
+fun chunk_unit(p, u):
+   if u > 0 and u < 128:
+      chunk_add(p, u)
+      return 0
+   if u < 2048:
+      chunk_add(p, 192 | (u >> 6))
+      chunk_add(p, 128 | (u & 63))
+      return 0
+   chunk_add(p, 224 | (u >> 12))
+   chunk_add(p, 128 | ((u >> 6) & 63))
+   chunk_add(p, 128 | (u & 63))
+   return 0
+
+fun flush_chunk(p, i):
+   n = load64(p + 128)
+   if n > 0:
+      add_tok(p, 5, intern(p, load64(p + 120), n), n, i)
+      store64(p + 128, 0)
+   return 0
+
+fun lex_escape(p, i):
+   c = at(p, i + 1)
+   if c == 110:
+      chunk_add(p, 10)
+      return i + 2
+   if c == 116:
+      chunk_add(p, 9)
+      return i + 2
+   if c == 114:
+      chunk_add(p, 13)
+      return i + 2
+   if c == 98:
+      chunk_add(p, 8)
+      return i + 2
+   if c == 34 or c == 39 or c == 92 or c == 36:
+      chunk_add(p, c)
+      return i + 2
+   if c == 117:
+      u = 0
+      k = 0
+      cyc k < 4:
+         d = digit_value(at(p, i + 2 + k))
+         if d > 15:
+            die(p, here(p, i), "\\u needs four hex digits", "")
+         u = u * 16 + d
+         k = k + 1
+      chunk_unit(p, u)
+      return i + 6
+   die(p, here(p, i), "unknown escape in a string", "")
+   return 0
+
+fun lex_name(p, i):
+   s = i
+   cyc is_word(at(p, i)) == 1:
+      i = i + 1
+   add_tok(p, 1, intern(p, load64(p) + s, i - s), i - s, s)
+   return i
+
+fun lex_string(p, i):
+   start = i
+   if at(p, i + 1) == 34:
+      if at(p, i + 2) == 34:
+         die(p, here(p, i), "raw strings are not supported yet", "")
+   add_tok(p, 4, 0, 0, i)
+   i = i + 1
+   open = 1
+   cyc open == 1:
+      c = at(p, i)
+      if c == 10 or i >= load64(p + 8):
+         die(p, here(p, start), "string is never closed", "")
+      if c == 34:
+         flush_chunk(p, i)
+         add_tok(p, 8, 0, 0, i)
+         i = i + 1
+         open = 0
+      else:
+         if c == 92:
+            i = lex_escape(p, i)
+         else:
+            if c == 36 and at(p, i + 1) == 123:
+               flush_chunk(p, i)
+               add_tok(p, 6, 0, 0, i)
+               i = lex_braces(p, i + 2)
+               add_tok(p, 7, 0, 0, i - 1)
+            else:
+               if c == 36 and is_alpha(at(p, i + 1)) == 1:
+                  flush_chunk(p, i)
+                  add_tok(p, 6, 0, 0, i)
+                  i = lex_name(p, i + 1)
+                  add_tok(p, 7, 0, 0, i)
+               else:
+                  chunk_add(p, c)
+                  i = i + 1
+   return i
+
+# the code of a ${...} template, up to its closing brace
+fun lex_braces(p, i):
+   depth = 0
+   open = 1
+   cyc open == 1:
+      if i >= load64(p + 8):
+         die(p, here(p, i), "template is never closed", "")
+      c = at(p, i)
+      if c == 125 and depth == 0:
+         open = 0
+         i = i + 1
+      else:
+         if c == 123:
+            depth = depth + 1
+         if c == 125:
+            depth = depth - 1
+         i = lex_step(p, i)
+   return i
+
+fun pack(a, b, c):
+   return a + b * 256 + c * 65536
+
+fun sign_length(p, i):
+   a = at(p, i)
+   b = at(p, i + 1)
+   c = at(p, i + 2)
+   three = pack(a, b, c)
+   if three == pack(33, 61, 61) or three == pack(61, 61, 61) or three == pack(46, 46, 60):
+      return 3
+   two = pack(a, b, 0)
+   if two == pack(63, 46, 0) or two == pack(63, 58, 0) or two == pack(33, 33, 0) or two == pack(58, 58, 0):
+      return 2
+   if two == pack(45, 62, 0) or two == pack(46, 46, 0) or two == pack(61, 61, 0) or two == pack(33, 61, 0):
+      return 2
+   if two == pack(60, 61, 0) or two == pack(62, 61, 0) or two == pack(38, 38, 0) or two == pack(124, 124, 0):
+      return 2
+   if two == pack(43, 43, 0) or two == pack(45, 45, 0) or two == pack(43, 61, 0) or two == pack(45, 61, 0):
+      return 2
+   if two == pack(42, 61, 0) or two == pack(47, 61, 0) or two == pack(37, 61, 0):
+      return 2
+   return 1
+
+# one token or one run of blank space; returns where the next starts
+fun lex_step(p, i):
+   c = at(p, i)
+   if c == 10:
+      newline(p, i)
+      return i + 1
+   if c == 32 or c == 9 or c == 13:
+      return i + 1
+   if c == 47 and at(p, i + 1) == 47:
+      cyc i < load64(p + 8) and at(p, i) != 10:
+         i = i + 1
+      return i
+   if c == 47 and at(p, i + 1) == 42:
+      return lex_block_comment(p, i)
+   if c == 34:
+      return lex_string(p, i)
+   if is_digit(c) == 1:
+      return lex_number(p, i)
+   if is_alpha(c) == 1:
+      return lex_name(p, i)
+   if c == 39:
+      die(p, here(p, i), "Char is not supported yet", "")
+   if c == 96:
+      die(p, here(p, i), "backtick names are not supported yet", "")
+   if c >= 128 or c < 32:
+      die(p, here(p, i), "character not supported outside strings and comments", "")
+   if c == 35 or c == 36 or c == 92 or c == 94 or c == 126:
+      die(p, here(p, i), "this sign is not Kotlin", "")
+   n = sign_length(p, i)
+   v = c
+   if n >= 2:
+      v = v + at(p, i + 1) * 256
+   if n == 3:
+      v = v + at(p, i + 2) * 65536
+   add_tok(p, 3, v, n, i)
+   return i + n
+
+fun lex(p):
+   i = 0
+   if at(p, 0) == 239 and at(p, 1) == 187 and at(p, 2) == 191:
+      i = 3
+   store64(p + 96, 1)
+   store64(p + 104, i)
+   cyc i < load64(p + 8):
+      i = lex_step(p, i)
+   add_tok(p, 9, 0, 0, i)
+   return 0
+
+# ---------------------------------------------------------------- tokens
+fun tok(p, k):
+   return load64(p + 16) + (load64(p + 32) + k) * 40
+
+fun kind(p):
+   return load64(tok(p, 0))
+
+fun value(p):
+   return load64(tok(p, 0) + 8)
+
+fun pos(p):
+   return load64(tok(p, 0) + 24)
+
+fun next(p):
+   if kind(p) != 9:
+      store64(p + 32, load64(p + 32) + 1)
+   return 0
+
+fun text(p):
+   return load64(p + 56) + value(p)
+
+# 1 when a newline before the current token ends the statement here
+fun broke(p):
+   if load64(p + 88) == 1:
+      return 0
+   return load64(tok(p, 0) + 32)
+
+fun packed(s):
+   v = load8(s)
+   if load8(s + 1) != 0:
+      v = v + load8(s + 1) * 256
+      if load8(s + 2) != 0:
+         v = v + load8(s + 2) * 65536
+   return v
+
+fun sign(p, s):
+   if kind(p) != 3:
+      return 0
+   if value(p) != packed(s):
+      return 0
+   return 1
+
+# a sign that continues an expression: on the same line
+fun joined(p, s):
+   if broke(p) == 1:
+      return 0
+   return sign(p, s)
+
+fun word_at(p, k, s):
+   t = tok(p, k)
+   if load64(t) != 1:
+      return 0
+   return same(load64(p + 56) + load64(t + 8), s)
+
+fun word(p, s):
+   return word_at(p, 0, s)
+
+fun want_sign(p, s):
+   if sign(p, s) == 0:
+      die(p, pos(p), "expected ", s)
+   next(p)
+   return 0
+
+fun semis(p):
+   cyc sign(p, ";") == 1:
+      next(p)
+   return 0
+
+fun is_keyword(s):
+   list = "as break class continue do else false for fun if in interface is null object package return super this throw true try typealias typeof val var when while "
+   i = 0
+   cyc load8(list + i) != 0:
+      k = 0
+      cyc load8(list + i + k) != 32 and load8(s + k) == load8(list + i + k):
+         k = k + 1
+      if load8(list + i + k) == 32:
+         if load8(s + k) == 0:
+            return 1
+      cyc load8(list + i) != 32:
+         i = i + 1
+      i = i + 1
+   return 0
+
+# the current token as a new name
+fun want_name(p):
+   if kind(p) != 1:
+      die(p, pos(p), "expected a name", "")
+   if is_keyword(text(p)) == 1:
+      die(p, pos(p), "a keyword cannot be a name: ", text(p))
+   v = value(p)
+   next(p)
+   return v
+
+# ---------------------------------------------------------------- tree
+# node: 0 kind, 1 position, 2 a, 3 b, 4 c, 5 d, 6 next, 7 type
+# 1 fun(name, params, result, body)  30 the same with = body
+# 2 param(name, -, type)   3 block(first)   4 val(name, type, value, is var)
+# 5 assign(name node, operator, value)   6 step(name node, 1 up 2 down)
+# 7 if(test, then, else)   8 while(test, body)   9 do(body, test)
+# 10 for(name, body, range)   11 break   12 continue   13 return(value)
+# 14 when(subject, branches)   15 branch(tests, body)   16 in-test(range, not)
+# 17 range(from, to, 0 .. 1 until 2 downTo)   18 Int   19 Long   20 Boolean
+# 21 string(text, length)   22 template(parts)   23 name   24 unary(sign, value)
+# 25 binary(operator, left, right)   26 call(name, args, count)
+# 27 method(name, receiver, args, count)   28 property(name, receiver)
+# 29 expression statement(value)   31 in(value, range, not)
+fun node(p, k, where):
+   n = load64(p + 48)
+   if n >= 500000:
+      die(p, where, "file too large", "")
+   store64(load64(p + 40) + n * 64, k)
+   store64(load64(p + 40) + n * 64 + 8, where)
+   store64(p + 48, n + 1)
+   return n
+
+fun set(p, n, f, v):
+   store64(load64(p + 40) + n * 64 + f * 8, v)
+   return 0
+
+fun get(p, n, f):
+   return load64(load64(p + 40) + n * 64 + f * 8)
+
+fun node2(p, k, where, a, b):
+   n = node(p, k, where)
+   set(p, n, 2, a)
+   set(p, n, 3, b)
+   return n
+
+fun node3(p, k, where, a, b, c):
+   n = node2(p, k, where, a, b)
+   set(p, n, 4, c)
+   return n
+
+# add n to the list whose first and last are at list and list + 8
+fun push(p, list, n):
+   if load64(list) == 0:
+      store64(list, n)
+   else:
+      set(p, load64(list + 8), 6, n)
+   store64(list + 8, n)
+   return 0
+
+fun list_new():
+   return alloc(4096)
+
+fun list_end(list):
+   v = load64(list)
+   syscall(215, list, 4096)
+   return v
+
+fun deeper(p, by):
+   d = load64(p + 144) + by
+   store64(p + 144, d)
+   if d > 2000:
+      die(p, pos(p), "nested too deeply", "")
+   return 0
+
+# newlines stop mattering inside brackets; returns what to put back
+fun brackets(p, on):
+   old = load64(p + 88)
+   store64(p + 88, on)
+   return old
+
+# ---------------------------------------------------------------- parser
+fun parse_type(p):
+   where = pos(p)
+   if kind(p) != 1:
+      die(p, where, "expected a type", "")
+   name = text(p)
+   t = 0
+   if same(name, "Unit") == 1:
+      t = 1
+   if same(name, "Int") == 1:
+      t = 2
+   if same(name, "Long") == 1:
+      t = 3
+   if same(name, "Boolean") == 1:
+      t = 4
+   if same(name, "String") == 1:
+      t = 5
+   if t == 0:
+      die(p, where, "type not supported yet: ", name)
+   next(p)
+   if sign(p, "?") == 1 or sign(p, "?:") == 1 or sign(p, "?.") == 1:
+      die(p, where, "nullable types are not supported yet", "")
+   if sign(p, "<") == 1:
+      die(p, where, "generic types are not supported yet", "")
+   return t
+
+fun parse_params(p):
+   list = list_new()
+   want_sign(p, "(")
+   old = brackets(p, 1)
+   cyc sign(p, ")") == 0:
+      where = pos(p)
+      name = want_name(p)
+      want_sign(p, ":")
+      t = parse_type(p)
+      if t == 1:
+         die(p, where, "a Unit parameter is not supported yet", "")
+      if sign(p, "=") == 1:
+         die(p, pos(p), "default values are not supported yet", "")
+      n = node2(p, 2, where, name, 0)
+      set(p, n, 4, t)
+      push(p, list, n)
+      if sign(p, ",") == 1:
+         next(p)
+      else:
+         if sign(p, ")") == 0:
+            die(p, pos(p), "expected , or )", "")
+   store64(p + 88, old)
+   want_sign(p, ")")
+   return list_end(list)
+
+fun parse_fun(p):
+   where = pos(p)
+   next(p)
+   if sign(p, "<") == 1:
+      die(p, pos(p), "generic functions are not supported yet", "")
+   name = want_name(p)
+   if sign(p, ".") == 1:
+      die(p, pos(p), "extension functions are not supported yet", "")
+   params = parse_params(p)
+   result = 0
+   if sign(p, ":") == 1:
+      next(p)
+      result = parse_type(p)
+   k = 1
+   body = 0
+   if sign(p, "=") == 1:
+      next(p)
+      k = 30
+      body = parse_expr(p)
+   else:
+      if sign(p, "{") == 0:
+         die(p, pos(p), "expected { or =", "")
+      body = parse_block(p)
+   n = node3(p, k, where, name, params, result)
+   set(p, n, 5, body)
+   return n
+
+fun parse_block(p):
+   where = pos(p)
+   deeper(p, 1)
+   want_sign(p, "{")
+   old = brackets(p, 0)
+   list = list_new()
+   semis(p)
+   cyc sign(p, "}") == 0:
+      if kind(p) == 9:
+         die(p, where, "{ is never closed", "")
+      push(p, list, parse_stmt(p))
+      if sign(p, ";") == 0 and sign(p, "}") == 0 and load64(tok(p, 0) + 32) == 0:
+         die(p, pos(p), "expected a new line or ;", "")
+      semis(p)
+   store64(p + 88, old)
+   want_sign(p, "}")
+   deeper(p, 0 - 1)
+   return node2(p, 3, where, list_end(list), 0)
+
+# the body of an if, else, loop or branch: a block, or one statement
+fun parse_body(p):
+   if sign(p, "{") == 1:
+      return parse_block(p)
+   if sign(p, ";") == 1:
+      die(p, pos(p), "an empty body is not supported yet", "")
+   where = pos(p)
+   old = brackets(p, 0)
+   s = parse_stmt(p)
+   store64(p + 88, old)
+   return node2(p, 3, where, s, 0)
+
+fun parse_decl(p):
+   where = pos(p)
+   var = word(p, "var")
+   next(p)
+   if sign(p, "(") == 1:
+      die(p, pos(p), "destructuring is not supported yet", "")
+   name = want_name(p)
+   t = 0
+   if sign(p, ":") == 1:
+      next(p)
+      t = parse_type(p)
+   if sign(p, "=") == 0:
+      if word(p, "by") == 1:
+         die(p, pos(p), "delegation is not supported yet", "")
+      die(p, where, "a variable needs a value where it is declared (for now)", "")
+   next(p)
+   v = parse_expr(p)
+   n = node3(p, 4, where, name, t, v)
+   set(p, n, 5, var)
+   return n
+
+fun parse_cond_in_brackets(p):
+   want_sign(p, "(")
+   old = brackets(p, 1)
+   c = parse_expr(p)
+   store64(p + 88, old)
+   want_sign(p, ")")
+   return c
+
+# a..b, a..<b, a until b or a downTo b, as for and in take them
+fun parse_range_operand(p):
+   where = pos(p)
+   r = parse_infix(p)
+   if get(p, r, 0) != 17:
+      k = 0
+      if broke(p) == 0:
+         if word(p, "until") == 1:
+            k = 1
+         if word(p, "downTo") == 1:
+            k = 2
+      if k == 0:
+         die(p, where, "only ranges such as a..b, a until b and a downTo b are supported yet", "")
+      next(p)
+      to = parse_additive(p)
+      r = node3(p, 17, where, r, to, k)
+   if word(p, "step") == 1:
+      die(p, pos(p), "step is not supported yet", "")
+   return r
+
+fun parse_for(p):
+   where = pos(p)
+   next(p)
+   want_sign(p, "(")
+   old = brackets(p, 1)
+   if sign(p, "(") == 1:
+      die(p, pos(p), "destructuring is not supported yet", "")
+   name = want_name(p)
+   if sign(p, ":") == 1:
+      die(p, pos(p), "a type on a for variable is not supported yet", "")
+   if word(p, "in") == 0:
+      die(p, pos(p), "expected in", "")
+   next(p)
+   r = parse_range_operand(p)
+   store64(p + 88, old)
+   want_sign(p, ")")
+   body = parse_body(p)
+   return node3(p, 10, where, name, body, r)
+
+fun assign_sign(p):
+   if joined(p, "=") == 1:
+      return 1
+   if joined(p, "+=") == 1:
+      return 43
+   if joined(p, "-=") == 1:
+      return 45
+   if joined(p, "*=") == 1:
+      return 42
+   if joined(p, "/=") == 1:
+      return 47
+   if joined(p, "%=") == 1:
+      return 37
+   return 0
+
+fun parse_stmt(p):
+   where = pos(p)
+   if word(p, "val") == 1 or word(p, "var") == 1:
+      return parse_decl(p)
+   if word(p, "while") == 1:
+      next(p)
+      c = parse_cond_in_brackets(p)
+      body = parse_body(p)
+      return node2(p, 8, where, c, body)
+   if word(p, "do") == 1:
+      next(p)
+      body = parse_body(p)
+      semis(p)
+      if word(p, "while") == 0:
+         die(p, pos(p), "expected while", "")
+      next(p)
+      c = parse_cond_in_brackets(p)
+      return node2(p, 9, where, body, c)
+   if word(p, "for") == 1:
+      return parse_for(p)
+   if word(p, "fun") == 1:
+      die(p, where, "local functions are not supported yet", "")
+   if word(p, "class") == 1 or word(p, "object") == 1 or word(p, "interface") == 1:
+      die(p, where, "classes are not supported yet", "")
+   if sign(p, "++") == 1 or sign(p, "--") == 1:
+      up = 1
+      if sign(p, "--") == 1:
+         up = 2
+      next(p)
+      name = want_name(p)
+      return node2(p, 6, where, node2(p, 23, where, name, 0), up)
+   e = parse_expr(p)
+   op = assign_sign(p)
+   if op != 0:
+      if get(p, e, 0) != 23:
+         die(p, pos(p), "only a variable can be assigned so far", "")
+      next(p)
+      v = parse_expr(p)
+      if op == 1:
+         op = 0
+      return node3(p, 5, where, e, op, v)
+   if joined(p, "++") == 1 or joined(p, "--") == 1:
+      up = 1
+      if sign(p, "--") == 1:
+         up = 2
+      if get(p, e, 0) != 23:
+         die(p, pos(p), "only a variable can be stepped so far", "")
+      next(p)
+      return node2(p, 6, where, e, up)
+   return node2(p, 29, where, e, 0)
+
+fun binary(p, where, op, l, r):
+   return node3(p, 25, where, op, l, r)
+
+fun parse_expr(p):
+   deeper(p, 1)
+   l = parse_and(p)
+   cyc sign(p, "||") == 1:
+      where = pos(p)
+      next(p)
+      l = binary(p, where, packed("||"), l, parse_and(p))
+   deeper(p, 0 - 1)
+   return l
+
+fun parse_and(p):
+   l = parse_equality(p)
+   cyc sign(p, "&&") == 1:
+      where = pos(p)
+      next(p)
+      l = binary(p, where, packed("&&"), l, parse_equality(p))
+   return l
+
+fun equality_sign(p):
+   if joined(p, "==") == 1 or joined(p, "!=") == 1:
+      return 1
+   if joined(p, "===") == 1 or joined(p, "!==") == 1:
+      die(p, pos(p), "identity comparison is not supported yet", "")
+   return 0
+
+fun parse_equality(p):
+   l = parse_comparison(p)
+   cyc equality_sign(p) == 1:
+      where = pos(p)
+      op = value(p)
+      next(p)
+      l = binary(p, where, op, l, parse_comparison(p))
+   return l
+
+fun order_sign(p):
+   if joined(p, "<") == 1 or joined(p, ">") == 1:
+      return 1
+   if joined(p, "<=") == 1 or joined(p, ">=") == 1:
+      return 1
+   return 0
+
+fun parse_comparison(p):
+   l = parse_in(p)
+   cyc order_sign(p) == 1:
+      where = pos(p)
+      op = value(p)
+      next(p)
+      l = binary(p, where, op, l, parse_in(p))
+   return l
+
+# 1 for in, 2 for !in, 0 for neither
+fun in_word(p):
+   if broke(p) == 1:
+      return 0
+   if word(p, "in") == 1:
+      return 1
+   if sign(p, "!") == 1:
+      if word_at(p, 1, "in") == 1:
+         return 2
+      if word_at(p, 1, "is") == 1:
+         die(p, pos(p), "is is not supported yet", "")
+   if word(p, "is") == 1:
+      die(p, pos(p), "is is not supported yet", "")
+   return 0
+
+fun parse_in(p):
+   l = parse_elvis(p)
+   w = in_word(p)
+   if w != 0:
+      where = pos(p)
+      next(p)
+      if w == 2:
+         next(p)
+      r = parse_range_operand(p)
+      l = node3(p, 31, where, l, r, w - 1)
+   return l
+
+fun parse_elvis(p):
+   l = parse_infix(p)
+   if sign(p, "?:") == 1:
+      die(p, pos(p), "null handling is not supported yet", "")
+   return l
+
+fun infix_code(p):
+   if broke(p) == 1:
+      return 0
+   if word(p, "shl") == 1:
+      return 1073741825
+   if word(p, "shr") == 1:
+      return 1073741826
+   if word(p, "ushr") == 1:
+      return 1073741827
+   if word(p, "and") == 1:
+      return 1073741828
+   if word(p, "or") == 1:
+      return 1073741829
+   if word(p, "xor") == 1:
+      return 1073741830
+   return 0
+
+fun parse_infix(p):
+   l = parse_range(p)
+   cyc infix_code(p) != 0:
+      where = pos(p)
+      op = infix_code(p)
+      next(p)
+      l = binary(p, where, op, l, parse_range(p))
+   return l
+
+fun parse_range(p):
+   l = parse_additive(p)
+   if joined(p, "..") == 1 or joined(p, "..<") == 1:
+      where = pos(p)
+      k = 0
+      if sign(p, "..<") == 1:
+         k = 1
+      next(p)
+      l = node3(p, 17, where, l, parse_additive(p), k)
+   return l
+
+fun add_sign(p):
+   if joined(p, "+") == 1 or joined(p, "-") == 1:
+      return 1
+   return 0
+
+fun parse_additive(p):
+   l = parse_term(p)
+   cyc add_sign(p) == 1:
+      where = pos(p)
+      op = value(p)
+      next(p)
+      l = binary(p, where, op, l, parse_term(p))
+   return l
+
+fun mul_sign(p):
+   if joined(p, "*") == 1 or joined(p, "/") == 1 or joined(p, "%") == 1:
+      return 1
+   return 0
+
+fun parse_term(p):
+   l = parse_unary(p)
+   cyc mul_sign(p) == 1:
+      where = pos(p)
+      op = value(p)
+      next(p)
+      l = binary(p, where, op, l, parse_unary(p))
+   return l
+
+fun parse_unary(p):
+   where = pos(p)
+   if sign(p, "-") == 1 or sign(p, "+") == 1 or sign(p, "!") == 1 or sign(p, "!!") == 1:
+      op = value(p)
+      next(p)
+      deeper(p, 1)
+      v = parse_unary(p)
+      deeper(p, 0 - 1)
+      if op == packed("!!"):
+         return node2(p, 24, where, 33, node2(p, 24, where, 33, v))
+      return node2(p, 24, where, op, v)
+   if sign(p, "++") == 1 or sign(p, "--") == 1:
+      die(p, where, "++ and -- are only supported as statements", "")
+   return parse_postfix(p)
+
+fun parse_args(p, countp):
+   list = list_new()
+   want_sign(p, "(")
+   old = brackets(p, 1)
+   count = 0
+   cyc sign(p, ")") == 0:
+      if kind(p) == 1:
+         if load64(tok(p, 1)) == 3 and load64(tok(p, 1) + 8) == 61:
+            die(p, pos(p), "named arguments are not supported yet", "")
+      push(p, list, parse_expr(p))
+      count = count + 1
+      if count > 60:
+         die(p, pos(p), "too many arguments", "")
+      if sign(p, ",") == 1:
+         next(p)
+      else:
+         if sign(p, ")") == 0:
+            die(p, pos(p), "expected , or )", "")
+   store64(p + 88, old)
+   want_sign(p, ")")
+   store64(countp, count)
+   return list_end(list)
+
+fun parse_postfix(p):
+   e = parse_primary(p)
+   more = 1
+   cyc more == 1:
+      more = 0
+      if sign(p, ".") == 1:
+         next(p)
+         where = pos(p)
+         name = want_name(p)
+         if joined(p, "(") == 1:
+            countp = alloc(4096)
+            args = parse_args(p, countp)
+            e = node3(p, 27, where, name, e, args)
+            set(p, e, 5, load64(countp))
+            syscall(215, countp, 4096)
+         else:
+            if joined(p, "{") == 1:
+               die(p, pos(p), "lambdas are not supported yet", "")
+            e = node2(p, 28, where, name, e)
+         more = 1
+      else:
+         if sign(p, "?.") == 1:
+            die(p, pos(p), "null handling is not supported yet", "")
+         if joined(p, "!!") == 1:
+            die(p, pos(p), "null handling is not supported yet", "")
+         if joined(p, "[") == 1:
+            die(p, pos(p), "indexing is not supported yet", "")
+         if sign(p, "::") == 1:
+            die(p, pos(p), "references are not supported yet", "")
+   return e
+
+fun starts_expr(p):
+   k = kind(p)
+   if k == 2 or k == 4:
+      return 1
+   if k == 1:
+      if word(p, "else") == 1:
+         return 0
+      return 1
+   if sign(p, "(") == 1 or sign(p, "-") == 1 or sign(p, "+") == 1 or sign(p, "!") == 1:
+      return 1
+   return 0
+
+fun parse_string(p):
+   where = pos(p)
+   next(p)
+   list = list_new()
+   parts = 0
+   plain = 1
+   cyc kind(p) != 8:
+      if kind(p) == 5:
+         push(p, list, node2(p, 21, pos(p), value(p), load64(tok(p, 0) + 16)))
+         next(p)
+      else:
+         if kind(p) != 6:
+            die(p, pos(p), "broken string", "")
+         next(p)
+         old = brackets(p, 1)
+         push(p, list, parse_expr(p))
+         store64(p + 88, old)
+         if kind(p) != 7:
+            die(p, pos(p), "expected } to close the template", "")
+         next(p)
+         plain = 0
+      parts = parts + 1
+   next(p)
+   first = list_end(list)
+   if parts == 0:
+      return node2(p, 21, where, 0, 0)
+   if parts == 1 and plain == 1:
+      return first
+   return node2(p, 22, where, first, 0)
+
+fun parse_if(p):
+   where = pos(p)
+   next(p)
+   c = parse_cond_in_brackets(p)
+   then = parse_body(p)
+   mark = load64(p + 32)
+   if sign(p, ";") == 1:
+      next(p)
+   # an else followed by -> is the next branch of the when around this if
+   other = 0
+   mine = word(p, "else")
+   if mine == 1:
+      t = tok(p, 1)
+      if load64(t) == 3 and load64(t + 8) == packed("->"):
+         mine = 0
+   if mine == 1:
+      next(p)
+      other = parse_body(p)
+   else:
+      store64(p + 32, mark)
+   return node3(p, 7, where, c, then, other)
+
+fun parse_test(p):
+   where = pos(p)
+   if word(p, "in") == 1:
+      next(p)
+      return node2(p, 16, where, parse_range_operand(p), 0)
+   if sign(p, "!") == 1:
+      if word_at(p, 1, "in") == 1:
+         next(p)
+         next(p)
+         return node2(p, 16, where, parse_range_operand(p), 1)
+   if word(p, "is") == 1:
+      die(p, where, "is is not supported yet", "")
+   return parse_expr(p)
+
+fun parse_branch(p):
+   where = pos(p)
+   tests = 0
+   if word(p, "else") == 1:
+      next(p)
+   else:
+      list = list_new()
+      old = brackets(p, 0)
+      push(p, list, parse_test(p))
+      cyc sign(p, ",") == 1:
+         next(p)
+         if sign(p, "->") == 0:
+            push(p, list, parse_test(p))
+      store64(p + 88, old)
+      tests = list_end(list)
+   want_sign(p, "->")
+   body = parse_body(p)
+   return node2(p, 15, where, tests, body)
+
+fun parse_when(p):
+   where = pos(p)
+   next(p)
+   subject = 0
+   if sign(p, "(") == 1:
+      if word_at(p, 1, "val") == 1:
+         die(p, pos(p), "when (val ...) is not supported yet", "")
+      subject = parse_cond_in_brackets(p)
+   want_sign(p, "{")
+   old = brackets(p, 0)
+   list = list_new()
+   semis(p)
+   cyc sign(p, "}") == 0:
+      if kind(p) == 9:
+         die(p, where, "when is never closed", "")
+      push(p, list, parse_branch(p))
+      semis(p)
+   store64(p + 88, old)
+   want_sign(p, "}")
+   return node2(p, 14, where, subject, list_end(list))
+
+fun parse_word(p):
+   where = pos(p)
+   if word(p, "true") == 1:
+      next(p)
+      return node2(p, 20, where, 1, 0)
+   if word(p, "false") == 1:
+      next(p)
+      return node2(p, 20, where, 0, 0)
+   if word(p, "null") == 1:
+      die(p, where, "null is not supported yet", "")
+   if word(p, "if") == 1:
+      return parse_if(p)
+   if word(p, "when") == 1:
+      return parse_when(p)
+   if word(p, "return") == 1:
+      next(p)
+      if sign(p, "@") == 1:
+         die(p, where, "labels are not supported yet", "")
+      v = 0
+      if broke(p) == 0:
+         if starts_expr(p) == 1:
+            v = parse_expr(p)
+      return node2(p, 13, where, v, 0)
+   if word(p, "break") == 1 or word(p, "continue") == 1:
+      k = 11
+      if word(p, "continue") == 1:
+         k = 12
+      next(p)
+      if joined(p, "@") == 1:
+         die(p, where, "labels are not supported yet", "")
+      return node(p, k, where)
+   if is_keyword(text(p)) == 1:
+      die(p, where, "not supported yet: ", text(p))
+   name = value(p)
+   next(p)
+   if joined(p, "(") == 1:
+      countp = alloc(4096)
+      args = parse_args(p, countp)
+      n = node3(p, 26, where, name, args, load64(countp))
+      syscall(215, countp, 4096)
+      if joined(p, "{") == 1:
+         die(p, pos(p), "lambdas are not supported yet", "")
+      return n
+   if joined(p, "{") == 1:
+      die(p, pos(p), "lambdas are not supported yet", "")
+   return node2(p, 23, where, name, 0)
+
+fun parse_primary(p):
+   where = pos(p)
+   k = kind(p)
+   if k == 2:
+      v = value(p)
+      long = load64(tok(p, 0) + 16)
+      next(p)
+      if long == 1:
+         return node2(p, 19, where, v, 0)
+      return node2(p, 18, where, v, 0)
+   if k == 4:
+      return parse_string(p)
+   if k == 1:
+      return parse_word(p)
+   if sign(p, "(") == 1:
+      return parse_cond_in_brackets(p)
+   if sign(p, "{") == 1:
+      die(p, where, "lambdas are not supported yet", "")
+   die(p, where, "expected a value", "")
+   return 0
+
+# package a.b.c, stored with / between the parts
+fun parse_package(p):
+   buf = alloc(8192)
+   n = 0
+   more = 1
+   cyc more == 1:
+      name = load64(p + 56) + want_name(p)
+      m = slen(name)
+      if n + m > 4000:
+         die(p, pos(p), "package name is too long", "")
+      mcopy(buf + n, name, m)
+      n = n + m
+      more = 0
+      if joined(p, ".") == 1:
+         next(p)
+         store8(buf + n, 47)
+         n = n + 1
+         more = 1
+   store64(p + 136, intern(p, buf, n))
+   return 0
+
+# 0 public, 1 private, 2 internal
+fun parse_visibility(p):
+   vis = 0
+   seen = 0
+   cyc word(p, "private") == 1 or word(p, "public") == 1 or word(p, "internal") == 1:
+      if seen == 1:
+         die(p, pos(p), "only one of public, private and internal is allowed", "")
+      seen = 1
+      if word(p, "private") == 1:
+         vis = 1
+      if word(p, "internal") == 1:
+         vis = 2
+      next(p)
+   return vis
+
+fun parse_file(p):
+   list = list_new()
+   semis(p)
+   if word(p, "package") == 1:
+      next(p)
+      parse_package(p)
+      semis(p)
+   cyc kind(p) != 9:
+      if word(p, "import") == 1:
+         die(p, pos(p), "imports are not supported yet", "")
+      vis = parse_visibility(p)
+      if word(p, "fun") == 0:
+         die(p, pos(p), "only top-level functions are supported so far: ", "found something else here")
+      f = parse_fun(p)
+      set(p, f, 7, vis)
+      push(p, list, f)
+      semis(p)
+   return list_end(list)
+
+# ---------------------------------------------------------------- driver
+fun cat(a, b, c):
+   na = slen(a)
+   nb = slen(b)
+   nc = slen(c)
+   out = alloc(16384)
+   if na + nb + nc > 16000:
+      err("proar_ktc halt! path too long\n")
+      syscall(94, 1)
+   mcopy(out, a, na)
+   mcopy(out + na, b, nb)
+   mcopy(out + na + nb, c, nc)
+   return out
+
+# the JVM class of a file's top-level functions: foo-bar.kt gives Foo_barKt
+fun class_name(p, path):
+   n = slen(path)
+   start = 0
+   i = 0
+   cyc i < n:
+      if load8(path + i) == 47:
+         start = i + 1
+      i = i + 1
+   end = n - 3
+   if end <= start:
+      err("proar_ktc halt! the source file name must end in .kt\n")
+      syscall(94, 1)
+   if same(path + end, ".kt") == 0:
+      err("proar_ktc halt! the source file name must end in .kt\n")
+      syscall(94, 1)
+   buf = alloc(8192)
+   m = 0
+   if is_digit(load8(path + start)) == 1:
+      store8(buf, 95)
+      m = 1
+   i = start
+   cyc i < end:
+      c = load8(path + i)
+      if c >= 128 or end - start > 200:
+         err("proar_ktc halt! use a shorter, plain ASCII file name\n")
+         syscall(94, 1)
+      if is_word(c) == 0:
+         c = 95
+      store8(buf + m, c)
+      m = m + 1
+      i = i + 1
+   c = load8(buf)
+   if c >= 97 and c <= 122:
+      store8(buf, c - 32)
+   store8(buf + m, 75)
+   store8(buf + m + 1, 116)
+   return intern(p, buf, m + 2)
+
+fun write_all(fd, buf, n):
+   done = 0
+   cyc done < n:
+      r = syscall(64, fd, buf + done, n - done)
+      if r <= 0:
+         err("proar_ktc halt! cannot write; check free space\n")
+         syscall(94, 1)
+      done = done + r
+   return 0
+
+# the folder this program is in
+fun own_dir():
+   buf = alloc(8192)
+   n = syscall(78, 0 - 100, "/proc/self/exe", buf, 8000)
+   if n <= 0:
+      err("proar_ktc halt! cannot find my own folder\n")
+      syscall(94, 1)
+   cyc n > 0 and load8(buf + n) != 47:
+      n = n - 1
+   store8(buf + n, 0)
+   return buf
+
+fun run(source, out, version):
+   p = alloc(4096)
+   store64(p + 72, source)
+   fd = syscall(56, 0 - 100, source, 0, 0)
+   if fd < 0:
+      err("proar_ktc halt! cannot open ")
+      err(source)
+      err("\n")
+      syscall(94, 1)
+   size = syscall(62, fd, 0, 2)
+   if size < 0 or size > 4000000:
+      err("proar_ktc halt! source file too large\n")
+      syscall(94, 1)
+   syscall(62, fd, 0, 0)
+   src = alloc(size + 4096)
+   got = 0
+   cyc got < size:
+      r = syscall(63, fd, src + got, size - got)
+      if r <= 0:
+         err("proar_ktc halt! cannot read the source\n")
+         syscall(94, 1)
+      got = got + r
+   syscall(57, fd)
+   store64(p, src)
+   store64(p + 8, size)
+   store64(p + 16, alloc(16000000))
+   store64(p + 40, alloc(32000000))
+   store64(p + 56, alloc(4194304))
+   store64(p + 80, alloc(524288))
+   store64(p + 120, alloc(65536))
+   store64(p + 48, 1)
+   store64(p + 64, 1)
+   lex(p)
+   first = parse_file(p)
+   name = class_name(p, source)
+   syscall(34, 0 - 100, out, 493)
+   tree = cat(out, "/", cat(load64(p + 56) + name, ".ktast", ""))
+   fd = syscall(56, 0 - 100, tree, 577, 420)
+   if fd < 0:
+      err("proar_ktc halt! cannot write into ")
+      err(out)
+      err("\n")
+      syscall(94, 1)
+   head = alloc(4096)
+   store64(head, 1414546251)
+   store64(head + 8, load64(p + 48))
+   store64(head + 16, load64(p + 64))
+   store64(head + 24, first)
+   store64(head + 32, load64(p + 136))
+   store64(head + 40, name)
+   write_all(fd, head, 64)
+   write_all(fd, load64(p + 40), load64(p + 48) * 64)
+   write_all(fd, load64(p + 56), load64(p + 64))
+   syscall(57, fd)
+   gen = cat(own_dir(), "/", "proar_ktgen")
+   argv = alloc(4096)
+   store64(argv, gen)
+   store64(argv + 8, tree)
+   store64(argv + 16, out)
+   store64(argv + 24, source)
+   store64(argv + 32, version)
+   envp = alloc(4096)
+   syscall(221, gen, argv, envp)
+   syscall(35, 0 - 100, tree, 0)
+   err("proar_ktc halt! cannot run ")
+   err(gen)
+   err("\n")
+   syscall(94, 1)
+   return 0
+
+fun main_entry():
+   buf = alloc(65536)
+   fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
+   got = 0
+   if fd >= 0:
+      got = syscall(63, fd, buf, 65000)
+   argv = alloc(4096)
+   argc = 0
+   i = 0
+   cyc i < got:
+      if argc < 8:
+         store64(argv + argc * 8, buf + i)
+      argc = argc + 1
+      i = i + slen(buf + i) + 1
+   if argc != 3 and argc != 4:
+      err("usage: proar_ktc FILE.kt OUTDIR [METADATA-VERSION]\n")
+      syscall(94, 2)
+   version = "2.2"
+   if argc == 4:
+      version = load64(argv + 24)
+   run(load64(argv + 8), load64(argv + 16), version)
+   syscall(94, 0)
+   return 0
+
+main_entry()
+return 0

@@ -1,0 +1,2447 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
+# proar_ktgen: second half of P-Roar's Kotlin compiler. Reads the tree that
+# proar_ktc wrote, checks every type, and writes three things: the .class
+# file, the @Metadata note on it that lets kotlinc call into it, and the
+# META-INF/*.kotlin_module index that kotlinc finds top-level functions by.
+#
+#   proar_ktgen TREE OUTDIR SOURCE MAJOR.MINOR
+#
+# A node is 8 words: kind, position, a, b, c, d, next, type. The kinds are
+# listed in proar_ktc.inq. Types: 1 Unit, 2 Int, 3 Long, 4 Boolean, 5 String,
+# 6 Nothing (return, break, continue).
+
+# ---- state g
+# 0 nodes, 8 node count, 16 pool, 24 pool length, 32 source path, 40 outdir,
+# 48 package, 56 class name, 64 first function, 72 metadata major, 80 minor,
+# 88 internal class name
+# checking: 96 names in scope (name, node), 104 count, 112 first of this
+# function, 120 first of this block, 128 function, 136 loop depth, 144
+# "saw continue" per loop, 152/160 hidden range, 168 checked functions,
+# 176 nesting of checks
+# code: 200 code, 208 reachable, 216 stack entries, 224 stack words, 232 most
+# words, 240 stack types, 248 local types, 256 next free slot, 264 most
+# slots, 272 label count, 280 labels, 288 saved frames, 296 used of it,
+# 304 jump count, 312 jumps, 320 loops, 328 loop depth
+# constants: 336 bytes, 344 offsets, 352 lengths, 360 next index, 368 scratch
+# 376 methods, 384 method count, 392 metadata strings, 400 count, 408
+# metadata functions, 416 text arena, 424 used of it
+
+fun slen(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
+
+fun same(a, b):
+   i = 0
+   cyc load8(a + i) == load8(b + i):
+      if load8(a + i) == 0:
+         return 1
+      i = i + 1
+   return 0
+
+fun err(s):
+   syscall(64, 2, s, slen(s))
+   return 0
+
+fun err_num(n):
+   buf = alloc(4096)
+   i = 30
+   cyc n >= 10:
+      store8(buf + i, 48 + n % 10)
+      n = n / 10
+      i = i - 1
+   store8(buf + i, 48 + n)
+   err(buf + i)
+   return 0
+
+fun alloc(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if p < 0:
+      syscall(64, 2, "proar_ktgen halt! out of memory\n", 32)
+      syscall(94, 1)
+   return p
+
+fun mcopy(d, s, n):
+   i = 0
+   cyc i < n:
+      store8(d + i, load8(s + i))
+      i = i + 1
+   return 0
+
+fun halt(why, detail):
+   err("proar_ktc halt! ")
+   err(why)
+   err(detail)
+   err("\n")
+   syscall(94, 1)
+   return 0
+
+fun die_start(g, n):
+   pos = load64(load64(g) + n * 64 + 8)
+   err("proar_ktc halt! ")
+   err(load64(g + 32))
+   err(":")
+   err_num(pos / 65536)
+   err(":")
+   err_num(pos & 65535)
+   err(": ")
+   return 0
+
+# stop at node n
+fun die(g, n, why, detail):
+   die_start(g, n)
+   err(why)
+   err(detail)
+   err("\n")
+   syscall(94, 1)
+   return 0
+
+fun tname(t):
+   if t == 1:
+      return "Unit"
+   if t == 2:
+      return "Int"
+   if t == 3:
+      return "Long"
+   if t == 4:
+      return "Boolean"
+   if t == 5:
+      return "String"
+   return "Nothing"
+
+fun mismatch(g, n, got, want):
+   die_start(g, n)
+   err("expected ")
+   err(tname(want))
+   err(" but found ")
+   err(tname(got))
+   if want == 3 and got == 2:
+      err(" (write the number with an L, as in 1L)")
+   err("\n")
+   syscall(94, 1)
+   return 0
+
+fun need(g, n, got, want):
+   if got != want:
+      mismatch(g, n, got, want)
+   return 0
+
+fun get(g, n, f):
+   return load64(load64(g) + n * 64 + f * 8)
+
+fun put(g, n, f, v):
+   store64(load64(g) + n * 64 + f * 8, v)
+   return 0
+
+fun str(g, off):
+   return load64(g + 16) + off
+
+# text kept until the program ends
+fun salloc(g, n):
+   at = load64(g + 424)
+   if at + n + 8 >= 8000000:
+      halt("too much text", "")
+   store64(g + 424, at + ((n + 8) / 8) * 8)
+   return load64(g + 416) + at
+
+fun str3(g, a, b, c):
+   na = slen(a)
+   nb = slen(b)
+   nc = slen(c)
+   out = salloc(g, na + nb + nc + 1)
+   mcopy(out, a, na)
+   mcopy(out + na, b, nb)
+   mcopy(out + na + nb, c, nc)
+   store8(out + na + nb + nc, 0)
+   return out
+
+# ---------------------------------------------------------------- buffers
+fun buf_new(cap):
+   b = alloc(4096)
+   store64(b, alloc(cap))
+   store64(b + 16, cap)
+   return b
+
+fun bput1(b, v):
+   n = load64(b + 8)
+   if n >= load64(b + 16):
+      halt("output is too large for one file", "")
+   store8(load64(b) + n, v & 255)
+   store64(b + 8, n + 1)
+   return 0
+
+fun bput2(b, v):
+   bput1(b, v >> 8)
+   bput1(b, v)
+   return 0
+
+fun bput4(b, v):
+   bput2(b, v >> 16)
+   bput2(b, v)
+   return 0
+
+fun bput8(b, v):
+   bput4(b, v >> 32)
+   bput4(b, v)
+   return 0
+
+fun bputs(b, s, n):
+   i = 0
+   cyc i < n:
+      bput1(b, load8(s + i))
+      i = i + 1
+   return 0
+
+fun bput_buf(b, from):
+   bputs(b, load64(from), load64(from + 8))
+   return 0
+
+fun blen(b):
+   return load64(b + 8)
+
+fun breset(b):
+   store64(b + 8, 0)
+   return 0
+
+# ---------------------------------------------------------------- constant pool
+fun cp_add(g):
+   tmp = load64(g + 368)
+   n = blen(tmp)
+   next = load64(g + 360)
+   data = load64(load64(g + 336))
+   offs = load64(g + 344)
+   lens = load64(g + 352)
+   i = 1
+   found = 0
+   cyc i < next and found == 0:
+      if load64(lens + i * 8) == n:
+         at = data + load64(offs + i * 8)
+         k = 0
+         eq = 1
+         cyc k < n and eq == 1:
+            if load8(at + k) != load8(load64(tmp) + k):
+               eq = 0
+            k = k + 1
+         if eq == 1:
+            found = i
+      i = i + 1
+   if found != 0:
+      return found
+   if next >= 60000:
+      halt("too many constants in one file", "")
+   store64(offs + next * 8, blen(load64(g + 336)))
+   store64(lens + next * 8, n)
+   bput_buf(load64(g + 336), tmp)
+   tag = load8(load64(tmp))
+   step = 1
+   if tag == 5:
+      step = 2
+      store64(lens + (next + 1) * 8, 0)
+   store64(g + 360, next + step)
+   return next
+
+fun cp_tmp(g, tag):
+   tmp = load64(g + 368)
+   breset(tmp)
+   bput1(tmp, tag)
+   return tmp
+
+fun cp_utf8(g, s, n):
+   if n > 65535:
+      halt("a string is too long", "")
+   tmp = cp_tmp(g, 1)
+   bput2(tmp, n)
+   bputs(tmp, s, n)
+   return cp_add(g)
+
+fun cp_text(g, s):
+   return cp_utf8(g, s, slen(s))
+
+fun cp_class(g, name):
+   u = cp_text(g, name)
+   tmp = cp_tmp(g, 7)
+   bput2(tmp, u)
+   return cp_add(g)
+
+fun cp_string(g, s, n):
+   u = cp_utf8(g, s, n)
+   tmp = cp_tmp(g, 8)
+   bput2(tmp, u)
+   return cp_add(g)
+
+fun cp_int(g, v):
+   tmp = cp_tmp(g, 3)
+   bput4(tmp, v)
+   return cp_add(g)
+
+fun cp_long(g, v):
+   tmp = cp_tmp(g, 5)
+   bput8(tmp, v)
+   return cp_add(g)
+
+fun cp_ref(g, tag, cls, name, desc):
+   c = cp_class(g, cls)
+   nm = cp_text(g, name)
+   d = cp_text(g, desc)
+   tmp = cp_tmp(g, 12)
+   bput2(tmp, nm)
+   bput2(tmp, d)
+   nt = cp_add(g)
+   tmp = cp_tmp(g, tag)
+   bput2(tmp, c)
+   bput2(tmp, nt)
+   return cp_add(g)
+
+# ---------------------------------------------------------------- checking
+fun find_fun(g, name):
+   f = load64(g + 64)
+   found = 0
+   cyc f != 0 and found == 0:
+      if get(g, f, 2) == name:
+         found = f
+      f = get(g, f, 6)
+   return found
+
+fun lookup(g, n, name):
+   scope = load64(g + 96)
+   i = load64(g + 104) - 1
+   low = load64(g + 112)
+   found = 0
+   cyc i >= low and found == 0:
+      if load64(scope + i * 16) == name:
+         if i >= load64(g + 152) and i < load64(g + 160):
+            die(g, n, "a continue can jump past this variable, so the do-while condition cannot use it: ", str(g, name))
+         found = load64(scope + i * 16 + 8)
+      i = i - 1
+   return found
+
+fun declare(g, n, name):
+   scope = load64(g + 96)
+   count = load64(g + 104)
+   i = load64(g + 120)
+   cyc i < count:
+      if load64(scope + i * 16) == name:
+         die(g, n, "declared twice: ", str(g, name))
+      i = i + 1
+   if count >= 4000:
+      die(g, n, "too many variables", "")
+   store64(scope + count * 16, name)
+   store64(scope + count * 16 + 8, n)
+   store64(g + 104, count + 1)
+   return 0
+
+# open a block scope; returns what close_scope needs
+fun open_scope(g):
+   old = load64(g + 120)
+   store64(g + 120, load64(g + 104))
+   return old
+
+fun close_scope(g, old):
+   store64(g + 104, load64(g + 120))
+   store64(g + 120, old)
+   return 0
+
+fun numeric(t):
+   if t == 2 or t == 3:
+      return 1
+   return 0
+
+fun printable(t):
+   if t >= 2 and t <= 5:
+      return 1
+   return 0
+
+fun wider(a, b):
+   if a == 3 or b == 3:
+      return 3
+   return 2
+
+# the result type of function f, working it out if it has an = body
+fun sig_type(g, n, f):
+   t = get(g, f, 4)
+   if t == 100:
+      die(g, n, "cannot work out the result type of a function that calls itself; write it: ", str(g, get(g, f, 2)))
+   if t == 0:
+      if get(g, f, 0) == 1:
+         put(g, f, 4, 1)
+      else:
+         check_fun(g, f)
+      t = get(g, f, 4)
+   return t
+
+# the three name lists of the checker are saved around a nested function
+fun check_fun(g, f):
+   done = load64(g + 168)
+   if load8(done + f) != 0:
+      return 0
+   store8(done + f, 1)
+   deep = load64(g + 176) + 1
+   if deep > 200:
+      die(g, f, "too long a chain of functions without written result types", "")
+   store64(g + 176, deep)
+   save = alloc(4096)
+   store64(save, load64(g + 104))
+   store64(save + 8, load64(g + 112))
+   store64(save + 16, load64(g + 120))
+   store64(save + 24, load64(g + 128))
+   store64(save + 32, load64(g + 136))
+   store64(save + 40, load64(g + 152))
+   store64(save + 48, load64(g + 160))
+   store64(g + 112, load64(g + 104))
+   store64(g + 120, load64(g + 104))
+   store64(g + 128, f)
+   store64(g + 136, 0)
+   store64(g + 152, 0)
+   store64(g + 160, 0)
+   p = get(g, f, 3)
+   cyc p != 0:
+      put(g, p, 7, get(g, p, 4))
+      declare(g, p, get(g, p, 2))
+      p = get(g, p, 6)
+   declared = get(g, f, 4)
+   body = get(g, f, 5)
+   if get(g, f, 0) == 30:
+      if declared == 0:
+         put(g, f, 4, 100)
+         t = ty(g, body, 0, 1)
+         if t == 6:
+            die(g, f, "write the result type of ", str(g, get(g, f, 2)))
+         put(g, f, 4, t)
+      else:
+         t = ty(g, body, declared, 1)
+         need(g, body, t, declared)
+   else:
+      if declared == 0:
+         put(g, f, 4, 1)
+      block_value(g, body, 0, 0)
+   store64(g + 104, load64(save))
+   store64(g + 112, load64(save + 8))
+   store64(g + 120, load64(save + 16))
+   store64(g + 128, load64(save + 24))
+   store64(g + 136, load64(save + 32))
+   store64(g + 152, load64(save + 40))
+   store64(g + 160, load64(save + 48))
+   syscall(215, save, 4096)
+   store64(g + 176, deep - 1)
+   return 0
+
+fun is_jump(g, n):
+   k = get(g, n, 0)
+   if k >= 11 and k <= 13:
+      return 1
+   return 0
+
+# a block's statements; its value is that of the last one
+fun block_value(g, blk, want, used):
+   old = open_scope(g)
+   t = 1
+   s = get(g, blk, 2)
+   cyc s != 0:
+      if get(g, s, 6) == 0:
+         t = last_value(g, s, want, used)
+      else:
+         check_stmt(g, s)
+      s = get(g, s, 6)
+   close_scope(g, old)
+   put(g, blk, 7, t)
+   return t
+
+fun last_value(g, s, want, used):
+   if get(g, s, 0) != 29:
+      check_stmt(g, s)
+      return 1
+   e = get(g, s, 2)
+   if is_jump(g, e) == 1:
+      check_stmt(g, s)
+      return 6
+   if used == 0:
+      check_stmt(g, s)
+      return 1
+   t = ty(g, e, want, 1)
+   put(g, s, 7, t)
+   return t
+
+fun check_test(g, n):
+   need(g, n, ty(g, n, 0, 1), 4)
+   return 0
+
+fun loop_body(g, body):
+   d = load64(g + 136) + 1
+   if d >= 100:
+      die(g, body, "loops nested too deeply", "")
+   store64(g + 136, d)
+   store64(load64(g + 144) + d * 8, 0)
+   return d
+
+fun check_decl(g, n):
+   declared = get(g, n, 3)
+   v = get(g, n, 4)
+   if declared != 0:
+      t = ty(g, v, declared, 1)
+      need(g, v, t, declared)
+   else:
+      t = ty(g, v, 0, 1)
+      if t == 1 or t == 6:
+         die(g, n, "a value of this kind cannot be stored: ", tname(t))
+   put(g, n, 7, t)
+   declare(g, n, get(g, n, 2))
+   return 0
+
+fun variable_of(g, name_node):
+   d = lookup(g, name_node, get(g, name_node, 2))
+   if d == 0:
+      die(g, name_node, "unknown name: ", str(g, get(g, name_node, 2)))
+   if get(g, d, 0) != 4 or get(g, d, 5) != 1:
+      die(g, name_node, "only a var can be changed: ", str(g, get(g, name_node, 2)))
+   put(g, name_node, 3, d)
+   put(g, name_node, 7, get(g, d, 7))
+   return d
+
+fun check_assign(g, n):
+   d = variable_of(g, get(g, n, 2))
+   vt = get(g, d, 7)
+   op = get(g, n, 3)
+   v = get(g, n, 4)
+   put(g, n, 7, vt)
+   if op == 0:
+      need(g, v, ty(g, v, vt, 1), vt)
+      return 0
+   t = ty(g, v, 0, 1)
+   if vt == 5 and op == 43:
+      if printable(t) == 0:
+         die(g, v, "this cannot be added to a String", "")
+      return 0
+   if numeric(vt) == 0 or numeric(t) == 0:
+      die(g, n, "this kind of value cannot be used with +=, -=, *=, /= or %=", "")
+   need(g, v, wider(vt, t), vt)
+   return 0
+
+fun check_do(g, n):
+   body = get(g, n, 2)
+   save = load64(g + 104)
+   old = open_scope(g)
+   d = loop_body(g, body)
+   s = get(g, body, 2)
+   cyc s != 0:
+      check_stmt(g, s)
+      s = get(g, s, 6)
+   put(g, body, 7, 1)
+   continued = load64(load64(g + 144) + d * 8)
+   put(g, n, 4, continued)
+   store64(g + 136, d - 1)
+   if continued == 1:
+      store64(g + 152, save)
+      store64(g + 160, load64(g + 104))
+   check_test(g, get(g, n, 3))
+   store64(g + 152, 0)
+   store64(g + 160, 0)
+   close_scope(g, old)
+   return 0
+
+fun check_for(g, n):
+   r = get(g, n, 4)
+   from = get(g, r, 2)
+   to = get(g, r, 3)
+   a = ty(g, from, 0, 1)
+   b = ty(g, to, 0, 1)
+   if numeric(a) == 0 or numeric(b) == 0:
+      die(g, r, "only Int and Long ranges are supported yet", "")
+   t = wider(a, b)
+   put(g, n, 7, t)
+   put(g, r, 7, t)
+   old = open_scope(g)
+   declare(g, n, get(g, n, 2))
+   body = get(g, n, 3)
+   d = loop_body(g, body)
+   block_value(g, body, 0, 0)
+   store64(g + 136, d - 1)
+   close_scope(g, old)
+   return 0
+
+fun check_return(g, n):
+   f = load64(g + 128)
+   if get(g, f, 0) == 30:
+      die(g, n, "return inside a function written with = is not supported yet", "")
+   r = get(g, f, 4)
+   v = get(g, n, 2)
+   put(g, n, 7, 6)
+   if v == 0:
+      need(g, n, 1, r)
+      return 0
+   want = r
+   if r == 1:
+      want = 0
+   need(g, v, ty(g, v, want, 1), r)
+   return 0
+
+fun check_stmt(g, n):
+   k = get(g, n, 0)
+   if k == 4:
+      check_decl(g, n)
+   if k == 5:
+      check_assign(g, n)
+   if k == 6:
+      d = variable_of(g, get(g, n, 2))
+      if numeric(get(g, d, 7)) == 0:
+         die(g, n, "only an Int or Long can be stepped", "")
+      put(g, n, 7, get(g, d, 7))
+   if k == 8:
+      check_test(g, get(g, n, 2))
+      body = get(g, n, 3)
+      depth = loop_body(g, body)
+      block_value(g, body, 0, 0)
+      store64(g + 136, depth - 1)
+   if k == 9:
+      check_do(g, n)
+   if k == 10:
+      check_for(g, n)
+   if k == 11 or k == 12:
+      if load64(g + 136) == 0:
+         die(g, n, "break and continue only work inside a loop", "")
+      if k == 12:
+         store64(load64(g + 144) + load64(g + 136) * 8, 1)
+      put(g, n, 7, 6)
+   if k == 13:
+      check_return(g, n)
+   if k == 29:
+      e = get(g, n, 2)
+      ek = get(g, e, 0)
+      t = 1
+      if ek == 7:
+         t = check_if(g, e, 0, 0)
+      else:
+         if ek == 14:
+            t = check_when(g, e, 0, 0)
+         else:
+            if is_jump(g, e) == 1:
+               check_stmt(g, e)
+            else:
+               t = ty(g, e, 0, 0)
+      put(g, n, 7, t)
+   return 0
+
+# one type for the two sides of an if or two branches of a when
+fun join(g, n, a, b):
+   if a == 6:
+      return b
+   if b == 6:
+      return a
+   if a != b:
+      die_start(g, n)
+      err("the branches give different types: ")
+      err(tname(a))
+      err(" and ")
+      err(tname(b))
+      err("\n")
+      syscall(94, 1)
+   return a
+
+fun check_if(g, n, want, used):
+   check_test(g, get(g, n, 2))
+   yes = get(g, n, 3)
+   no = get(g, n, 4)
+   if used == 0:
+      block_value(g, yes, 0, 0)
+      if no != 0:
+         block_value(g, no, 0, 0)
+      put(g, n, 7, 1)
+      return 1
+   if no == 0:
+      die(g, n, "an if without else has no value", "")
+   a = block_value(g, yes, want, 1)
+   b = block_value(g, no, want, 1)
+   t = join(g, n, a, b)
+   put(g, n, 7, t)
+   return t
+
+# a test in a when branch; st is the subject's type, 0 without one
+fun check_branch_test(g, test, st):
+   if get(g, test, 0) == 16:
+      if numeric(st) == 0:
+         die(g, test, "in needs an Int or Long subject", "")
+      check_range(g, get(g, test, 2), st)
+      return 0
+   if st == 0:
+      check_test(g, test)
+      return 0
+   need(g, test, ty(g, test, 0, 1), st)
+   return 0
+
+# the range after in, against a value of type t
+fun check_range(g, r, t):
+   from = get(g, r, 2)
+   to = get(g, r, 3)
+   need(g, from, ty(g, from, 0, 1), t)
+   need(g, to, ty(g, to, 0, 1), t)
+   put(g, r, 7, t)
+   return 0
+
+fun check_when(g, n, want, used):
+   subject = get(g, n, 2)
+   st = 0
+   if subject != 0:
+      st = ty(g, subject, 0, 1)
+      if printable(st) == 0:
+         die(g, subject, "when cannot switch on this", "")
+   t = 6
+   has_else = 0
+   b = get(g, n, 3)
+   cyc b != 0:
+      test = get(g, b, 2)
+      if test == 0:
+         has_else = 1
+         if get(g, b, 6) != 0:
+            die(g, b, "else must be the last branch", "")
+      else:
+         if st == 0 and get(g, test, 6) != 0:
+            die(g, b, "without a subject, join conditions with || instead of a comma", "")
+         cyc test != 0:
+            check_branch_test(g, test, st)
+            test = get(g, test, 6)
+      body = get(g, b, 3)
+      if used == 1:
+         t = join(g, b, t, block_value(g, body, want, 1))
+      else:
+         block_value(g, body, 0, 0)
+      b = get(g, b, 6)
+   if used == 0:
+      t = 1
+   else:
+      if has_else == 0:
+         die(g, n, "when needs an else branch to give a value", "")
+   put(g, n, 7, t)
+   return t
+
+fun check_name(g, n):
+   d = lookup(g, n, get(g, n, 2))
+   if d == 0:
+      die(g, n, "unknown name: ", str(g, get(g, n, 2)))
+   put(g, n, 3, d)
+   return get(g, d, 7)
+
+fun check_unary(g, n, want):
+   op = get(g, n, 2)
+   v = get(g, n, 3)
+   if op == 33:
+      need(g, v, ty(g, v, 0, 1), 4)
+      return 4
+   # -2147483648 is an Int, though 2147483648 alone is a Long
+   if op == 45 and want != 3 and get(g, v, 0) == 18:
+      if get(g, v, 2) == 2147483648:
+         put(g, v, 7, 2)
+         return 2
+   w = 0
+   if want == 3:
+      w = 3
+   t = ty(g, v, w, 1)
+   if numeric(t) == 0:
+      die(g, n, "+ and - need a number", "")
+   return t
+
+fun check_binary(g, n):
+   op = get(g, n, 2)
+   left = get(g, n, 3)
+   right = get(g, n, 4)
+   if op == 31868 or op == 9766:
+      need(g, left, ty(g, left, 0, 1), 4)
+      need(g, right, ty(g, right, 0, 1), 4)
+      return 4
+   a = ty(g, left, 0, 1)
+   if op >= 1073741828:
+      w = 0
+      if a == 3:
+         w = 3
+      b = ty(g, right, w, 1)
+      if a != 4 and numeric(a) == 0:
+         die(g, n, "and, or, xor need two Ints, two Longs or two Booleans", "")
+      need(g, right, b, a)
+      return a
+   b = ty(g, right, 0, 1)
+   if op >= 1073741825:
+      if numeric(a) == 0:
+         die(g, n, "only an Int or Long can be shifted", "")
+      need(g, right, b, 2)
+      return a
+   if op == 15677 or op == 15649:
+      if a != b or printable(a) == 0:
+         die(g, n, "== and != need two values of the same type", "")
+      return 4
+   if op == 60 or op == 62 or op == 15676 or op == 15678:
+      if a == 5 and b == 5:
+         return 4
+      if numeric(a) == 0 or numeric(b) == 0:
+         die(g, n, "these two cannot be compared", "")
+      return 4
+   if op == 43 and a == 5:
+      if printable(b) == 0:
+         die(g, right, "this cannot be added to a String", "")
+      return 5
+   if numeric(a) == 0 or numeric(b) == 0:
+      die(g, n, "arithmetic needs numbers", "")
+   return wider(a, b)
+
+fun check_call(g, n):
+   name = get(g, n, 2)
+   arg = get(g, n, 3)
+   count = get(g, n, 4)
+   f = find_fun(g, name)
+   if f == 0:
+      s = str(g, name)
+      line = same(s, "println")
+      if line == 0 and same(s, "print") == 0:
+         die(g, n, "unknown function: ", s)
+      if count > 1 or (count == 0 and line == 0):
+         die(g, n, "wrong number of arguments for ", s)
+      if count == 1:
+         if printable(ty(g, arg, 0, 1)) == 0:
+            die(g, arg, "this cannot be printed yet", "")
+      put(g, n, 5, 0)
+      return 1
+   p = get(g, f, 3)
+   cyc arg != 0 and p != 0:
+      want = get(g, p, 4)
+      need(g, arg, ty(g, arg, want, 1), want)
+      arg = get(g, arg, 6)
+      p = get(g, p, 6)
+   if arg != 0 or p != 0:
+      die(g, n, "wrong number of arguments for ", str(g, name))
+   put(g, n, 5, f)
+   return sig_type(g, n, f)
+
+# methods: 1 toInt, 2 toLong, 3 toString, 4 inv
+fun check_method(g, n):
+   s = str(g, get(g, n, 2))
+   r = ty(g, get(g, n, 3), 0, 1)
+   m = 0
+   result = 0
+   if same(s, "toInt") == 1 and numeric(r) == 1:
+      m = 1
+      result = 2
+   if same(s, "toLong") == 1 and numeric(r) == 1:
+      m = 2
+      result = 3
+   if same(s, "toString") == 1 and printable(r) == 1:
+      m = 3
+      result = 5
+   if same(s, "inv") == 1 and numeric(r) == 1:
+      m = 4
+      result = r
+   if m == 0 or get(g, n, 5) != 0:
+      die(g, n, "this method is not supported yet: ", s)
+   put(g, n, 4, m)
+   return result
+
+# the type of expression n; want is the type the place expects (0 none) and
+# used says whether the value is taken
+fun ty(g, n, want, used):
+   k = get(g, n, 0)
+   t = 0
+   if k == 18:
+      t = 2
+      if want == 3 or get(g, n, 2) > 2147483647:
+         t = 3
+   if k == 19:
+      t = 3
+   if k == 20:
+      t = 4
+   if k == 21:
+      t = 5
+   if k == 22:
+      part = get(g, n, 2)
+      cyc part != 0:
+         if printable(ty(g, part, 0, 1)) == 0:
+            die(g, part, "this cannot be put in a string yet", "")
+         part = get(g, part, 6)
+      t = 5
+   if k == 23:
+      t = check_name(g, n)
+   if k == 24:
+      t = check_unary(g, n, want)
+   if k == 25:
+      t = check_binary(g, n)
+   if k == 26:
+      t = check_call(g, n)
+   if k == 27:
+      t = check_method(g, n)
+   if k == 28:
+      if same(str(g, get(g, n, 2)), "length") == 0:
+         die(g, n, "this property is not supported yet: ", str(g, get(g, n, 2)))
+      need(g, n, ty(g, get(g, n, 3), 0, 1), 5)
+      t = 2
+   if k == 31:
+      v = ty(g, get(g, n, 2), 0, 1)
+      if numeric(v) == 0:
+         die(g, n, "in needs an Int or Long", "")
+      check_range(g, get(g, n, 3), v)
+      t = 4
+   if k == 17:
+      die(g, n, "a range can only be used in for, in and when", "")
+   if k == 7:
+      return check_if(g, n, want, used)
+   if k == 14:
+      return check_when(g, n, want, used)
+   if is_jump(g, n) == 1:
+      die(g, n, "return, break and continue cannot be used inside this expression", "")
+   if t == 0:
+      die(g, n, "this cannot be used as a value", "")
+   put(g, n, 7, t)
+   return t
+
+# ---------------------------------------------------------------- emitting
+fun emit(g, v):
+   if load64(g + 208) == 1:
+      bput1(load64(g + 200), v)
+   return 0
+
+fun emit1(g, op, v):
+   emit(g, op)
+   emit(g, v)
+   return 0
+
+fun emit2(g, op, v):
+   emit(g, op)
+   emit(g, v >> 8)
+   emit(g, v)
+   return 0
+
+fun vsize(vt):
+   if vt == 4:
+      return 2
+   return 1
+
+# verification type of a Kotlin type: 1 int, 4 long, 1000+class for objects
+fun vt_of(g, t):
+   if t == 3:
+      return 4
+   if t == 5:
+      return 1000 + cp_class(g, "java/lang/String")
+   return 1
+
+fun push(g, vt):
+   if load64(g + 208) == 0:
+      return 0
+   d = load64(g + 216)
+   if d >= 1000:
+      halt("an expression is too deep", "")
+   store64(load64(g + 240) + d * 8, vt)
+   store64(g + 216, d + 1)
+   words = load64(g + 224) + vsize(vt)
+   store64(g + 224, words)
+   if words > load64(g + 232):
+      store64(g + 232, words)
+   return 0
+
+fun push_type(g, t):
+   if t != 1 and t != 6:
+      push(g, vt_of(g, t))
+   return 0
+
+fun pop(g, n):
+   if load64(g + 208) == 0:
+      return 0
+   cyc n > 0:
+      d = load64(g + 216) - 1
+      if d < 0:
+         halt("compiler error: stack underflow", "")
+      store64(g + 216, d)
+      store64(g + 224, load64(g + 224) - vsize(load64(load64(g + 240) + d * 8)))
+      n = n - 1
+   return 0
+
+fun push_object(g, cls):
+   push(g, 1000 + cp_class(g, cls))
+   return 0
+
+fun ldc(g, idx):
+   if idx < 256:
+      emit1(g, 18, idx)
+   else:
+      emit2(g, 19, idx)
+   return 0
+
+fun const_int(g, v):
+   if v > 2147483647:
+      v = v - 4294967296
+   if v >= 0 - 1 and v <= 5:
+      emit(g, 3 + v)
+   else:
+      if v >= 0 - 128 and v <= 127:
+         emit1(g, 16, v)
+      else:
+         if v >= 0 - 32768 and v <= 32767:
+            emit2(g, 17, v)
+         else:
+            ldc(g, cp_int(g, v))
+   push(g, 1)
+   return 0
+
+fun const_long(g, v):
+   if v == 0 or v == 1:
+      emit(g, 9 + v)
+   else:
+      emit2(g, 20, cp_long(g, v))
+   push(g, 4)
+   return 0
+
+fun load_slot(g, s, t):
+   op = 21
+   if t == 3:
+      op = 22
+   if t == 5:
+      op = 25
+   emit1(g, op, s)
+   push(g, vt_of(g, t))
+   return 0
+
+fun store_slot(g, s, t):
+   op = 54
+   if t == 3:
+      op = 55
+   if t == 5:
+      op = 58
+   emit1(g, op, s)
+   pop(g, 1)
+   store64(load64(g + 248) + s * 8, vt_of(g, t))
+   return 0
+
+fun new_slot(g, n, t):
+   s = load64(g + 256)
+   top = s + vsize(vt_of(g, t))
+   if top > 200:
+      die(g, n, "too many variables in one function", "")
+   store64(g + 256, top)
+   if top > load64(g + 264):
+      store64(g + 264, top)
+   return s
+
+# keep the value on the stack in a new variable
+fun keep(g, n, t):
+   s = new_slot(g, n, t)
+   store_slot(g, s, t)
+   return s
+
+# ---------------------------------------------------------------- labels
+# label: 0 position, 8 slots, 16 stack entries, 24 saved types, 32 jumped to
+fun label(g, i):
+   return load64(g + 280) + i * 48
+
+# a label that will find the stack as it is now, plus a value of type t
+fun new_label(g, t):
+   i = load64(g + 272)
+   if i >= 20000:
+      halt("one function has too many branches", "")
+   store64(g + 272, i + 1)
+   l = label(g, i)
+   top = load64(g + 256)
+   depth = load64(g + 216)
+   at = load64(g + 296)
+   extra = 0
+   if t != 0 and t != 1 and t != 6:
+      extra = 1
+   if at + top + depth + extra >= 1000000:
+      halt("one function has too many branches", "")
+   snap = load64(g + 288) + at * 8
+   k = 0
+   cyc k < top:
+      store64(snap + k * 8, load64(load64(g + 248) + k * 8))
+      k = k + 1
+   k = 0
+   cyc k < depth:
+      store64(snap + (top + k) * 8, load64(load64(g + 240) + k * 8))
+      k = k + 1
+   if extra == 1:
+      store64(snap + (top + depth) * 8, vt_of(g, t))
+   store64(g + 296, at + top + depth + extra)
+   store64(l, 0 - 1)
+   store64(l + 8, top)
+   store64(l + 16, depth + extra)
+   store64(l + 24, snap)
+   store64(l + 32, 0)
+   return i
+
+fun jump(g, op, i):
+   if load64(g + 208) == 0:
+      return 0
+   n = load64(g + 304)
+   if n >= 40000:
+      halt("one function has too many jumps", "")
+   f = load64(g + 312) + n * 16
+   store64(f, blen(load64(g + 200)))
+   store64(f + 8, i)
+   store64(g + 304, n + 1)
+   emit2(g, op, 0)
+   store64(label(g, i) + 32, 1)
+   if op == 167:
+      store64(g + 208, 0)
+   return 0
+
+fun place(g, i):
+   l = label(g, i)
+   used = load64(l + 32)
+   if used == 0 and load64(g + 208) == 0:
+      return 0
+   store64(l, blen(load64(g + 200)))
+   if used == 1:
+      store64(g + 208, 1)
+      top = load64(l + 8)
+      depth = load64(l + 16)
+      words = 0
+      k = 0
+      cyc k < depth:
+         vt = load64(load64(l + 24) + (top + k) * 8)
+         store64(load64(g + 240) + k * 8, vt)
+         words = words + vsize(vt)
+         k = k + 1
+      store64(g + 216, depth)
+      store64(g + 224, words)
+      if words > load64(g + 232):
+         store64(g + 232, words)
+   return 0
+
+# ---------------------------------------------------------------- code
+fun desc_of(t):
+   if t == 1:
+      return "V"
+   if t == 2:
+      return "I"
+   if t == 3:
+      return "J"
+   if t == 4:
+      return "Z"
+   return "Ljava/lang/String;"
+
+fun method_desc(g, f):
+   d = "("
+   p = get(g, f, 3)
+   cyc p != 0:
+      d = str3(g, d, desc_of(get(g, p, 4)), "")
+      p = get(g, p, 6)
+   return str3(g, d, ")", desc_of(get(g, f, 4)))
+
+fun call_method(g, op, cls, name, desc):
+   emit2(g, op, cp_ref(g, 10, cls, name, desc))
+   return 0
+
+fun to_string_builder(g):
+   c = cp_class(g, "java/lang/StringBuilder")
+   emit2(g, 187, c)
+   push(g, 1000 + c)
+   emit(g, 89)
+   push(g, 1000 + c)
+   call_method(g, 183, "java/lang/StringBuilder", "<init>", "()V")
+   pop(g, 1)
+   return 0
+
+# append the value on top of the stack to the builder under it
+fun append(g, t):
+   d = str3(g, "(", desc_of(t), ")Ljava/lang/StringBuilder;")
+   call_method(g, 182, "java/lang/StringBuilder", "append", d)
+   pop(g, 2)
+   push_object(g, "java/lang/StringBuilder")
+   return 0
+
+fun finish_string(g):
+   call_method(g, 182, "java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+   pop(g, 1)
+   push_object(g, "java/lang/String")
+   return 0
+
+# push n's value as type want (Int widens to Long)
+fun gen_as(g, n, want):
+   gen(g, n)
+   if want == 3 and get(g, n, 7) == 2:
+      emit(g, 133)
+      pop(g, 1)
+      push(g, 4)
+   return 0
+
+# jump to lab when the int on the stack compares with cc against zero
+fun jump_zero(g, cc, lab):
+   pop(g, 1)
+   jump(g, 153 + cc, lab)
+   return 0
+
+# compare the two values on the stack, both of type t, and jump
+# cc: 0 ==, 1 !=, 2 <, 3 >=, 4 >, 5 <=
+fun jump_compare(g, t, cc, lab):
+   if t == 5:
+      if cc <= 1:
+         call_method(g, 184, "java/util/Objects", "equals", "(Ljava/lang/Object;Ljava/lang/Object;)Z")
+         pop(g, 2)
+         push(g, 1)
+         jump_zero(g, 1 - cc, lab)
+      else:
+         call_method(g, 182, "java/lang/String", "compareTo", "(Ljava/lang/String;)I")
+         pop(g, 2)
+         push(g, 1)
+         jump_zero(g, cc, lab)
+      return 0
+   if t == 3:
+      emit(g, 148)
+      pop(g, 2)
+      push(g, 1)
+      jump_zero(g, cc, lab)
+      return 0
+   pop(g, 2)
+   jump(g, 159 + cc, lab)
+   return 0
+
+fun cc_of(op):
+   if op == 15677:
+      return 0
+   if op == 15649:
+      return 1
+   if op == 60:
+      return 2
+   if op == 15678:
+      return 3
+   if op == 62:
+      return 4
+   return 5
+
+fun is_compare(op):
+   if op == 15677 or op == 15649 or op == 60 or op == 62 or op == 15676 or op == 15678:
+      return 1
+   return 0
+
+# compare variable a with variable b and jump
+fun jump_slots(g, a, b, t, key):
+   load_slot(g, a, t)
+   load_slot(g, b, t)
+   jump_compare(g, t, key / 65536, key & 65535)
+   return 0
+
+# jump to lab if (value in variable v is inside the range) == inside
+# the bounds are already in variables a and b
+fun range_jump(g, r, slots, inside, lab):
+   v = load64(slots)
+   a = load64(slots + 8)
+   b = load64(slots + 16)
+   t = get(g, r, 7)
+   kind = get(g, r, 4)
+   fail_from = 2
+   pass_to = 5
+   fail_to = 4
+   if kind == 1:
+      pass_to = 2
+      fail_to = 3
+   if kind == 2:
+      fail_from = 4
+      pass_to = 3
+      fail_to = 2
+   if inside == 0:
+      jump_slots(g, v, a, t, fail_from * 65536 + lab)
+      jump_slots(g, v, b, t, fail_to * 65536 + lab)
+   else:
+      past = new_label(g, 0)
+      jump_slots(g, v, a, t, fail_from * 65536 + past)
+      jump_slots(g, v, b, t, pass_to * 65536 + lab)
+      place(g, past)
+   return 0
+
+# value in range: kotlinc evaluates the bounds first, then the value
+fun cond_in(g, n, lab, jif):
+   value = get(g, n, 2)
+   r = get(g, n, 3)
+   t = get(g, r, 7)
+   save = load64(g + 256)
+   slots = alloc(4096)
+   gen_as(g, get(g, r, 2), t)
+   store64(slots + 8, keep(g, n, t))
+   gen_as(g, get(g, r, 3), t)
+   store64(slots + 16, keep(g, n, t))
+   gen_as(g, value, t)
+   store64(slots, keep(g, n, t))
+   range_jump(g, r, slots, jif ^ get(g, n, 4), lab)
+   syscall(215, slots, 4096)
+   store64(g + 256, save)
+   return 0
+
+# jump to lab if n is true (jif 1) or false (jif 0), else fall through
+fun cond(g, n, lab, jif):
+   k = get(g, n, 0)
+   op = get(g, n, 2)
+   if k == 24 and op == 33:
+      cond(g, get(g, n, 3), lab, 1 - jif)
+      return 0
+   if k == 25:
+      left = get(g, n, 3)
+      right = get(g, n, 4)
+      if op == 9766 or op == 31868:
+         direct = 0
+         if op == 31868:
+            direct = 1
+         if jif == direct:
+            cond(g, left, lab, jif)
+            cond(g, right, lab, jif)
+         else:
+            past = new_label(g, 0)
+            cond(g, left, past, 1 - jif)
+            cond(g, right, lab, jif)
+            place(g, past)
+         return 0
+      if is_compare(op) == 1:
+         a = get(g, left, 7)
+         b = get(g, right, 7)
+         t = a
+         if numeric(a) == 1:
+            t = wider(a, b)
+         gen_as(g, left, t)
+         gen_as(g, right, t)
+         cc = cc_of(op)
+         if jif == 0:
+            cc = cc ^ 1
+         jump_compare(g, t, cc, lab)
+         return 0
+   if k == 31:
+      cond_in(g, n, lab, jif)
+      return 0
+   gen(g, n)
+   # jump if not zero (ifne) or zero (ifeq)
+   jump_zero(g, jif, lab)
+   return 0
+
+fun gen_bool(g, n):
+   no = new_label(g, 0)
+   end = new_label(g, 4)
+   cond(g, n, no, 0)
+   const_int(g, 1)
+   jump(g, 167, end)
+   place(g, no)
+   const_int(g, 0)
+   place(g, end)
+   return 0
+
+fun gen_block(g, blk, used, t):
+   save = load64(g + 256)
+   s = get(g, blk, 2)
+   cyc s != 0:
+      if used == 1 and get(g, s, 6) == 0 and get(g, s, 0) == 29:
+         e = get(g, s, 2)
+         if is_jump(g, e) == 1:
+            gen_stmt(g, e)
+         else:
+            gen_as(g, e, t)
+      else:
+         gen_stmt(g, s)
+      s = get(g, s, 6)
+   store64(g + 256, save)
+   return 0
+
+fun gen_if(g, n, used):
+   t = 1
+   if used == 1:
+      t = get(g, n, 7)
+   yes = get(g, n, 3)
+   no = get(g, n, 4)
+   other = new_label(g, 0)
+   end = new_label(g, t)
+   cond(g, get(g, n, 2), other, 0)
+   gen_block(g, yes, used, t)
+   if no != 0:
+      jump(g, 167, end)
+      place(g, other)
+      gen_block(g, no, used, t)
+      place(g, end)
+   else:
+      place(g, other)
+   return 0
+
+# one test of a when branch: jump to lab if it matches (jif 1) or not (jif 0)
+# subj holds the subject's slot and type, type 0 without a subject
+fun when_test(g, test, subj, lab, jif):
+   st = load64(subj + 8)
+   if st == 0:
+      cond(g, test, lab, jif)
+      return 0
+   if get(g, test, 0) == 16:
+      r = get(g, test, 2)
+      save = load64(g + 256)
+      slots = alloc(4096)
+      store64(slots, load64(subj))
+      gen_as(g, get(g, r, 2), st)
+      store64(slots + 8, keep(g, test, st))
+      gen_as(g, get(g, r, 3), st)
+      store64(slots + 16, keep(g, test, st))
+      range_jump(g, r, slots, jif ^ get(g, test, 3), lab)
+      syscall(215, slots, 4096)
+      store64(g + 256, save)
+      return 0
+   load_slot(g, load64(subj), st)
+   gen_as(g, test, st)
+   jump_compare(g, st, 1 - jif, lab)
+   return 0
+
+fun gen_when(g, n, used):
+   t = 1
+   if used == 1:
+      t = get(g, n, 7)
+   save = load64(g + 256)
+   subj = alloc(4096)
+   subject = get(g, n, 2)
+   if subject != 0:
+      st = get(g, subject, 7)
+      gen(g, subject)
+      store64(subj, keep(g, n, st))
+      store64(subj + 8, st)
+   end = new_label(g, t)
+   b = get(g, n, 3)
+   cyc b != 0:
+      gen_branch(g, b, subj, end, used * 65536 + t)
+      b = get(g, b, 6)
+   place(g, end)
+   syscall(215, subj, 4096)
+   store64(g + 256, save)
+   return 0
+
+fun gen_branch(g, b, subj, end, how):
+   used = how / 65536
+   t = how & 65535
+   test = get(g, b, 2)
+   body = get(g, b, 3)
+   if test == 0:
+      gen_block(g, body, used, t)
+      return 0
+   next = new_label(g, 0)
+   if get(g, test, 6) == 0:
+      when_test(g, test, subj, next, 0)
+   else:
+      hit = new_label(g, 0)
+      cyc test != 0:
+         when_test(g, test, subj, hit, 1)
+         test = get(g, test, 6)
+      jump(g, 167, next)
+      place(g, hit)
+   gen_block(g, body, used, t)
+   jump(g, 167, end)
+   place(g, next)
+   return 0
+
+fun gen_template(g, n):
+   to_string_builder(g)
+   part = get(g, n, 2)
+   cyc part != 0:
+      gen(g, part)
+      append(g, get(g, part, 7))
+      part = get(g, part, 6)
+   finish_string(g)
+   return 0
+
+# the int and long opcodes of + - * / % shl shr ushr and or xor
+fun arith_code(op, t):
+   c = 96
+   if op == 45:
+      c = 100
+   if op == 42:
+      c = 104
+   if op == 47:
+      c = 108
+   if op == 37:
+      c = 112
+   if op == 1073741825:
+      c = 120
+   if op == 1073741826:
+      c = 122
+   if op == 1073741827:
+      c = 124
+   if op == 1073741828:
+      c = 126
+   if op == 1073741829:
+      c = 128
+   if op == 1073741830:
+      c = 130
+   if t == 3:
+      c = c + 1
+   return c
+
+fun gen_binary(g, n):
+   op = get(g, n, 2)
+   left = get(g, n, 3)
+   right = get(g, n, 4)
+   t = get(g, n, 7)
+   if op == 31868 or op == 9766 or is_compare(op) == 1:
+      gen_bool(g, n)
+      return 0
+   if t == 5:
+      to_string_builder(g)
+      gen(g, left)
+      append(g, 5)
+      gen(g, right)
+      append(g, get(g, right, 7))
+      finish_string(g)
+      return 0
+   gen_as(g, left, t)
+   if op >= 1073741825 and op <= 1073741827:
+      gen(g, right)
+   else:
+      gen_as(g, right, t)
+   emit(g, arith_code(op, t))
+   pop(g, 2)
+   push_type(g, t)
+   return 0
+
+fun gen_print(g, n):
+   name = str(g, get(g, n, 2))
+   arg = get(g, n, 3)
+   emit2(g, 178, cp_ref(g, 9, "java/lang/System", "out", "Ljava/io/PrintStream;"))
+   push_object(g, "java/io/PrintStream")
+   d = "()V"
+   if arg != 0:
+      gen(g, arg)
+      d = str3(g, "(", desc_of(get(g, arg, 7)), ")V")
+   call_method(g, 182, "java/io/PrintStream", name, d)
+   if arg != 0:
+      pop(g, 1)
+   pop(g, 1)
+   return 0
+
+fun gen_call(g, n):
+   f = get(g, n, 5)
+   if f == 0:
+      gen_print(g, n)
+      return 0
+   arg = get(g, n, 3)
+   p = get(g, f, 3)
+   count = 0
+   cyc arg != 0:
+      gen_as(g, arg, get(g, p, 4))
+      count = count + 1
+      arg = get(g, arg, 6)
+      p = get(g, p, 6)
+   call_method(g, 184, load64(g + 88), str(g, get(g, f, 2)), method_desc(g, f))
+   pop(g, count)
+   push_type(g, get(g, f, 4))
+   return 0
+
+fun gen_method(g, n):
+   v = get(g, n, 3)
+   r = get(g, v, 7)
+   m = get(g, n, 4)
+   gen(g, v)
+   if m == 1 and r == 3:
+      emit(g, 136)
+      pop(g, 1)
+      push(g, 1)
+   if m == 2 and r == 2:
+      emit(g, 133)
+      pop(g, 1)
+      push(g, 4)
+   if m == 3 and r != 5:
+      d = str3(g, "(", desc_of(r), ")Ljava/lang/String;")
+      call_method(g, 184, "java/lang/String", "valueOf", d)
+      pop(g, 1)
+      push_object(g, "java/lang/String")
+   if m == 4:
+      if r == 3:
+         const_long(g, 0 - 1)
+      else:
+         const_int(g, 0 - 1)
+      emit(g, arith_code(1073741830, r))
+      pop(g, 2)
+      push_type(g, r)
+   return 0
+
+fun gen(g, n):
+   k = get(g, n, 0)
+   if k == 18:
+      if get(g, n, 7) == 3:
+         const_long(g, get(g, n, 2))
+      else:
+         const_int(g, get(g, n, 2))
+   if k == 19:
+      const_long(g, get(g, n, 2))
+   if k == 20:
+      const_int(g, get(g, n, 2))
+   if k == 21:
+      ldc(g, cp_string(g, str(g, get(g, n, 2)), get(g, n, 3)))
+      push_object(g, "java/lang/String")
+   if k == 22:
+      gen_template(g, n)
+   if k == 23:
+      d = get(g, n, 3)
+      slot = get(g, d, 3)
+      if get(g, d, 0) == 10:
+         slot = get(g, d, 5)
+      load_slot(g, slot, get(g, n, 7))
+   if k == 24:
+      op = get(g, n, 2)
+      t = get(g, n, 7)
+      if op == 33:
+         gen_bool(g, n)
+      else:
+         gen_as(g, get(g, n, 3), t)
+         if op == 45:
+            code = 116
+            if t == 3:
+               code = 117
+            emit(g, code)
+   if k == 25:
+      gen_binary(g, n)
+   if k == 26:
+      gen_call(g, n)
+   if k == 27:
+      gen_method(g, n)
+   if k == 28:
+      gen(g, get(g, n, 3))
+      call_method(g, 182, "java/lang/String", "length", "()I")
+      pop(g, 1)
+      push(g, 1)
+   if k == 31:
+      gen_bool(g, n)
+   if k == 7:
+      gen_if(g, n, 1)
+   if k == 14:
+      gen_when(g, n, 1)
+   return 0
+
+# throw away a value of type t
+fun drop(g, t):
+   if t == 2 or t == 4 or t == 5:
+      emit(g, 87)
+      pop(g, 1)
+   if t == 3:
+      emit(g, 88)
+      pop(g, 1)
+   return 0
+
+fun gen_assign(g, n):
+   name = get(g, n, 2)
+   d = get(g, name, 3)
+   s = get(g, d, 3)
+   t = get(g, n, 7)
+   op = get(g, n, 3)
+   v = get(g, n, 4)
+   if op == 0:
+      gen_as(g, v, t)
+   else:
+      if t == 5:
+         to_string_builder(g)
+         load_slot(g, s, t)
+         append(g, 5)
+         gen(g, v)
+         append(g, get(g, v, 7))
+         finish_string(g)
+      else:
+         load_slot(g, s, t)
+         gen_as(g, v, t)
+         emit(g, arith_code(op, t))
+         pop(g, 2)
+         push_type(g, t)
+   store_slot(g, s, t)
+   return 0
+
+fun loop_push(g, brk, cont):
+   d = load64(g + 328) + 1
+   store64(g + 328, d)
+   l = load64(g + 320) + d * 24
+   store64(l, brk)
+   store64(l + 8, cont)
+   store64(l + 16, load64(g + 216))
+   return 0
+
+fun loop_pop(g):
+   store64(g + 328, load64(g + 328) - 1)
+   return 0
+
+# break or continue: drop anything an outer expression left on the stack
+fun gen_leave(g, which):
+   l = load64(g + 320) + load64(g + 328) * 24
+   keep_depth = load64(l + 16)
+   d = load64(g + 216)
+   cyc d > keep_depth:
+      d = d - 1
+      if load64(load64(g + 240) + d * 8) == 4:
+         emit(g, 88)
+      else:
+         emit(g, 87)
+   jump(g, 167, load64(l + which * 8))
+   return 0
+
+# while (true): the test is left out, so what follows is only reached by break
+fun is_true(g, n):
+   if get(g, n, 0) == 20 and get(g, n, 2) == 1:
+      return 1
+   return 0
+
+fun gen_while(g, n):
+   start = new_label(g, 0)
+   place(g, start)
+   out = new_label(g, 0)
+   test = get(g, n, 2)
+   if is_true(g, test) == 0:
+      cond(g, test, out, 0)
+   loop_push(g, out, start)
+   gen_block(g, get(g, n, 3), 0, 1)
+   loop_pop(g)
+   jump(g, 167, start)
+   place(g, out)
+   return 0
+
+fun gen_do(g, n):
+   start = new_label(g, 0)
+   place(g, start)
+   out = new_label(g, 0)
+   again = new_label(g, 0)
+   loop_push(g, out, again)
+   save = load64(g + 256)
+   s = get(g, get(g, n, 2), 2)
+   cyc s != 0:
+      gen_stmt(g, s)
+      s = get(g, s, 6)
+   loop_pop(g)
+   # after a continue the condition may not count on the body's variables
+   if get(g, n, 4) == 1:
+      store64(g + 256, save)
+   place(g, again)
+   test = get(g, n, 3)
+   if is_true(g, test) == 1:
+      jump(g, 167, start)
+   else:
+      cond(g, test, start, 1)
+   store64(g + 256, save)
+   place(g, out)
+   return 0
+
+# add one to, or take one from, the variable s of type t
+fun step_slot(g, s, t, down):
+   load_slot(g, s, t)
+   if t == 3:
+      const_long(g, 1)
+   else:
+      const_int(g, 1)
+   emit(g, arith_code(43 + down * 2, t))
+   pop(g, 2)
+   push_type(g, t)
+   store_slot(g, s, t)
+   return 0
+
+# for: a..b stops after b without ever stepping past it, so a range ending at
+# the largest number still ends
+fun gen_for(g, n):
+   r = get(g, n, 4)
+   t = get(g, n, 7)
+   kind = get(g, r, 4)
+   save = load64(g + 256)
+   gen_as(g, get(g, r, 2), t)
+   i = keep(g, n, t)
+   gen_as(g, get(g, r, 3), t)
+   last = keep(g, n, t)
+   put(g, n, 5, i)
+   out = new_label(g, 0)
+   top = new_label(g, 0)
+   step = new_label(g, 0)
+   # leave at once if i > last (..), i >= last (until), i < last (downTo)
+   cc = 4
+   if kind == 1:
+      cc = 3
+   if kind == 2:
+      cc = 2
+   jump_slots(g, i, last, t, cc * 65536 + out)
+   place(g, top)
+   loop_push(g, out, step)
+   gen_block(g, get(g, n, 3), 0, 1)
+   loop_pop(g)
+   place(g, step)
+   if kind == 1:
+      step_slot(g, i, t, 0)
+      jump_slots(g, i, last, t, 2 * 65536 + top)
+   else:
+      jump_slots(g, i, last, t, out)
+      step_slot(g, i, t, kind / 2)
+      jump(g, 167, top)
+   place(g, out)
+   store64(g + 256, save)
+   return 0
+
+fun gen_return(g, n):
+   f = load64(g + 128)
+   r = get(g, f, 4)
+   v = get(g, n, 2)
+   if v != 0:
+      if r == 1:
+         gen(g, v)
+      else:
+         gen_as(g, v, r)
+   emit_return(g, r)
+   return 0
+
+fun emit_return(g, r):
+   code = 172
+   if r == 1:
+      code = 177
+   if r == 3:
+      code = 173
+   if r == 5:
+      code = 176
+   emit(g, code)
+   if r != 1:
+      pop(g, 1)
+   store64(g + 208, 0)
+   return 0
+
+fun gen_stmt(g, n):
+   k = get(g, n, 0)
+   if k == 4:
+      t = get(g, n, 7)
+      gen_as(g, get(g, n, 4), t)
+      put(g, n, 3, keep(g, n, t))
+   if k == 5:
+      gen_assign(g, n)
+   if k == 6:
+      name = get(g, n, 2)
+      d = get(g, name, 3)
+      down = 0
+      if get(g, n, 3) == 2:
+         down = 1
+      step_slot(g, get(g, d, 3), get(g, n, 7), down)
+   if k == 8:
+      gen_while(g, n)
+   if k == 9:
+      gen_do(g, n)
+   if k == 10:
+      gen_for(g, n)
+   if k == 11:
+      gen_leave(g, 0)
+   if k == 12:
+      gen_leave(g, 1)
+   if k == 13:
+      gen_return(g, n)
+   if k == 29:
+      e = get(g, n, 2)
+      ek = get(g, e, 0)
+      if ek == 7:
+         gen_if(g, e, 0)
+      else:
+         if ek == 14:
+            gen_when(g, e, 0)
+         else:
+            if is_jump(g, e) == 1:
+               gen_stmt(g, e)
+            else:
+               gen(g, e)
+               drop(g, get(g, e, 7))
+   return 0
+
+# ---------------------------------------------------------------- methods
+# apply the jumps now that every label has a position
+fun patch_jumps(g):
+   code = load64(load64(g + 200))
+   n = load64(g + 304)
+   i = 0
+   cyc i < n:
+      f = load64(g + 312) + i * 16
+      at = load64(f)
+      to = load64(label(g, load64(f + 8)))
+      if to < 0:
+         halt("compiler error: jump to nowhere", "")
+      off = to - at
+      if off > 32767 or off < 0 - 32768:
+         halt("one function is too long", "")
+      store8(code + at + 1, (off >> 8) & 255)
+      store8(code + at + 2, off & 255)
+      i = i + 1
+   return 0
+
+# labels that were jumped to, in code order; returns how many
+fun sorted_labels(g, order):
+   n = load64(g + 272)
+   count = 0
+   i = 0
+   cyc i < n:
+      l = label(g, i)
+      if load64(l + 32) == 1:
+         at = load64(l)
+         k = count
+         more = 1
+         cyc more == 1:
+            more = 0
+            if k > 0:
+               if load64(label(g, load64(order + (k - 1) * 8))) > at:
+                  store64(order + k * 8, load64(order + (k - 1) * 8))
+                  k = k - 1
+                  more = 1
+         store64(order + k * 8, i)
+         count = count + 1
+      i = i + 1
+   return count
+
+fun put_vtype(b, vt):
+   if vt >= 1000:
+      bput1(b, 7)
+      bput2(b, vt - 1000)
+   else:
+      bput1(b, vt)
+   return 0
+
+# the StackMapTable: a full frame at every place jumped to
+fun frames(g, out):
+   order = load64(g + 432)
+   count = sorted_labels(g, order)
+   body = load64(g + 440)
+   breset(body)
+   written = 0
+   last = 0 - 1
+   i = 0
+   cyc i < count:
+      l = label(g, load64(order + i * 8))
+      at = load64(l)
+      more = 1
+      cyc more == 1:
+         more = 0
+         if i + 1 < count:
+            next = label(g, load64(order + (i + 1) * 8))
+            if load64(next) == at:
+               if load64(next + 8) < load64(l + 8):
+                  l = next
+               i = i + 1
+               more = 1
+      top = load64(l + 8)
+      snap = load64(l + 24)
+      bput1(body, 255)
+      bput2(body, at - last - 1)
+      locals = 0
+      s = 0
+      cyc s < top:
+         s = s + vsize(load64(snap + s * 8))
+         locals = locals + 1
+      bput2(body, locals)
+      s = 0
+      cyc s < top:
+         vt = load64(snap + s * 8)
+         put_vtype(body, vt)
+         s = s + vsize(vt)
+      depth = load64(l + 16)
+      bput2(body, depth)
+      s = 0
+      cyc s < depth:
+         put_vtype(body, load64(snap + (top + s) * 8))
+         s = s + 1
+      last = at
+      written = written + 1
+      i = i + 1
+   breset(out)
+   bput2(out, written)
+   bput_buf(out, body)
+   return written
+
+fun reset_code(g):
+   breset(load64(g + 200))
+   store64(g + 208, 1)
+   store64(g + 216, 0)
+   store64(g + 224, 0)
+   store64(g + 232, 0)
+   store64(g + 256, 0)
+   store64(g + 264, 0)
+   store64(g + 272, 0)
+   store64(g + 296, 0)
+   store64(g + 304, 0)
+   store64(g + 328, 0)
+   return 0
+
+# add the method now in the code buffer
+fun add_method(g, flags, name, desc):
+   patch_jumps(g)
+   code = load64(g + 200)
+   n = blen(code)
+   if n > 65535 or n == 0:
+      halt("one function is too long", "")
+   table = load64(g + 448)
+   count = frames(g, table)
+   ni = cp_text(g, name)
+   di = cp_text(g, desc)
+   ci = cp_text(g, "Code")
+   si = cp_text(g, "StackMapTable")
+   m = load64(g + 376)
+   bput2(m, flags)
+   bput2(m, ni)
+   bput2(m, di)
+   bput2(m, 1)
+   bput2(m, ci)
+   extra = 0
+   if count > 0:
+      extra = 6 + blen(table)
+   bput4(m, 12 + n + extra)
+   bput2(m, load64(g + 232))
+   bput2(m, load64(g + 264))
+   bput4(m, n)
+   bput_buf(m, code)
+   bput2(m, 0)
+   if count > 0:
+      bput2(m, 1)
+      bput2(m, si)
+      bput4(m, blen(table))
+      bput_buf(m, table)
+   else:
+      bput2(m, 0)
+   store64(g + 384, load64(g + 384) + 1)
+   return 0
+
+fun gen_fun(g, f):
+   reset_code(g)
+   store64(g + 128, f)
+   p = get(g, f, 3)
+   cyc p != 0:
+      t = get(g, p, 4)
+      s = new_slot(g, p, t)
+      store64(load64(g + 248) + s * 8, vt_of(g, t))
+      put(g, p, 3, s)
+      p = get(g, p, 6)
+   r = get(g, f, 4)
+   body = get(g, f, 5)
+   if get(g, f, 0) == 30:
+      if r == 1:
+         gen(g, body)
+      else:
+         gen_as(g, body, r)
+      emit_return(g, r)
+   else:
+      gen_block(g, body, 0, 1)
+      if load64(g + 208) == 1:
+         if r != 1:
+            die(g, f, "a return is missing at the end of ", str(g, get(g, f, 2)))
+         emit_return(g, r)
+   flags = 25
+   if get(g, f, 7) == 1:
+      flags = 26
+   add_method(g, flags, str(g, get(g, f, 2)), method_desc(g, f))
+   return 0
+
+# fun main() also gets the main(String[]) that the JVM starts
+fun gen_bridge(g, f):
+   reset_code(g)
+   store64(g + 264, 1)
+   call_method(g, 184, load64(g + 88), "main", method_desc(g, f))
+   emit(g, 177)
+   add_method(g, 4105, "main", "([Ljava/lang/String;)V")
+   return 0
+
+# ---------------------------------------------------------------- metadata
+# the strings @Metadata refers to by number
+fun meta_string(g, s):
+   list = load64(g + 392)
+   n = load64(g + 400)
+   i = 0
+   found = 0 - 1
+   cyc i < n and found < 0:
+      if same(load64(list + i * 8), s) == 1:
+         found = i
+      i = i + 1
+   if found >= 0:
+      return found
+   if n >= 5000:
+      halt("too many names for one file's @Metadata", "")
+   store64(list + n * 8, s)
+   store64(g + 400, n + 1)
+   return n
+
+fun varint(b, v):
+   cyc v >= 128:
+      bput1(b, (v & 127) | 128)
+      v = v >> 7
+   bput1(b, v)
+   return 0
+
+# a length-delimited protobuf field
+fun field_buf(b, tag, from):
+   bput1(b, tag)
+   varint(b, blen(from))
+   bput_buf(b, from)
+   return 0
+
+fun field_int(b, tag, v):
+   bput1(b, tag)
+   varint(b, v)
+   return 0
+
+fun kotlin_name(t):
+   if t == 1:
+      return "kotlin/Unit"
+   if t == 2:
+      return "kotlin/Int"
+   if t == 3:
+      return "kotlin/Long"
+   if t == 4:
+      return "kotlin/Boolean"
+   return "kotlin/String"
+
+# Type { class_name = 6 }
+fun meta_type(g, b, tag, t, scratch):
+   breset(scratch)
+   field_int(scratch, 48, meta_string(g, kotlin_name(t)))
+   field_buf(b, tag, scratch)
+   return 0
+
+# Function { name 2, return_type 3, value_parameter 6, flags 9 }
+fun meta_function(g, f, fm, vp, ty_buf):
+   breset(fm)
+   field_int(fm, 16, meta_string(g, str(g, get(g, f, 2))))
+   meta_type(g, fm, 26, get(g, f, 4), ty_buf)
+   p = get(g, f, 3)
+   cyc p != 0:
+      breset(vp)
+      field_int(vp, 16, meta_string(g, str(g, get(g, p, 2))))
+      meta_type(g, vp, 26, get(g, p, 4), ty_buf)
+      field_buf(fm, 50, vp)
+      p = get(g, p, 6)
+   # public final is the default (6); private is 2, internal 0
+   vis = get(g, f, 7)
+   if vis == 1:
+      field_int(fm, 72, 2)
+   if vis == 2:
+      field_int(fm, 72, 0)
+   field_buf(load64(g + 408), 26, fm)
+   return 0
+
+# one byte of d1 as a character of modified UTF-8
+fun d1_byte(b, v):
+   if v >= 1 and v <= 127:
+      bput1(b, v)
+   else:
+      bput1(b, 192 | (v >> 6))
+      bput1(b, 128 | (v & 63))
+   return 0
+
+# d1: a \0 marker, then the string table and the package, byte for byte
+fun meta_d1(g):
+   strings = load64(g + 400)
+   record = buf_new(65536)
+   field_int(record, 8, strings)
+   table = buf_new(65536)
+   field_buf(table, 10, record)
+   raw = buf_new(2000000)
+   varint(raw, blen(table))
+   bput_buf(raw, table)
+   bput_buf(raw, load64(g + 408))
+   out = buf_new(4000000)
+   d1_byte(out, 0)
+   i = 0
+   cyc i < blen(raw):
+      d1_byte(out, load8(load64(raw) + i))
+      i = i + 1
+   if blen(out) > 65535:
+      halt("too many functions in one file for @Metadata yet; split the file", "")
+   return cp_utf8(g, load64(out), blen(out))
+
+# an int array element_value
+fun int_array(g, a, name, packed):
+   bput2(a, cp_text(g, name))
+   bput1(a, 91)
+   bput2(a, 3)
+   bput1(a, 73)
+   bput2(a, cp_int(g, packed / 1000000))
+   bput1(a, 73)
+   bput2(a, cp_int(g, (packed / 1000) % 1000))
+   bput1(a, 73)
+   bput2(a, cp_int(g, packed % 1000))
+   return 0
+
+fun int_value(g, a, name, v):
+   bput2(a, cp_text(g, name))
+   bput1(a, 73)
+   bput2(a, cp_int(g, v))
+   return 0
+
+# kotlinc before 1.4 wrote less; the version is what the reader accepts
+fun old_format(g):
+   if load64(g + 72) == 1 and load64(g + 80) < 4:
+      return 1
+   return 0
+
+# the RuntimeVisibleAnnotations body holding @kotlin.Metadata, k=2
+fun metadata(g, a):
+   scratch = buf_new(65536)
+   fm = buf_new(65536)
+   vp = buf_new(65536)
+   f = load64(g + 64)
+   cyc f != 0:
+      meta_function(g, f, fm, vp, scratch)
+      f = get(g, f, 6)
+   d1 = meta_d1(g)
+   bput2(a, 1)
+   bput2(a, cp_text(g, "Lkotlin/Metadata;"))
+   old = old_format(g)
+   bput2(a, 5 + old)
+   int_array(g, a, "mv", load64(g + 72) * 1000000 + load64(g + 80) * 1000)
+   if old == 1:
+      int_array(g, a, "bv", 1000000 + 3)
+   int_value(g, a, "k", 2)
+   int_value(g, a, "xi", 48)
+   bput2(a, cp_text(g, "d1"))
+   bput1(a, 91)
+   bput2(a, 1)
+   bput1(a, 115)
+   bput2(a, d1)
+   bput2(a, cp_text(g, "d2"))
+   bput1(a, 91)
+   n = load64(g + 400)
+   bput2(a, n)
+   i = 0
+   cyc i < n:
+      bput1(a, 115)
+      bput2(a, cp_text(g, load64(load64(g + 392) + i * 8)))
+      i = i + 1
+   return 0
+
+# ---------------------------------------------------------------- files
+fun write_file(path, b):
+   fd = syscall(56, 0 - 100, path, 577, 420)
+   if fd < 0:
+      halt("cannot write ", path)
+   done = 0
+   n = blen(b)
+   cyc done < n:
+      r = syscall(64, fd, load64(b) + done, n - done)
+      if r <= 0:
+         halt("cannot write; check free space: ", path)
+      done = done + r
+   syscall(57, fd)
+   return 0
+
+# make every folder above the last part of path
+fun make_parents(g, path):
+   n = slen(path)
+   copy = salloc(g, n + 1)
+   mcopy(copy, path, n + 1)
+   i = 1
+   cyc i < n:
+      if load8(copy + i) == 47:
+         store8(copy + i, 0)
+         syscall(34, 0 - 100, copy, 493)
+         store8(copy + i, 47)
+      i = i + 1
+   return 0
+
+# META-INF/NAME.kotlin_module: how kotlinc finds a file's functions
+fun module_index(g, pkg, cls):
+   n = slen(pkg)
+   dotted = salloc(g, n + 1)
+   flat = salloc(g, n + 1)
+   i = 0
+   cyc i < n:
+      c = load8(pkg + i)
+      if c == 47:
+         store8(dotted + i, 46)
+         store8(flat + i, 95)
+      else:
+         store8(dotted + i, c)
+         store8(flat + i, c)
+      i = i + 1
+   store8(dotted + n, 0)
+   store8(flat + n, 0)
+   inner = buf_new(65536)
+   field_int(inner, 10, n)
+   bputs(inner, dotted, n)
+   field_int(inner, 18, slen(cls))
+   bputs(inner, cls, slen(cls))
+   out = buf_new(65536)
+   bput4(out, 3)
+   bput4(out, load64(g + 72))
+   bput4(out, load64(g + 80))
+   bput4(out, 0)
+   if old_format(g) == 0:
+      bput4(out, 0)
+   field_buf(out, 10, inner)
+   name = cls
+   if n > 0:
+      name = str3(g, flat, "_", cls)
+   path = str3(g, load64(g + 40), "/META-INF/", str3(g, name, ".kotlin_module", ""))
+   make_parents(g, path)
+   write_file(path, out)
+   return 0
+
+fun base_name(path):
+   n = slen(path)
+   start = 0
+   i = 0
+   cyc i < n:
+      if load8(path + i) == 47:
+         start = i + 1
+      i = i + 1
+   return path + start
+
+fun write_class(g):
+   pkg = str(g, load64(g + 48))
+   cls = str(g, load64(g + 56))
+   internal = cls
+   if load8(pkg) != 0:
+      internal = str3(g, pkg, "/", cls)
+   store64(g + 88, internal)
+   f = load64(g + 64)
+   cyc f != 0:
+      gen_fun(g, f)
+      if same(str(g, get(g, f, 2)), "main") == 1:
+         if get(g, f, 3) == 0 and get(g, f, 4) == 1:
+            gen_bridge(g, f)
+      f = get(g, f, 6)
+   notes = buf_new(4000000)
+   metadata(g, notes)
+   this = cp_class(g, internal)
+   super = cp_class(g, "java/lang/Object")
+   rva = cp_text(g, "RuntimeVisibleAnnotations")
+   sfa = cp_text(g, "SourceFile")
+   sfv = cp_text(g, base_name(load64(g + 32)))
+   out = buf_new(16000000)
+   bput4(out, 3405691582)
+   bput2(out, 0)
+   bput2(out, 65)
+   bput2(out, load64(g + 360))
+   bput_buf(out, load64(g + 336))
+   bput2(out, 49)
+   bput2(out, this)
+   bput2(out, super)
+   bput2(out, 0)
+   bput2(out, 0)
+   bput2(out, load64(g + 384))
+   bput_buf(out, load64(g + 376))
+   bput2(out, 2)
+   bput2(out, sfa)
+   bput4(out, 2)
+   bput2(out, sfv)
+   bput2(out, rva)
+   bput4(out, blen(notes))
+   bput_buf(out, notes)
+   path = str3(g, load64(g + 40), "/", str3(g, internal, ".class", ""))
+   make_parents(g, path)
+   write_file(path, out)
+   module_index(g, pkg, cls)
+   return 0
+
+# ---------------------------------------------------------------- driver
+fun read_tree(g, path):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      halt("cannot open ", path)
+   size = syscall(62, fd, 0, 2)
+   if size < 64:
+      halt("broken tree file ", path)
+   syscall(62, fd, 0, 0)
+   buf = alloc(size + 4096)
+   got = 0
+   cyc got < size:
+      r = syscall(63, fd, buf + got, size - got)
+      if r <= 0:
+         halt("cannot read ", path)
+      got = got + r
+   syscall(57, fd)
+   if load64(buf) != 1414546251:
+      halt("not a tree file: ", path)
+   count = load64(buf + 8)
+   pool_len = load64(buf + 16)
+   if count < 1 or count > 500000 or pool_len < 1 or 64 + count * 64 + pool_len != size:
+      halt("broken tree file ", path)
+   store64(g, buf + 64)
+   store64(g + 8, count)
+   store64(g + 16, buf + 64 + count * 64)
+   store64(g + 24, pool_len)
+   store64(g + 64, load64(buf + 24))
+   store64(g + 48, load64(buf + 32))
+   store64(g + 56, load64(buf + 40))
+   syscall(35, 0 - 100, path, 0)
+   return 0
+
+# "2.2" -> major 2, minor 2
+fun metadata_version(g, s):
+   n = slen(s)
+   major = 0
+   minor = 0
+   dots = 0
+   i = 0
+   bad = 0
+   cyc i < n:
+      c = load8(s + i)
+      if c == 46:
+         dots = dots + 1
+      else:
+         if c < 48 or c > 57:
+            bad = 1
+         else:
+            if dots == 0:
+               major = major * 10 + c - 48
+            else:
+               minor = minor * 10 + c - 48
+      i = i + 1
+   if bad == 1 or dots != 1 or major < 1 or major > 99 or minor > 99:
+      halt("the metadata version must look like 2.2, not ", s)
+   store64(g + 72, major)
+   store64(g + 80, minor)
+   return 0
+
+fun setup(g):
+   store64(g + 96, alloc(65536))
+   store64(g + 144, alloc(4096))
+   store64(g + 168, alloc(load64(g + 8) + 4096))
+   store64(g + 200, buf_new(1000000))
+   store64(g + 240, alloc(8192))
+   store64(g + 248, alloc(4096))
+   store64(g + 280, alloc(960000))
+   store64(g + 288, alloc(8000000))
+   store64(g + 312, alloc(640000))
+   store64(g + 320, alloc(4096))
+   store64(g + 336, buf_new(4000000))
+   store64(g + 344, alloc(524288))
+   store64(g + 352, alloc(524288))
+   store64(g + 360, 1)
+   store64(g + 368, buf_new(131072))
+   store64(g + 376, buf_new(8000000))
+   store64(g + 392, alloc(40000))
+   store64(g + 408, buf_new(1000000))
+   store64(g + 416, alloc(8000000))
+   store64(g + 432, alloc(160000))
+   store64(g + 440, buf_new(2000000))
+   store64(g + 448, buf_new(2000000))
+   return 0
+
+# two functions of one name would need overloading
+fun check_names(g):
+   f = load64(g + 64)
+   cyc f != 0:
+      other = get(g, f, 6)
+      cyc other != 0:
+         if get(g, other, 2) == get(g, f, 2):
+            die(g, other, "two functions with one name are not supported yet: ", str(g, get(g, f, 2)))
+         other = get(g, other, 6)
+      f = get(g, f, 6)
+   return 0
+
+fun run(tree, outdir, source, version):
+   g = alloc(4096)
+   store64(g + 32, source)
+   store64(g + 40, outdir)
+   read_tree(g, tree)
+   metadata_version(g, version)
+   setup(g)
+   check_names(g)
+   f = load64(g + 64)
+   cyc f != 0:
+      check_fun(g, f)
+      f = get(g, f, 6)
+   # like kotlinc, a file with no functions makes no class
+   if load64(g + 64) != 0:
+      write_class(g)
+   return 0
+
+fun main_entry():
+   buf = alloc(65536)
+   fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
+   got = 0
+   if fd >= 0:
+      got = syscall(63, fd, buf, 65000)
+   argv = alloc(4096)
+   argc = 0
+   i = 0
+   cyc i < got:
+      if argc < 8:
+         store64(argv + argc * 8, buf + i)
+      argc = argc + 1
+      i = i + slen(buf + i) + 1
+   if argc != 5:
+      err("usage: proar_ktgen TREE OUTDIR SOURCE MAJOR.MINOR (run by proar_ktc)\n")
+      syscall(94, 2)
+   run(load64(argv + 8), load64(argv + 16), load64(argv + 24), load64(argv + 32))
+   syscall(94, 0)
+   return 0
+
+main_entry()
+return 0

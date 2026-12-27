@@ -406,6 +406,8 @@ fun p_modules(st, i):
       return "--bootimg proar_bootimg 1"
    if i == 12:
       return "--unpack proar_unpack 1"
+   if i == 13:
+      return "--kotlin-own proar_ktc 1"
    return 0
 
 # word k (0..2) of a module row
