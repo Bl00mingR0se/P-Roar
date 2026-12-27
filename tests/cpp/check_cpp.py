@@ -70,7 +70,8 @@ def both(name, code):
     if r.returncode:
         return fail(name, "converter: " + r.stderr.decode()[:600])
     exe = os.path.join(WORK, name + ".bin")
-    c = run(INQC + [out, exe])
+    # plain names: the compile command runs from the work folder, as for rust
+    c = run(INQC + [name + ".inq", name + ".bin"])
     if c.returncode or not os.path.exists(exe):
         return fail(name, "Inquisition: " + (c.stdout + c.stderr).decode()[-600:])
     os.chmod(exe, 0o755)
