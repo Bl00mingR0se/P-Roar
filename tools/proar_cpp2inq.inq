@@ -32,7 +32,7 @@
 # 16 indent, 17 temporaries, 18 variable slots, 19 loop, 20 loop count,
 # 21 a jump was made, 22 return type, 23 type of the last value, 24 local it
 # names (or -1), 25 name buffer, 32 line, 33 line start, 38 output path,
-# 40 innermost break target is a switch, 41 innermost loop, 42 a continue left a switch,
+# 40 innermost break target is a switch, 41 innermost loop, 42 the loop body has a continue,
 # 43 address of the last value, 44 its array type before it decayed, 45 type
 # table, 46 type count, 47 one byte per token: address taken, 48 frame bytes in
 # use, 49 most frame bytes, 50 an address was newly taken, 51 frame size of the
@@ -1001,7 +1001,12 @@ fun load_at(st, a, t):
    # the narrow loads fill the upper bits with zero
    if size == 8 or signed(t) == 0:
       return d
-   return trunc(st, d, t)
+   h = constant(st, 1 << (size * 8 - 1))
+   u = newtmp(st)
+   e_op(st, u, d, " ^ ", h)
+   s = newtmp(st)
+   e_op(st, s, u, " - ", h)
+   return s
 
 fun store_at(st, a, v, t):
    size = size_of(st, t)
@@ -1442,11 +1447,7 @@ fun convert(st, x, from, to):
             v = 1
          return constant(st, v)
       d = newtmp(st)
-      e_set(st, d, constant(st, 0))
-      e_if(st, x, " != ", 0)
-      indent(st)
-      e_set(st, d, constant(st, 1))
-      dedent(st)
+      e_op(st, d, x, " != ", constant(st, 0))
       return d
    if pointerish(to) == 1:
       if from == 10:
@@ -1469,20 +1470,21 @@ fun convert(st, x, from, to):
          return x
    return trunc(st, x, to)
 
+# wrap x to the width of type "to", keeping the value sign or zero extended
 fun trunc(st, x, to):
-   if width(to) == 64:
+   w = width(to)
+   if w == 64:
       return x
    d = newtmp(st)
-   o_ind(st)
-   o_op(st, d)
-   o(st, " = cxx_trunc(")
-   o_op(st, x)
-   o(st, ", ")
-   o_n(st, width(to))
-   o(st, ", ")
-   o_n(st, signed(to))
-   o(st, ")\n")
-   return d
+   e_op(st, d, x, " & ", constant(st, (1 << w) - 1))
+   if signed(to) == 0:
+      return d
+   h = constant(st, 1 << (w - 1))
+   u = newtmp(st)
+   e_op(st, u, d, " ^ ", h)
+   s = newtmp(st)
+   e_op(st, s, u, " - ", h)
+   return s
 
 fun promote(t):
    if t == 11:
@@ -1593,37 +1595,28 @@ fun can_fold(st, op, a, b, ty):
    return 1
 
 fun compare(st, op, a, b, ty):
-   d = newtmp(st)
    if ty == 8 and op >= 13:
-      # unsigned 64-bit order
-      m = e_call2(st, "cxx_ult", a, b)
-      if op == 14 or op == 15:
-         m = e_call2(st, "cxx_ult", b, a)
-      if op >= 15:
-         e_op(st, d, constant(st, 1), " - ", m)
-         return d
-      return m
-   e_set(st, d, constant(st, 0))
-   o_ind(st)
-   o(st, "if ")
-   o_op(st, a)
-   if op == 11:
-      o(st, " == ")
+      # unsigned 64-bit order is the signed order with the top bits turned over
+      top = constant(st, 1 << 63)
+      x = newtmp(st)
+      e_op(st, x, a, " ^ ", top)
+      y = newtmp(st)
+      e_op(st, y, b, " ^ ", top)
+      a = x
+      b = y
+   sym = " == "
    if op == 12:
-      o(st, " != ")
+      sym = " != "
    if op == 13:
-      o(st, " < ")
+      sym = " < "
    if op == 14:
-      o(st, " > ")
+      sym = " > "
    if op == 15:
-      o(st, " <= ")
+      sym = " <= "
    if op == 16:
-      o(st, " >= ")
-   o_op(st, b)
-   o(st, ":\n")
-   indent(st)
-   e_set(st, d, constant(st, 1))
-   dedent(st)
+      sym = " >= "
+   d = newtmp(st)
+   e_op(st, d, a, sym, b)
    return d
 
 # a op b, both already converted to type ty (b is a count for shifts)
@@ -1634,7 +1627,17 @@ fun operate(st, op, a, b, ty):
       return compare(st, op, a, b, ty)
    if op == 7:
       if signed(ty) == 1:
-         return e_call2(st, "cxx_sar", a, b)
+         # an arithmetic shift from two logical ones
+         top = constant(st, 1 << 63)
+         x = newtmp(st)
+         e_op(st, x, a, " ^ ", top)
+         y = newtmp(st)
+         e_op(st, y, x, " >> ", b)
+         z = newtmp(st)
+         e_op(st, z, top, " >> ", b)
+         d = newtmp(st)
+         e_op(st, d, y, " - ", z)
+         return d
       d = newtmp(st)
       e_op(st, d, a, " >> ", b)
       return d
@@ -1654,13 +1657,17 @@ fun operate(st, op, a, b, ty):
       e_op(st, d, a, " - ", b)
    if op == 3:
       e_op(st, d, a, " * ", b)
+   # a quotient or remainder fits its type, except the lowest int over -1
    if op == 4:
       e_op(st, d, a, " / ", b)
+      if signed(ty) == 0:
+         return d
+      if (b & 7) == 3:
+         if value_of(st, b) != (0 - 1):
+            return d
    if op == 5:
-      q = newtmp(st)
-      e_op(st, q, a, " / ", b)
-      e_op(st, q, q, " * ", b)
-      e_op(st, d, a, " - ", q)
+      e_op(st, d, a, " % ", b)
+      return d
    if op == 6:
       e_op(st, d, a, " << ", b)
    if op == 8:
@@ -2472,13 +2479,11 @@ fun switch_statement(st):
    old = gs(st, 19)
    in_switch = gs(st, 40)
    jumped = gs(st, 21)
-   escaped = gs(st, 42)
    locals = gs(st, 10)
    slots = gs(st, 18)
    frame = gs(st, 48)
    ps(st, 19, id)
    ps(st, 40, 1)
-   ps(st, 42, 0)
    labels = 0
    cyc take(st, "}") == 0:
       if take(st, "case") == 1:
@@ -2500,23 +2505,12 @@ fun switch_statement(st):
             statements(st, 1)
             dedent(st)
             dedent(st)
-   out = gs(st, 42)
    ps(st, 19, old)
    ps(st, 40, in_switch)
    ps(st, 10, locals)
    ps(st, 18, slots)
    ps(st, 48, frame)
    ps(st, 21, jumped)
-   ps(st, 42, escaped)
-   # a continue left the switch: what follows it in the enclosing code must not run
-   if out == 1:
-      ps(st, 21, 1)
-      if in_switch == 1:
-         ps(st, 42, 1)
-         flag(st, "if ", "g", gs(st, 41), " == 0:\n")
-         indent(st)
-         flag(st, "", "g", old, " = 0\n")
-         dedent(st)
    return 0
 
 fun if_statement(st):
@@ -2544,7 +2538,8 @@ fun skip_step(st):
    adv(st)
    return 0
 
-# b<n> ends the loop, g<n> says this round goes on
+# break is stop and continue is skip. When a body with a continue has a step or
+# a trailing test, those move to the top and w<n> leaves them out the first time.
 fun loop(st, kind):
    id = gs(st, 20) + 1
    if id > 100:
@@ -2569,10 +2564,10 @@ fun loop(st, kind):
       if at(st, ";") == 0:
          simple(st)
       expect(st, ";")
-   flag(st, "", "b", id, " = 0\n")
-   flag(st, "cyc ", "b", id, " == 0:\n")
+   top_at = gs(st, 8)
+   line(st, "cyc 1 == 1:")
    indent(st)
-   flag(st, "", "g", id, " = 1\n")
+   body_at = gs(st, 8)
    if kind != 3:
       has = 1
       if kind == 2:
@@ -2582,8 +2577,7 @@ fun loop(st, kind):
          c = condition(st)
          e_if(st, c, " == ", 0)
          indent(st)
-         flag(st, "", "b", id, " = 1\n")
-         flag(st, "", "g", id, " = 0\n")
+         line(st, "stop")
          dedent(st)
       if kind == 2:
          expect(st, ";")
@@ -2592,31 +2586,56 @@ fun loop(st, kind):
          skip_step(st)
       else:
          expect(st, ")")
-   flag(st, "if ", "g", id, " == 1:\n")
+   ps(st, 42, 0)
+   ps(st, 16, gs(st, 16) - 1)
    body(st)
+   ps(st, 16, gs(st, 16) + 1)
+   skipped = gs(st, 42)
    if step >= 0:
       back = gs(st, 4)
       ps(st, 4, step)
-      flag(st, "if ", "b", id, " == 0:\n")
-      indent(st)
-      simple(st)
-      dedent(st)
+      mid = gs(st, 8)
+      # with a continue in the body the step runs at the top of every later round
+      if skipped == 1:
+         flag(st, "if ", "w", id, " == 0:\n")
+         indent(st)
+         simple(st)
+         dedent(st)
+         flag(st, "", "w", id, " = 0\n")
+         rotate(st, body_at, mid)
+      else:
+         simple(st)
       if at(st, ")") == 0:
          nope(st, "unexpected text in the for step", "simplify it")
       ps(st, 4, back)
    if kind == 3:
       expect(st, "while")
       expect(st, "(")
-      flag(st, "if ", "b", id, " == 0:\n")
-      indent(st)
+      mid = gs(st, 8)
+      if skipped == 1:
+         flag(st, "if ", "w", id, " == 0:\n")
+         indent(st)
       c = condition(st)
       e_if(st, c, " == ", 0)
       indent(st)
-      flag(st, "", "b", id, " = 1\n")
+      line(st, "stop")
       dedent(st)
-      dedent(st)
+      if skipped == 1:
+         dedent(st)
+         flag(st, "", "w", id, " = 0\n")
+         rotate(st, body_at, mid)
       expect(st, ")")
       expect(st, ";")
+   first = 0
+   if skipped == 1:
+      if kind == 3 or step >= 0:
+         first = 1
+   if first == 1:
+      mid = gs(st, 8)
+      dedent(st)
+      flag(st, "", "w", id, " = 1\n")
+      indent(st)
+      rotate(st, top_at, mid)
    dedent(st)
    ps(st, 19, old)
    ps(st, 40, in_switch)
@@ -2628,8 +2647,8 @@ fun loop(st, kind):
    ps(st, 48, frame)
    return 0
 
-# break (out = 1) or continue. In a switch, break ends the switch and continue
-# ends both the switch and the round of the loop around it.
+# break (out = 1) or continue. A switch is not a loop of the output, so a break
+# in it clears the switch's flag; continue skips to the loop's next round.
 fun jump(st, out):
    id = gs(st, 19)
    in_switch = gs(st, 40)
@@ -2643,14 +2662,13 @@ fun jump(st, out):
    adv(st)
    if out == 1:
       if in_switch == 0:
-         flag(st, "", "b", id, " = 1\n")
-      flag(st, "", "g", id, " = 0\n")
-   else:
-      flag(st, "", "g", loop_id, " = 0\n")
-      if in_switch == 1:
+         line(st, "stop")
+      else:
          flag(st, "", "g", id, " = 0\n")
-         ps(st, 42, 1)
-   ps(st, 21, 1)
+         ps(st, 21, 1)
+   else:
+      line(st, "skip")
+      ps(st, 42, 1)
    expect(st, ";")
    return 0
 
@@ -3098,8 +3116,6 @@ fun global_variable(st, t, ti, pass):
    return 0
 
 fun prelude(st):
-   o(st, "fun cxx_trunc(x, w, s):\n   m = 1 << w\n   m = m - 1\n   r = x & m\n   if s == 1:\n      k = w - 1\n      h = 1 << k\n      r = r ^ h\n      r = r - h\n   return r\n\n")
-   o(st, "fun cxx_sar(x, n):\n   if x < 0:\n      y = 0 - 1\n      y = y - x\n      y = y >> n\n      r = 0 - 1\n      r = r - y\n      return r\n   r = x >> n\n   return r\n\n")
    o(st, "fun cxx_ult(a, b):\n   m = 1 << 63\n   x = a ^ m\n   y = b ^ m\n   if x < y:\n      return 1\n   return 0\n\n")
    o(st, "fun cxx_udiv(a, b):\n   if b < 0:\n      c = cxx_ult(a, b)\n      if c == 1:\n         return 0\n      return 1\n   h = a >> 1\n   q = h / b\n   q = q * 2\n   p = q * b\n   r = a - p\n   c = cxx_ult(r, b)\n   if c == 0:\n      q = q + 1\n   return q\n\n")
    o(st, "fun cxx_putchar(c):\n   p = syscall(222, 0, 4096, 3, 34, 0 - 1, 0)\n   store8(p, c)\n   syscall(64, 1, p, 1)\n   syscall(215, p, 4096)\n   r = c & 255\n   return r\n\n")
@@ -3141,9 +3157,365 @@ fun memory_runtime(st):
       i = i + 1
    return 0
 
+# ---- tidying the output ------------------------------------------------------
+# The converter writes one operation per line into short-lived temporaries. This
+# pass folds each temporary that is read once, on the next line, into that line,
+# drops temporaries nothing reads, and turns a loop's leading test into its
+# condition. A line row is: text, length, indent, gone.
+fun row(ls, i):
+   return ls + i * 32
+
+fun starts(p, n, s):
+   i = 0
+   cyc load8(s + i) != 0:
+      if i >= n:
+         return 0
+      if load8(p + i) != load8(s + i):
+         return 0
+      i = i + 1
+   return 1
+
+fun has(p, n, s):
+   i = 0
+   cyc i < n:
+      if starts(p + i, n - i, s) == 1:
+         return 1
+      i = i + 1
+   return 0
+
+# the number of the temporary whose name starts at i, or 0; its end goes to e
+fun temp_at(p, n, i, e):
+   if load8(p + i) != 116:
+      return 0
+   if i > 0:
+      if is_word(load8(p + i - 1)) == 1:
+         return 0
+   j = i + 1
+   v = 0
+   cyc j < n and is_digit(load8(p + j)) == 1:
+      v = v * 10 + load8(p + j) - 48
+      j = j + 1
+   if j == i + 1:
+      return 0
+   if j < n:
+      if is_word(load8(p + j)) == 1:
+         return 0
+   store64(e, j)
+   return v
+
+# the temporary this line sets, or 0; its expression starts at e
+fun sets(r, e):
+   p = load64(r)
+   n = load64(r + 8)
+   v = temp_at(p, n, 0, e)
+   if v == 0:
+      return 0
+   j = load64(e)
+   if starts(p + j, n - j, " = ") == 0:
+      return 0
+   store64(e, j + 3)
+   return v
+
+# how often the line reads temporary v; at gets the place of the last one
+fun reads(r, v, at_):
+   p = load64(r)
+   n = load64(r + 8)
+   e = at_ + 16
+   i = 0
+   if sets(r, e) == v:
+      i = load64(e)
+   c = 0
+   cyc i < n:
+      if temp_at(p, n, i, e) == v:
+         c = c + 1
+         store64(at_, i)
+         store64(at_ + 8, load64(e))
+      i = i + 1
+   return c
+
+# the comparison that splits an expression, outside any brackets: its place, or -1
+fun split_compare(p, n, len):
+   depth = 0
+   i = 0
+   cyc i + 2 < n:
+      c = load8(p + i)
+      if c == 40:
+         depth = depth + 1
+      if c == 41:
+         depth = depth - 1
+      if c == 32 and depth == 0:
+         d = load8(p + i + 1)
+         x = load8(p + i + 2)
+         if (d == 60 or d == 62) and x == 32:
+            store64(len, 1)
+            return i + 1
+         if (d == 60 or d == 62 or d == 61 or d == 33) and x == 61:
+            store64(len, 2)
+            return i + 1
+      i = i + 1
+   return 0 - 1
+
+fun put_bytes(sc, p, n):
+   at_ = load64(sc + 8)
+   i = 0
+   cyc i < n:
+      store8(at_ + i, load8(p + i))
+      i = i + 1
+   store64(sc + 8, at_ + n)
+   return 0
+
+fun put_word(sc, s):
+   return put_bytes(sc, s, slen(s))
+
+# write "A OP B" with OP turned round when flip is 1
+fun put_compare(sc, p, n, at_, len, flip):
+   if flip == 0:
+      return put_bytes(sc, p, n)
+   put_bytes(sc, p, at_)
+   c = load8(p + at_)
+   if len == 1:
+      if c == 60:
+         put_word(sc, ">=")
+      else:
+         put_word(sc, "<=")
+   else:
+      if c == 61:
+         put_word(sc, "!=")
+      if c == 33:
+         put_word(sc, "==")
+      if c == 60:
+         put_word(sc, ">")
+      if c == 62:
+         put_word(sc, "<")
+   return put_bytes(sc, p + at_ + len, n - at_ - len)
+
+# is the text one name, number, call or bracketed group
+fun is_atom(p, n):
+   i = 0
+   cyc i < n and is_word(load8(p + i)) == 1:
+      i = i + 1
+   if i == n:
+      return 1
+   if load8(p + i) != 40:
+      return 0
+   depth = 0
+   cyc i < n:
+      if load8(p + i) == 40:
+         depth = depth + 1
+      if load8(p + i) == 41:
+         depth = depth - 1
+         if depth == 0:
+            if i == n - 1:
+               return 1
+            return 0
+      i = i + 1
+   return 0
+
+# the next line that is still there, or count
+fun next_row(ls, i, count):
+   i = i + 1
+   cyc i < count and load64(row(ls, i) + 24) == 1:
+      i = i + 1
+   return i
+
+# fold or drop the temporary set on line i
+fun tidy_line(sc, ls, i, count):
+   r = row(ls, i)
+   e = sc + 32
+   v = sets(r, e)
+   if v == 0:
+      return 0
+   from = load64(e)
+   xp = load64(r) + from
+   xn = load64(r + 8) - from
+   pure = 1
+   if has(xp, xn, "f_") == 1 or has(xp, xn, "cxx_") == 1 or has(xp, xn, "syscall") == 1:
+      pure = 0
+   depth = load64(r + 16)
+   low = depth
+   j = next_row(ls, i, count)
+   first = j
+   total = 0
+   spot = 0
+   end = 0
+   cyc j < count and total < 2:
+      q = row(ls, j)
+      if starts(load64(q), load64(q + 8), "fun ") == 1:
+         j = count
+      else:
+         d = load64(q + 16)
+         if d < low:
+            low = d
+         c = reads(q, v, sc + 48)
+         if c > 0:
+            total = total + c
+            if j == first:
+               spot = load64(sc + 48)
+               end = load64(sc + 56)
+            else:
+               total = total + 1
+         if sets(q, e) == v and d <= low:
+            j = count
+         else:
+            j = next_row(ls, j, count)
+   if total == 0:
+      if pure == 1:
+         store64(r + 24, 1)
+      return 0
+   if total != 1 or first >= count:
+      return 0
+   q = row(ls, first)
+   p = load64(q)
+   n = load64(q + 8)
+   if load64(q + 16) != depth or starts(p, n, "cyc ") == 1:
+      return 0
+   whole = 0
+   if end == n:
+      if starts(p, n, "return ") == 1 and spot == 7:
+         whole = 1
+      if spot >= 3:
+         if starts(p + spot - 3, 3, " = ") == 1:
+            whole = 1
+   if pure == 0 and whole == 0:
+      return 0
+   out = load64(sc + 8)
+   done = 0
+   at_ = split_compare(xp, xn, sc + 24)
+   if at_ >= 0 and starts(p, n, "if ") == 1 and spot == 3:
+      if starts(p + end, n - end, " != 0:") == 1:
+         put_word(sc, "if ")
+         put_bytes(sc, xp, xn)
+         put_word(sc, ":")
+         done = 1
+      if starts(p + end, n - end, " == 0:") == 1:
+         put_word(sc, "if ")
+         put_compare(sc, xp, xn, at_, load64(sc + 24), 1)
+         put_word(sc, ":")
+         done = 1
+   if done == 0:
+      put_bytes(sc, p, spot)
+      if whole == 1 or is_atom(xp, xn) == 1:
+         put_bytes(sc, xp, xn)
+      else:
+         put_word(sc, "(")
+         put_bytes(sc, xp, xn)
+         put_word(sc, ")")
+      put_bytes(sc, p + end, n - end)
+   store64(q, out)
+   store64(q + 8, load64(sc + 8) - out)
+   store64(r + 24, 1)
+   return 0
+
+# "cyc 1 == 1:" then "if C:" then "stop" is "cyc not C:"
+fun tidy_loop(sc, ls, i, count):
+   r = row(ls, i)
+   if starts(load64(r), load64(r + 8), "cyc 1 == 1:") == 0:
+      return 0
+   j = next_row(ls, i, count)
+   if j >= count:
+      return 0
+   k = next_row(ls, j, count)
+   if k >= count:
+      return 0
+   a = row(ls, j)
+   b = row(ls, k)
+   p = load64(a)
+   n = load64(a + 8)
+   depth = load64(r + 16)
+   if starts(p, n, "if ") == 0 or load64(a + 16) != depth + 1:
+      return 0
+   if load64(b + 8) != 4 or starts(load64(b), 4, "stop") == 0 or load64(b + 16) != depth + 2:
+      return 0
+   m = next_row(ls, k, count)
+   empty = 1
+   if m < count:
+      d = load64(row(ls, m) + 16)
+      if d >= depth + 2:
+         return 0
+      if d == depth + 1:
+         empty = 0
+         if starts(load64(row(ls, m)), load64(row(ls, m) + 8), "else:") == 1:
+            return 0
+   at_ = split_compare(p + 3, n - 4, sc + 24)
+   if at_ < 0:
+      return 0
+   out = load64(sc + 8)
+   put_word(sc, "cyc ")
+   put_compare(sc, p + 3, n - 4, at_, load64(sc + 24), 1)
+   put_word(sc, ":")
+   store64(r, out)
+   store64(r + 8, load64(sc + 8) - out)
+   store64(a + 24, 1)
+   store64(b + 24, 1)
+   if empty == 1:
+      store64(a, "z = 0")
+      store64(a + 8, 5)
+      store64(a + 24, 0)
+   return 0
+
+fun tidy(st):
+   text = gs(st, 7)
+   n = gs(st, 8)
+   ls = alloc(700000 * 32)
+   sc = alloc(4096)
+   store64(sc + 8, alloc(67108864))
+   count = 0
+   i = 0
+   cyc i < n:
+      spaces = 0
+      cyc i < n and load8(text + i) == 32:
+         i = i + 1
+         spaces = spaces + 1
+      from = i
+      cyc i < n and load8(text + i) != 10:
+         i = i + 1
+      r = row(ls, count)
+      store64(r, text + from)
+      store64(r + 8, i - from)
+      store64(r + 16, spaces / 3)
+      count = count + 1
+      i = i + 1
+   i = count - 1
+   cyc i >= 0:
+      tidy_line(sc, ls, i, count)
+      i = i - 1
+   i = 0
+   cyc i < count:
+      if load64(row(ls, i) + 24) == 0:
+         tidy_loop(sc, ls, i, count)
+      i = i + 1
+   out = alloc(8388608)
+   at_ = 0
+   i = 0
+   cyc i < count:
+      r = row(ls, i)
+      if load64(r + 24) == 0:
+         len = load64(r + 8)
+         depth = load64(r + 16)
+         if at_ + len + depth * 3 + 1 >= 8388608:
+            err("proar_cpp2inq halt! the output is too large; split the source file\n")
+            syscall(94, 1)
+         k = 0
+         cyc k < depth * 3:
+            store8(out + at_, 32)
+            at_ = at_ + 1
+            k = k + 1
+         p = load64(r)
+         k = 0
+         cyc k < len:
+            store8(out + at_, load8(p + k))
+            at_ = at_ + 1
+            k = k + 1
+         store8(out + at_, 10)
+         at_ = at_ + 1
+      i = i + 1
+   ps(st, 7, out)
+   ps(st, 8, at_)
+   return 0
+
 fun run(st, argc):
    if argc != 3:
-      err("usage: proar_cpp2inq IN.rs OUT.inq\n")
+      err("usage: proar_cpp2inq IN.cpp OUT.inq\n")
       return 2
    inpath = gs(st, 11)
    outpath = gs(st, 38)
@@ -3223,6 +3595,7 @@ fun run(st, argc):
    if gs(st, 58) == 1:
       memory_runtime(st)
    o(st, "syscall(94, f_main())\nreturn 0\n")
+   tidy(st)
    fd = syscall(56, 0 - 100, outpath, 577, 420)
    if fd < 0:
       err("proar_cpp2inq halt! cannot create the output file\n")

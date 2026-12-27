@@ -295,6 +295,51 @@ int main() {
     return 0;
 }
 """,
+    "jumps": """
+int hits = 0;
+bool more(int &i, int n) { hits++; return i < n; }
+int main() {
+    long total = 0;
+    for (int i = 0; i < 9; i++) { if (i == 2) continue; if (i == 7) break; total = total * 10 + i; }
+    show(total);
+    for (int i = 0; i < 6; i++) { int i2 = i; { int i = 40; if (i2 & 1) continue; total += i; } }
+    show(total);
+    int a = 0, b = 9;
+    for (; a < b; a++, b--) { if (a == 1) continue; total += a * 100 + b; }
+    show(total);
+    int n = 0;
+    do { n++; if (n == 3) continue; total += n; } while (n < 6);
+    show(total);
+    n = 0;
+    do { n++; if (n > 2) continue; total += 1000; } while (more(n, 5));
+    show(total); show(hits);
+    n = 0;
+    do { if (++n == 4) break; } while (true);
+    show(n);
+    for (;;) { if (n == 0) break; n--; if (n & 1) continue; total += n; }
+    show(total);
+    for (int i = 0; i < 8; i++) {
+        switch (i & 3) {
+            case 0: continue;
+            case 1: total += 1; break;
+            case 2: for (int k = 0; k < 9; k++) { if (k == 1) continue; if (k == 4) break; total += k; } break;
+            default: total += 7;
+        }
+        total *= 2;
+    }
+    show(total);
+    int k = 0;
+    while (more(k, 4) && k != 3) { k++; if (k == 2) continue; total += k; }
+    show(total); show(hits);
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) { if (j == i) continue; if (j > 2) break; total += i * 4 + j; }
+    show(total);
+    while (false) { total = 0; }
+    int m = 5;
+    while (m--) ;
+    show(m);
+    return 0;
+}
+""",
     "globals": """
 namespace cfg { int width = 5; int cells[4][5]; long grand; }
 int fib_memo[64];
