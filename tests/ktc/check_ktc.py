@@ -87,6 +87,131 @@ def same_run(sources, work):
             check(a[0] == 0 and b[0] == 0, "%s: did not exit cleanly (kotlinc %d, ours %d): %s" % (name, a[0], b[0], (a[2] or b[2])[:400]))
 
 
+def ours_all(sources, out):
+    return sh([os.path.join(BIN, "proar_ktc"), *sources, out, MV], 600)
+
+
+def files_in(folder):
+    return sorted(os.path.relpath(os.path.join(d, f), folder) for d, ds, fs in os.walk(folder) for f in fs + ds)
+
+
+def same_program(sources, main, work):
+    """many source files that make one program, compiled together by each"""
+    ref = os.path.join(work, "ref")
+    r = sh([KOTLINC, *sources, "-d", ref])
+    if r.returncode != 0:
+        check(False, "kotlinc rejected a multi-file program: " + r.stderr.decode()[-800:])
+        return
+    mine = os.path.join(work, "mine")
+    c = ours_all(sources, mine)
+    label = os.path.basename(work)
+    if c.returncode != 0:
+        check(False, "%s: we did not compile it: %s" % (label, c.stderr.decode()[-500:]))
+        return
+    a = jvm(ref, main)
+    b = jvm(mine, main)
+    check(a[1] != b"", "%s: kotlinc's build printed nothing" % label)
+    check((a[0], a[1]) == (b[0], b[1]), "%s: kotlinc's build and ours differ (exit %d and %d)\n  kotlinc: %r\n  ours:    %r\n  our error: %s" % (label, a[0], b[0], a[1][-600:], b[1][-600:], b[2][:600]))
+    check(a[0] == 0 and b[0] == 0, "%s: did not exit cleanly: %s" % (label, (a[2] or b[2])[:400]))
+    check(not any(".proar-kt" in f for f in files_in(mine)), "%s: the work folder was left behind" % label)
+
+
+def split_program(seed, old, folder):
+    """a random program with its functions spread over several files"""
+    g = Gen(seed, old)
+    text = g.program().replace("private fun ", "internal fun ")
+    r = random.Random(seed + 7919)
+    funs = re.split(r"(?m)^(?=(?:internal )?fun )", text)
+    funs = [f for f in funs if f.strip()]
+    # half of the = functions lose their written result type, so it has to be
+    # worked out, often from another file
+    for i, f in enumerate(funs):
+        if "{\n" not in f.split("\n")[0] and r.random() < 0.6:
+            funs[i] = re.sub(r"^((?:internal )?fun \w+\([^)]*\)): \w+ = ", r"\1 = ", f)
+    main_fun = funs.pop()
+    files = [[] for _ in range(r.randrange(2, 5))]
+    for f in funs:
+        r.choice(files).append(f)
+    files[r.randrange(len(files))].append(main_fun)
+    paths = []
+    main = None
+    for n, part in enumerate(files):
+        if not part:
+            continue
+        path = os.path.join(folder, "s%d_%d.kt" % (seed, n))
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("package s%d\n" % seed + "".join(part))
+        paths.append(path)
+        if main_fun in part:
+            main = "s%d.S%d_%dKt" % (seed, seed, n)
+    r.shuffle(paths)
+    return paths, main
+
+
+# several files: what must stop, and at which file
+MULTI_HALTS = [
+    ("two functions with one name", "B", {"A": "fun f() = 1", "B": "fun f(x: Int) = 2"}),
+    ("two functions with one name", "B", {"A": "private fun f() = 1", "B": "fun f() = 2"}),
+    ("unknown function", "B", {"A": "private fun hidden() = 1\nfun open() = hidden()", "B": "fun g() = hidden()"}),
+    ("unknown function", "B", {"A": "package a\nfun far() = 1", "B": "package b\nfun g() = far()"}),
+    ("write it", "", {"A": "fun a(n: Int) = b(n)", "B": "fun b(n: Int) = a(n)"}),
+    ("this import is not in the sources", "A", {"A": "import kotlin.math.abs\nfun g() = 1"}),
+    ("this import is not in the sources", "B", {"A": "package a\nprivate fun p() = 1\nfun q() = p()", "B": "import a.p\nfun g() = 1"}),
+    ("import aliases are not supported", "B", {"A": "package a\nfun p() = 1", "B": "import a.p as q\nfun g() = q()"}),
+    ("more than one * import", "C", {"A": "package a\nfun p() = 1", "B": "package b\nfun p() = 2", "C": "import a.*\nimport b.*\nfun g() = p()"}),
+    ("an import and a function of this package", "B", {"A": "package a\nfun p() = 1", "B": "import a.p\nfun p(x: Int) = x\nfun g() = p()"}),
+    ("expected Int", "B", {"A": "fun s() = \"text\"", "B": "fun g(): Int = s()"}),
+]
+
+
+def multi_tests(work, old):
+    base = os.path.join(HERE, "multi")
+    for name in sorted(os.listdir(base)):
+        d = os.path.join(work, "multi_" + name)
+        os.mkdir(d)
+        src = [os.path.join(base, name, f) for f in sorted(os.listdir(os.path.join(base, name)))]
+        same_program(src, "app.main.MainKt", d)
+    for seed in range(SEEDS // 5):
+        d = os.path.join(work, "split%d" % seed)
+        os.mkdir(d)
+        paths, main = split_program(seed, old, d)
+        same_program(paths, main, d)
+    for i, (why, where, sources) in enumerate(MULTI_HALTS):
+        d = os.path.join(work, "mhalt%d" % i)
+        os.mkdir(d)
+        paths = []
+        for n, text in sources.items():
+            paths.append(os.path.join(d, n + ".kt"))
+            with open(paths[-1], "w", encoding="utf-8") as f:
+                f.write(text + "\n")
+        out = os.path.join(d, "out")
+        c = ours_all(paths, out)
+        msg = c.stderr.decode(errors="replace")
+        place = (where + ".kt:") if where else ".kt:"
+        check(c.returncode == 1 and why in msg and place in msg, "several-file halt %d (%s): rc=%d %s" % (i, why, c.returncode, msg[-300:]))
+        check(files_in(out) == [], "several-file halt %d left something behind: %s" % (i, files_in(out)))
+    # two broken files are both reported; a good one among them is not built
+    d = os.path.join(work, "broken")
+    os.mkdir(d)
+    paths = []
+    for n, text in (("Good", "fun g() = 1"), ("Bad1", "fun a() {"), ("Bad2", "fun b() = \"")):
+        paths.append(os.path.join(d, n + ".kt"))
+        with open(paths[-1], "w", encoding="utf-8") as f:
+            f.write(text + "\n")
+    out = os.path.join(d, "out")
+    c = ours_all(paths, out)
+    msg = c.stderr.decode(errors="replace")
+    check(c.returncode == 1 and "Bad1.kt:" in msg and "Bad2.kt:" in msg, "two broken files: rc=%d %s" % (c.returncode, msg[-300:]))
+    check(files_in(out) == [], "broken files left something behind: %s" % files_in(out))
+    # the files can be named in a list
+    listing = os.path.join(d, "list.txt")
+    with open(listing, "w") as f:
+        f.write(paths[0] + "\n")
+    out = os.path.join(d, "listed")
+    c = ours_all(["@" + listing], out)
+    check(c.returncode == 0 and "GoodKt.class" in files_in(out), "a file list: rc=%d %s" % (c.returncode, c.stderr.decode()[-300:]))
+
+
 # ---------------------------------------------------------------- random programs
 class Gen:
     def __init__(self, seed, old=False):
@@ -266,7 +391,7 @@ class Gen:
 
 # ---------------------------------------------------------------- what must halt
 HALTS = [
-    ("imports are not supported", "import kotlin.math.max\nfun main() {}"),
+    ("libraries cannot be imported yet", "import kotlin.math.max\nfun main() {}"),
     ("classes are not supported", "fun main() { class A }"),
     ("only top-level functions", "val x = 1"),
     ("only top-level functions", "class A"),
@@ -410,6 +535,8 @@ def main():
         if files:
             same_run(files, rnd)
 
+        multi_tests(work, old)
+
         # a kotlinc file calls what we compiled: every type, packages, internal
         lib = os.path.join(work, "Lib.kt")
         use = os.path.join(work, "Use.kt")
@@ -462,7 +589,7 @@ def main():
             check(left == [], "halt case %d left files behind: %s" % (i, left))
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    print("KTC %s bad=%d (%d hand-written, %d random programs, %d halt cases)" % ("OK" if not bad else "FAILED", len(bad), len(sources), SEEDS, len(HALTS)))
+    print("KTC %s bad=%d (%d hand-written, %d random programs, %d halt cases; several files: %d split programs, %d halt cases)" % ("OK" if not bad else "FAILED", len(bad), len(sources), SEEDS, len(HALTS), SEEDS // 5, len(MULTI_HALTS)))
     sys.exit(1 if bad else 0)
 
 

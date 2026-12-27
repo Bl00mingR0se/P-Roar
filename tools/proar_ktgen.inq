@@ -5,7 +5,15 @@
 # file, the @Metadata note on it that lets kotlinc call into it, and the
 # META-INF/*.kotlin_module index that kotlinc finds top-level functions by.
 #
-#   proar_ktgen TREE OUTDIR SOURCE MAJOR.MINOR
+#   proar_ktgen index TREE SOURCE MANIFEST FILE-NUMBER
+#   proar_ktgen types TREE SOURCE MANIFEST FILE-NUMBER
+#   proar_ktgen compile TREE SOURCE MANIFEST FILE-NUMBER STAGE MV LIST
+#
+# The manifest holds one line per top-level function of every file:
+#   F package class name visibility result parameters file-number
+#   R file-number name result        (a result type worked out later)
+# The package is . when empty, types are the numbers below, parameters - when
+# there are none and result 0 while it is not yet known.
 #
 # A node is 8 words: kind, position, a, b, c, d, next, type. The kinds are
 # listed in proar_ktc.inq. Types: 1 Unit, 2 Int, 3 Long, 4 Boolean, 5 String,
@@ -26,6 +34,9 @@
 # constants: 336 bytes, 344 offsets, 352 lengths, 360 next index, 368 scratch
 # 376 methods, 384 method count, 392 metadata strings, 400 count, 408
 # metadata functions, 416 text arena, 424 used of it
+# other files: 456 first import, 464 mode (1 index, 2 types, 3 compile),
+# 472 file number, 480 manifest path, 488 first function of another file,
+# 496 next free node, 504 end of the node space, 512 list of written files
 
 fun slen(s):
    n = 0
@@ -361,6 +372,13 @@ fun wider(a, b):
 # the result type of function f, working it out if it has an = body
 fun sig_type(g, n, f):
    t = get(g, f, 4)
+   if get(g, f, 0) == 90:
+      if t == 0:
+         # in a types round this function waits for the next one
+         if load64(g + 464) == 2:
+            syscall(94, 3)
+         die(g, n, "cannot work out the result type across files; write it on: ", str(g, get(g, f, 2)))
+      return t
    if t == 100:
       die(g, n, "cannot work out the result type of a function that calls itself; write it: ", str(g, get(g, f, 2)))
    if t == 0:
@@ -893,11 +911,255 @@ fun check_binary(g, n):
       die(g, n, "arithmetic needs numbers", "")
    return wider(a, b)
 
+# ---------------------------------------------------------------- the manifest
+# the whole manifest, NUL ended; its size goes to size_at
+fun read_manifest(g, size_at):
+   fd = syscall(56, 0 - 100, load64(g + 480), 0, 0)
+   if fd < 0:
+      halt("cannot open ", load64(g + 480))
+   size = syscall(62, fd, 0, 2)
+   syscall(62, fd, 0, 0)
+   buf = alloc(size + 4096)
+   got = 0
+   cyc got < size:
+      r = syscall(63, fd, buf + got, size - got)
+      if r <= 0:
+         halt("cannot read ", load64(g + 480))
+      got = got + r
+   syscall(57, fd)
+   store64(size_at, size)
+   return buf
+
+# cut the line at i into its words; f gets up to 8 of them; returns the next line
+fun cut_line(buf, i, f):
+   k = 0
+   cyc k < 8:
+      store64(f + k * 8, buf + i)
+      k = k + 1
+   k = 1
+   cyc load8(buf + i) != 10 and load8(buf + i) != 0:
+      if load8(buf + i) == 32:
+         store8(buf + i, 0)
+         if k < 8:
+            store64(f + k * 8, buf + i + 1)
+         k = k + 1
+      i = i + 1
+   if load8(buf + i) == 10:
+      store8(buf + i, 0)
+      i = i + 1
+   return i
+
+fun to_num(s):
+   v = 0
+   i = 0
+   cyc load8(s + i) != 0:
+      v = v * 10 + load8(s + i) - 48
+      i = i + 1
+   return v
+
+# the package of this file as the manifest writes it
+fun my_package(g):
+   pkg = str(g, load64(g + 48))
+   if load8(pkg) == 0:
+      return "."
+   return pkg
+
+fun new_node(g, k):
+   n = load64(g + 496)
+   if n >= load64(g + 504):
+      halt("this file calls too many functions of other files", "")
+   store64(g + 496, n + 1)
+   put(g, n, 0, k)
+   return n
+
+# a function of another file: 1 its file number, 2 name (the offset the call
+# uses), 3 parameters, 4 result, 5 its class, 6 next, 7 its package
+fun add_external(g, f, name):
+   e = new_node(g, 90)
+   put(g, e, 1, to_num(load64(f + 56)))
+   put(g, e, 2, name)
+   put(g, e, 4, to_num(load64(f + 40)))
+   pkg = load64(f + 8)
+   cls = load64(f + 16)
+   owner = salloc(g, slen(pkg) + slen(cls) + 2)
+   n = 0
+   if same(pkg, ".") == 0:
+      mcopy(owner, pkg, slen(pkg))
+      n = slen(pkg)
+      store8(owner + n, 47)
+      n = n + 1
+   mcopy(owner + n, cls, slen(cls) + 1)
+   put(g, e, 5, owner)
+   keep_pkg = salloc(g, slen(pkg) + 1)
+   mcopy(keep_pkg, pkg, slen(pkg) + 1)
+   put(g, e, 7, keep_pkg)
+   params = load64(f + 48)
+   head = 0
+   tail = 0
+   i = 0
+   cyc load8(params + i) != 0:
+      if load8(params + i) != 45:
+         q = new_node(g, 2)
+         put(g, q, 4, load8(params + i) - 48)
+         if tail == 0:
+            head = q
+         else:
+            put(g, tail, 6, q)
+         tail = q
+      i = i + 1
+   put(g, e, 3, head)
+   put(g, e, 6, load64(g + 488))
+   store64(g + 488, e)
+   return 0
+
+# the offset of name s among the names this file calls, or 0
+fun called_name(g, names, count, s):
+   i = 0
+   found = 0
+   cyc i < count and found == 0:
+      if same(str(g, load64(names + i * 8)), s) == 1:
+         found = load64(names + i * 8)
+      i = i + 1
+   return found
+
+# Pull in only what this file names: the functions of other files that one of
+# its calls can mean, and proof that every import leads somewhere.
+fun load_externals(g):
+   # the names this file calls, each once
+   names = alloc(800000)
+   count = 0
+   total = load64(g + 8)
+   i = 1
+   cyc i < total:
+      if get(g, i, 0) == 26:
+         name = get(g, i, 2)
+         k = 0
+         seen = 0
+         cyc k < count and seen == 0:
+            if load64(names + k * 8) == name:
+               seen = 1
+            k = k + 1
+         if seen == 0:
+            if count >= 100000:
+               halt("too many different calls in one file", "")
+            store64(names + count * 8, name)
+            count = count + 1
+      i = i + 1
+   imports = 0
+   imp = load64(g + 456)
+   cyc imp != 0:
+      imports = imports + 1
+      imp = get(g, imp, 6)
+   found = alloc(imports + 4096)
+   size_at = alloc(4096)
+   buf = read_manifest(g, size_at)
+   size = load64(size_at)
+   f = alloc(4096)
+   i = 0
+   cyc i < size:
+      i = cut_line(buf, i, f)
+      line = load64(f)
+      if same(line, "F") == 1:
+         pkg = load64(f + 8)
+         fname = load64(f + 24)
+         private = 0
+         if to_num(load64(f + 32)) == 1:
+            private = 1
+         mine = 0
+         if to_num(load64(f + 56)) == load64(g + 472):
+            mine = 1
+         imp = load64(g + 456)
+         k = 0
+         cyc imp != 0:
+            ipkg = str(g, get(g, imp, 2))
+            if load8(ipkg) == 0:
+               ipkg = "."
+            iname = str(g, get(g, imp, 3))
+            if same(pkg, ipkg) == 1 and (private == 0 or mine == 1):
+               if load8(iname) == 0 or same(iname, fname) == 1:
+                  store8(found + k, 1)
+            imp = get(g, imp, 6)
+            k = k + 1
+         if mine == 0 and private == 0:
+            name = called_name(g, names, count, fname)
+            if name != 0:
+               add_external(g, f, name)
+      else:
+         if same(line, "R") == 1:
+            number = to_num(load64(f + 8))
+            e = load64(g + 488)
+            cyc e != 0:
+               if get(g, e, 1) == number and same(str(g, get(g, e, 2)), load64(f + 16)) == 1:
+                  put(g, e, 4, to_num(load64(f + 24)))
+               e = get(g, e, 6)
+   imp = load64(g + 456)
+   k = 0
+   cyc imp != 0:
+      if load8(found + k) == 0:
+         die(g, imp, "this import is not in the sources given; libraries cannot be imported yet: ", str(g, get(g, imp, 3)))
+      imp = get(g, imp, 6)
+      k = k + 1
+   return 0
+
+# the function of another file with this name in package pkg; -1 when two have it
+fun external_in(g, name, pkg):
+   e = load64(g + 488)
+   found = 0
+   cyc e != 0:
+      if get(g, e, 2) == name and same(get(g, e, 7), pkg) == 1:
+         if found != 0:
+            return 0 - 1
+         found = e
+      e = get(g, e, 6)
+   return found
+
+# which function a call means, in kotlinc's order: an import by name, this
+# file and package, then a * import. 0 leaves it to print and println.
+fun resolve_call(g, n, name):
+   here_pkg = my_package(g)
+   local = find_fun(g, name)
+   near = external_in(g, name, here_pkg)
+   named = 0
+   starred = 0
+   stars = 0
+   imp = load64(g + 456)
+   cyc imp != 0:
+      ipkg = str(g, get(g, imp, 2))
+      if load8(ipkg) == 0:
+         ipkg = "."
+      iname = str(g, get(g, imp, 3))
+      if same(ipkg, here_pkg) == 0:
+         if same(iname, str(g, name)) == 1:
+            e = external_in(g, name, ipkg)
+            if e != 0:
+               if named != 0 and named != e:
+                  die(g, n, "two imports bring in this name: ", str(g, name))
+               named = e
+         if load8(iname) == 0:
+            e = external_in(g, name, ipkg)
+            if e != 0 and e != starred:
+               starred = e
+               stars = stars + 1
+      imp = get(g, imp, 6)
+   if near == 0 - 1 or named == 0 - 1 or starred == 0 - 1:
+      die(g, n, "two functions with one name are not supported yet: ", str(g, name))
+   if named != 0:
+      if local != 0 or near != 0:
+         die(g, n, "an import and a function of this package share a name, which is not supported yet: ", str(g, name))
+      return named
+   if local != 0:
+      return local
+   if near != 0:
+      return near
+   if stars > 1:
+      die(g, n, "more than one * import has this function: ", str(g, name))
+   return starred
+
 fun check_call(g, n):
    name = get(g, n, 2)
    arg = get(g, n, 3)
    count = get(g, n, 4)
-   f = find_fun(g, name)
+   f = resolve_call(g, n, name)
    if f == 0:
       s = str(g, name)
       line = same(s, "println")
@@ -1645,7 +1907,10 @@ fun gen_call(g, n):
       count = count + 1
       arg = get(g, arg, 6)
       p = get(g, p, 6)
-   call_method(g, 184, load64(g + 88), str(g, get(g, f, 2)), method_desc(g, f))
+   owner = load64(g + 88)
+   if get(g, f, 0) == 90:
+      owner = get(g, f, 5)
+   call_method(g, 184, owner, str(g, get(g, f, 2)), method_desc(g, f))
    pop(g, count)
    push_type(g, get(g, f, 4))
    return 0
@@ -2348,6 +2613,20 @@ fun make_parents(g, path):
       i = i + 1
    return 0
 
+# note a file about to be written, by its path below the stage folder
+fun note_output(g, rel):
+   fd = syscall(56, 0 - 100, load64(g + 512), 1025, 0)
+   if fd < 0:
+      halt("cannot open ", load64(g + 512))
+   n = slen(rel)
+   line = salloc(g, n + 2)
+   mcopy(line, rel, n)
+   store8(line + n, 10)
+   if syscall(64, fd, line, n + 1) != n + 1:
+      halt("cannot write; check free space: ", load64(g + 512))
+   syscall(57, fd)
+   return 0
+
 # META-INF/NAME.kotlin_module: how kotlinc finds a file's functions
 fun module_index(g, pkg, cls):
    n = slen(pkg)
@@ -2381,7 +2660,9 @@ fun module_index(g, pkg, cls):
    name = cls
    if n > 0:
       name = str3(g, flat, "_", cls)
-   path = str3(g, load64(g + 40), "/META-INF/", str3(g, name, ".kotlin_module", ""))
+   rel = str3(g, "META-INF/", name, ".kotlin_module")
+   note_output(g, rel)
+   path = str3(g, load64(g + 40), "/", rel)
    make_parents(g, path)
    write_file(path, out)
    return 0
@@ -2437,7 +2718,9 @@ fun write_class(g):
    bput2(out, rva)
    bput4(out, blen(notes))
    bput_buf(out, notes)
-   path = str3(g, load64(g + 40), "/", str3(g, internal, ".class", ""))
+   rel = str3(g, internal, ".class", "")
+   note_output(g, rel)
+   path = str3(g, load64(g + 40), "/", rel)
    make_parents(g, path)
    write_file(path, out)
    module_index(g, pkg, cls)
@@ -2466,14 +2749,18 @@ fun read_tree(g, path):
    pool_len = load64(buf + 16)
    if count < 1 or count > 500000 or pool_len < 1 or 64 + count * 64 + pool_len != size:
       halt("broken tree file ", path)
-   store64(g, buf + 64)
+   nodes = alloc((count + 200000) * 64)
+   mcopy(nodes, buf + 64, count * 64)
+   store64(g + 456, load64(buf + 48))
+   store64(g + 496, count)
+   store64(g + 504, count + 200000)
+   store64(g, nodes)
    store64(g + 8, count)
    store64(g + 16, buf + 64 + count * 64)
    store64(g + 24, pool_len)
    store64(g + 64, load64(buf + 24))
    store64(g + 48, load64(buf + 32))
    store64(g + 56, load64(buf + 40))
-   syscall(35, 0 - 100, path, 0)
    return 0
 
 # "2.2" -> major 2, minor 2
@@ -2540,14 +2827,154 @@ fun check_names(g):
       f = get(g, f, 6)
    return 0
 
-fun run(tree, outdir, source, version):
-   g = alloc(4096)
-   store64(g + 32, source)
-   store64(g + 40, outdir)
-   read_tree(g, tree)
+# add this file's lines to the manifest; exit code 2 when a result type of one
+# of them is still to be worked out
+fun index_file(g):
+   if load64(g + 64) == 0:
+      return 0
+   pkg = my_package(g)
+   cls = str(g, load64(g + 56))
+   size_at = alloc(4096)
+   buf = read_manifest(g, size_at)
+   size = load64(size_at)
+   f = alloc(4096)
+   i = 0
+   cyc i < size:
+      i = cut_line(buf, i, f)
+      if same(load64(f), "F") == 1 and same(load64(f + 8), pkg) == 1:
+         if same(load64(f + 16), cls) == 1 and to_num(load64(f + 56)) != load64(g + 472):
+            halt("two files would make the same class: ", cls)
+         fn = load64(g + 64)
+         cyc fn != 0:
+            if same(str(g, get(g, fn, 2)), load64(f + 24)) == 1:
+               # private functions of two files do not clash
+               if get(g, fn, 7) != 1 or to_num(load64(f + 32)) != 1:
+                  die(g, fn, "two functions with one name are not supported yet: ", str(g, get(g, fn, 2)))
+            fn = get(g, fn, 6)
+   out = buf_new(2000000)
+   open = 0
+   fn = load64(g + 64)
+   cyc fn != 0:
+      result = get(g, fn, 4)
+      if result == 0:
+         if get(g, fn, 0) == 30:
+            open = 1
+         else:
+            result = 1
+      text(out, "F ")
+      text(out, pkg)
+      text(out, " ")
+      text(out, cls)
+      text(out, " ")
+      text(out, str(g, get(g, fn, 2)))
+      text(out, " ")
+      number(out, get(g, fn, 7))
+      text(out, " ")
+      number(out, result)
+      text(out, " ")
+      param = get(g, fn, 3)
+      if param == 0:
+         text(out, "-")
+      cyc param != 0:
+         number(out, get(g, param, 4))
+         param = get(g, param, 6)
+      text(out, " ")
+      number(out, load64(g + 472))
+      text(out, "\n")
+      fn = get(g, fn, 6)
+   append_manifest(g, out)
+   if open == 1:
+      return 2
+   return 0
+
+fun text(b, s):
+   bputs(b, s, slen(s))
+   return 0
+
+fun number(b, v):
+   if v >= 10:
+      number(b, v / 10)
+   bput1(b, 48 + v % 10)
+   return 0
+
+fun append_manifest(g, b):
+   fd = syscall(56, 0 - 100, load64(g + 480), 1025, 0)
+   if fd < 0:
+      halt("cannot open ", load64(g + 480))
+   done = 0
+   n = blen(b)
+   cyc done < n:
+      r = syscall(64, fd, load64(b) + done, n - done)
+      if r <= 0:
+         halt("cannot write; check free space: ", load64(g + 480))
+      done = done + r
+   syscall(57, fd)
+   return 0
+
+# 1 when the manifest already has the result of this file's function name
+fun worked_out(g, buf, size, name):
+   f = alloc(4096)
+   i = 0
+   found = 0
+   cyc i < size and found == 0:
+      i = cut_line(buf, i, f)
+      if same(load64(f), "R") == 1:
+         if to_num(load64(f + 8)) == load64(g + 472) and same(load64(f + 16), name) == 1:
+            found = to_num(load64(f + 24))
+   syscall(215, f, 4096)
+   return found
+
+# one round of working out result types. Each function is tried in a process of
+# its own: it ends with 10 + the type, or with 3 when it has to wait for a
+# function of another file. Exit code 2 while some still wait.
+fun types_round(g):
+   load_externals(g)
+   waiting = 0
+   size_at = alloc(4096)
+   fn = load64(g + 64)
+   cyc fn != 0:
+      if get(g, fn, 0) == 30 and get(g, fn, 4) == 0:
+         name = str(g, get(g, fn, 2))
+         # reread: an earlier function of this round may have added a line
+         buf = read_manifest(g, size_at)
+         known = worked_out(g, buf, load64(size_at), name)
+         syscall(215, buf, load64(size_at) + 4096)
+         if known == 0:
+            pid = syscall(220, 17, 0, 0, 0, 0)
+            if pid < 0:
+               halt("cannot start a process", "")
+            if pid == 0:
+               check_fun(g, fn)
+               syscall(94, 10 + get(g, fn, 4))
+            status = alloc(4096)
+            if syscall(260, pid, status, 0, 0) != pid:
+               halt("lost a child process", "")
+            st = load64(status)
+            code = (st >> 8) & 255
+            if (st & 127) != 0:
+               halt("the type checker crashed on ", name)
+            if code >= 11 and code <= 15:
+               out = buf_new(65536)
+               text(out, "R ")
+               number(out, load64(g + 472))
+               text(out, " ")
+               text(out, name)
+               text(out, " ")
+               number(out, code - 10)
+               text(out, "\n")
+               append_manifest(g, out)
+            else:
+               if code != 3:
+                  syscall(94, 1)
+               waiting = 1
+      fn = get(g, fn, 6)
+   if waiting == 1:
+      return 2
+   return 0
+
+fun compile_file(g, version):
    metadata_version(g, version)
-   setup(g)
-   check_names(g)
+   load_externals(g)
    f = load64(g + 64)
    cyc f != 0:
       check_fun(g, f)
@@ -2555,6 +2982,11 @@ fun run(tree, outdir, source, version):
    # like kotlinc, a file with no functions makes no class
    if load64(g + 64) != 0:
       write_class(g)
+   return 0
+
+fun usage():
+   err("usage: proar_ktgen index|types|compile ... (run by proar_ktc)\n")
+   syscall(94, 2)
    return 0
 
 fun main_entry():
@@ -2567,14 +2999,38 @@ fun main_entry():
    argc = 0
    i = 0
    cyc i < got:
-      if argc < 8:
+      if argc < 12:
          store64(argv + argc * 8, buf + i)
       argc = argc + 1
       i = i + slen(buf + i) + 1
-   if argc != 5:
-      err("usage: proar_ktgen TREE OUTDIR SOURCE MAJOR.MINOR (run by proar_ktc)\n")
-      syscall(94, 2)
-   run(load64(argv + 8), load64(argv + 16), load64(argv + 24), load64(argv + 32))
+   if argc != 6 and argc != 9:
+      usage()
+   word = load64(argv + 8)
+   mode = 0
+   if same(word, "index") == 1 and argc == 6:
+      mode = 1
+   if same(word, "types") == 1 and argc == 6:
+      mode = 2
+   if same(word, "compile") == 1 and argc == 9:
+      mode = 3
+   if mode == 0:
+      usage()
+   g = alloc(4096)
+   store64(g + 464, mode)
+   store64(g + 32, load64(argv + 24))
+   store64(g + 480, load64(argv + 32))
+   store64(g + 472, to_num(load64(argv + 40)))
+   if mode == 3:
+      store64(g + 40, load64(argv + 48))
+      store64(g + 512, load64(argv + 64))
+   read_tree(g, load64(argv + 16))
+   setup(g)
+   if mode == 1:
+      check_names(g)
+      syscall(94, index_file(g))
+   if mode == 2:
+      syscall(94, types_round(g))
+   compile_file(g, load64(argv + 56))
    syscall(94, 0)
    return 0
 
