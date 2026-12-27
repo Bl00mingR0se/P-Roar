@@ -12,7 +12,8 @@
 #
 # Java compiles against Android's classes only, as Gradle does it: the platform's
 # core-for-system-modules.jar (API 30 and newer) becomes a java.base image that
-# stands in for the desktop JDK's own classes.
+# stands in for the desktop JDK's own classes. That image is kept in ~/.proar and
+# reused until the platform jar or the JDK changes.
 #
 # Debug builds sign with a throwaway key kept in ~/.proar. With --release P-Roar
 # stops at a checked, aligned, unsigned APK and prints the command you run to
@@ -641,13 +642,8 @@ fun p_module_info(st, core, dir):
       p_halt("no classes in ", core, "download the SDK platform again")
    return info
 
-# build the java.base image javac compiles against
-fun p_android_system(st, jar, major):
-   core = p_cat(p_dirname(jar), "/core-for-system-modules.jar", "")
-   if p_exists(core) == 0:
-      p_halt("Java 21 needs the android.jar of API 30 or newer; not found: ", core, "use a newer SDK platform")
-   dir = p_cat(load64(st + 96), "/system", "")
-   p_mkdir(dir, 493)
+# build the java.base image javac compiles against, inside dir
+fun p_build_system(st, core, major, dir):
    info = p_module_info(st, core, dir)
    classes = p_cat(dir, "/mi", "")
    av = p_args(load64(st + 128))
@@ -674,7 +670,64 @@ fun p_android_system(st, jar, major):
    p_add2(av, "--disable-plugin", "generate-jli-classes")
    p_step(st, "preparing Android's Java library (3 of 3)", av)
    p_copy(p_cat(p_dirname(load64(st + 128)), "/../lib/jrt-fs.jar", ""), p_cat(image, "/lib/jrt-fs.jar", ""))
+   # only the image is needed from here on
+   p_rmtree(classes, 0)
+   p_rmtree(jmods, 0)
+   syscall(35, 0 - 100, info, 0)
+   syscall(35, 0 - 100, p_cat(dir, "/core.list", ""), 0)
    return image
+
+# "size.seconds.nanoseconds" of a file
+fun p_stat_key(st, path):
+   sb = load64(st + 104)
+   if syscall(79, 0 - 100, path, sb, 0) != 0:
+      p_halt("cannot read ", path, "check the install")
+   a = p_cat(p_num(load64(sb + 48)), ".", p_num(load64(sb + 88)))
+   return p_cat(a, ".", p_num(load64(sb + 96)))
+
+fun p_same_stamp(dir, stamp):
+   file = p_cat(dir, "/stamp", "")
+   if p_exists(file) == 0:
+      return 0
+   return p_eq(p_read(file, 65535, 0), stamp)
+
+# the image for this platform jar and JDK, reused from ~/.proar when unchanged
+fun p_android_system(st, jar, major):
+   core = p_cat(p_dirname(jar), "/core-for-system-modules.jar", "")
+   if p_exists(core) == 0:
+      p_halt("Java 21 needs the android.jar of API 30 or newer; not found: ", core, "use a newer SDK platform")
+   home = p_env(st, "HOME")
+   if home == 0:
+      dir = p_cat(load64(st + 96), "/system", "")
+      p_mkdir(dir, 493)
+      return p_build_system(st, core, major, dir)
+   javac = load64(st + 128)
+   key = p_stat_key(st, core)
+   a = p_cat(core, "\n", key)
+   b = p_cat(javac, "\n", p_stat_key(st, javac))
+   stamp = p_cat(a, "\n", p_cat(b, "\n", p_num(major)))
+   base = p_cat(home, "/.proar", "")
+   p_mkdir(base, 448)
+   name = p_cat(p_cat(base, "/android-java-", p_num(major)), "-", key)
+   if p_same_stamp(name, stamp) == 1:
+      return p_cat(name, "/image", "")
+   tmp = p_cat(name, ".tmp-", p_num(syscall(172)))
+   if p_isdir(tmp) == 1:
+      p_rmtree(tmp, 0)
+   p_mkdir(tmp, 448)
+   p_build_system(st, core, major, tmp)
+   mark = p_cat(tmp, "/stamp", "")
+   fd = p_create(mark, 420)
+   p_write_all(fd, stamp, p_len(stamp), mark)
+   syscall(57, fd)
+   # replace an old copy only when P-Roar made it
+   if p_exists(p_cat(name, "/stamp", "")) == 1 and p_same_stamp(name, stamp) == 0:
+      p_rmtree(name, 0)
+   if syscall(38, 0 - 100, tmp, 0 - 100, name) < 0:
+      if p_same_stamp(name, stamp) == 0:
+         p_halt("cannot save ", name, "remove it and build again")
+      p_rmtree(tmp, 0)
+   return p_cat(name, "/image", "")
 
 # Java sources and R.java to classes.jar; returns 1 when there were any
 fun p_java(st, jar, kotlin):

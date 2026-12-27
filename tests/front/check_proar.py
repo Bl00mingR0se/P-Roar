@@ -103,8 +103,15 @@ with tempfile.TemporaryDirectory() as t:
         z.writestr("kotlin/stdlib.txt", b"x")
     real_jar = JAR
     stand_in = not os.path.exists(os.path.join(os.path.dirname(JAR), "core-for-system-modules.jar"))
+    platform = os.path.join(t, "platform")
     if stand_in:
-        JAR = stand_in_platform(JAR, os.path.join(t, "platform"))
+        JAR = stand_in_platform(JAR, platform)
+    else:  # a copy the test may touch
+        os.makedirs(platform)
+        os.symlink(JAR, os.path.join(platform, "android.jar"))
+        shutil.copy(os.path.join(os.path.dirname(JAR), "core-for-system-modules.jar"), platform)
+        JAR = os.path.join(platform, "android.jar")
+    core = os.path.join(platform, "core-for-system-modules.jar")
     env = dict(os.environ, HOME=home, PROAR_MODULES=mods, ANDROID_JAR=JAR, JAVA_TOOL_OPTIONS="", _JAVA_OPTIONS="",
                PATH=tools + ":" + mods + ":" + os.environ["PATH"])
 
@@ -235,6 +242,25 @@ public class Main extends Activity {
             fail("kotlinc arguments " + k)
         if "--debug --min-api 24 --lib " + JAR not in d or "kotlin-stdlib.jar" not in d:
             fail("d8 arguments " + d)
+        step = "preparing Android's Java library (1 of 3)"
+        if step not in r.stdout:
+            fail("first build did not prepare the Java library " + r.stdout)
+        r = run("--apk", "jv")
+        if r.returncode or step in r.stdout:
+            fail("second build did not reuse the Java library " + r.stdout + r.stderr)
+        st = os.stat(core)
+        os.utime(core, ns=(st.st_atime_ns, st.st_mtime_ns + 1))
+        r = run("--apk", "jv")
+        if r.returncode or step not in r.stdout:
+            fail("a changed platform was not noticed " + r.stdout + r.stderr)
+        cached = sorted(os.listdir(os.path.join(home, ".proar")))
+        if len([n for n in cached if n.startswith("android-java-21-")]) != 2 or any(".tmp-" in n for n in cached):
+            fail("cache folder holds %s" % cached)
+        relhome = os.path.join(t, "relhome")
+        os.makedirs(relhome)
+        r = run("--apk", "jv", "--release", extra={"HOME": relhome})
+        if r.returncode or "apksigner sign --ks" not in r.stdout or os.path.exists(os.path.join(relhome, ".proar/debug-key.pem")):
+            fail("java release build " + r.stdout + r.stderr)
 
     script(os.path.join(t, "javac17"), "#!/bin/sh\necho 'javac 17.0.2'\n")
     old = os.path.join(t, "old")
@@ -264,10 +290,9 @@ public class Main extends Activity {
         r = run(*args, extra=extra)
         if r.returncode != 1 or msg not in r.stderr:
             fail("halt %s rc %d %r" % (args, r.returncode, r.stderr[-300:]))
-    if stand_in:
-        r = run("--apk", "awt", extra={"ANDROID_JAR": os.path.join(bare, "android.jar")})
-        if r.returncode != 1 or "API 30 or newer" not in r.stderr:
-            fail("old platform halt " + r.stderr[-300:])
+    r = run("--apk", "awt", extra={"ANDROID_JAR": os.path.join(bare, "android.jar")})
+    if r.returncode != 1 or "API 30 or newer" not in r.stderr:
+        fail("old platform halt " + r.stderr[-300:])
     if open(os.path.join(t, "unmarked/build/proar/mine.txt")).read() != "mine":
         fail("a folder P-Roar did not make was touched")
     # module pass-through
@@ -277,6 +302,6 @@ public class Main extends Activity {
     r = run("--manifest", "native/AndroidManifest.xml", "m.bin")
     if r.returncode or open(os.path.join(t, "m.bin"), "rb").read(2) != b"\x03\x00":
         fail("--manifest pass-through " + r.stderr)
-print("PROAR %s bad=%d (%d halt cases; d8 and kotlinc are stand-ins here%s)" % ("OK" if bad == 0 else "FAIL", bad, len(halts),
+print("PROAR %s bad=%d (%d halt cases; d8 and kotlinc are stand-ins here%s)" % ("OK" if bad == 0 else "FAIL", bad, len(halts) + 1,
       "; so is the core library jar" if stand_in else ""))
 sys.exit(1 if bad else 0)
