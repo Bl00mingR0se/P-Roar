@@ -450,6 +450,167 @@ fun p_list(st):
    p_out("--aosp  build an Android.bp tree\n")
    return 0
 
+# ---- --module:"a, b, c"
+# the i-th name in the list, or 0 past the end
+fun p_item(list, i):
+   s = list
+   k = 0
+   cyc load8(s) != 0:
+      cyc load8(s) == 32 or load8(s) == 44:
+         s = s + 1
+      if load8(s) == 0:
+         return 0
+      n = 0
+      cyc load8(s + n) != 0 and load8(s + n) != 44:
+         n = n + 1
+      if k == i:
+         w = p_alloc(4096)
+         c = 0
+         cyc c < n and c < 4000:
+            store8(w + c, load8(s + c))
+            c = c + 1
+         cyc c > 0 and load8(w + c - 1) == 32:
+            c = c - 1
+            store8(w + c, 0)
+         return w
+      s = s + n
+      k = k + 1
+   return 0
+
+# 1 when name is in the list, or when there is no list
+fun p_listed(list, name):
+   if list == 0:
+      return 1
+   i = 0
+   cyc p_item(list, i) != 0:
+      if p_eq(p_item(list, i), name) == 1 or p_eq(p_item(list, i), "all") == 1:
+         return 1
+      i = i + 1
+   return 0
+
+fun p_row(name):
+   want = p_cat("--", name, "")
+   i = 0
+   cyc p_modules(0, i) != 0:
+      if p_eq(p_word(p_modules(0, i), 0), want) == 1:
+         return p_modules(0, i)
+      i = i + 1
+   return 0
+
+# with --module:, every module this APK build uses must be named
+fun p_needs(st, has_res, kt, java):
+   need = "manifest"
+   if has_res == 1:
+      need = "res"
+   if kt > 0:
+      need = p_cat(need, ", kotlin", "")
+   if kt + java > 0:
+      if java > 0 or has_res == 1:
+         need = p_cat(need, ", java", "")
+      need = p_cat(need, ", dex", "")
+   need = p_cat(need, ", zip", "")
+   if load64(st + 32) == 0:
+      need = p_cat(need, ", sign", "")
+   missing = ""
+   i = 0
+   cyc p_item(need, i) != 0:
+      if p_listed(load64(st + 136), p_item(need, i)) == 0:
+         missing = p_cat(missing, " ", p_item(need, i))
+      i = i + 1
+   if load8(missing) != 0:
+      line = p_cat("proar --module:\"", need, "\" ")
+      p_halt("this build also needs these modules:", missing, p_cat(line, load64(st + 16), ""))
+   return 0
+
+# ---- the app's own name, for the default output file
+# only letters, digits and . _ + - may go into a file name
+fun p_safe(s, n):
+   if n < 1 or n > 120:
+      return 0
+   if load8(s) == 46 or load8(s) == 45:
+      return 0
+   i = 0
+   cyc i < n:
+      c = load8(s + i)
+      ok = 0
+      if c >= 48 and c <= 57:
+         ok = 1
+      if c >= 65 and c <= 90:
+         ok = 1
+      if c >= 97 and c <= 122:
+         ok = 1
+      if c == 46 or c == 95 or c == 43 or c == 45:
+         ok = 1
+      if ok == 0:
+         return 0
+      i = i + 1
+   return 1
+
+# the value of attribute name inside the tag from s to end, or 0
+fun p_attr(s, end, name):
+   n = p_len(name)
+   p = s + 1
+   cyc p + n < end:
+      if load8(p - 1) <= 32 and p_starts(p, name) == 1:
+         q = p + n
+         cyc q < end and load8(q) <= 32:
+            q = q + 1
+         if load8(q) == 61:
+            q = q + 1
+            cyc q < end and load8(q) <= 32:
+               q = q + 1
+            quote = load8(q)
+            if quote == 34 or quote == 39:
+               q = q + 1
+               m = 0
+               cyc q + m < end and load8(q + m) != quote:
+                  m = m + 1
+               if p_safe(q, m) == 0:
+                  return 0
+               v = p_alloc(4096)
+               k = 0
+               cyc k < m:
+                  store8(v + k, load8(q + k))
+                  k = k + 1
+               return v
+      p = p + 1
+   return 0
+
+# package-versionName from AndroidManifest.xml; "app" when it names neither
+fun p_app_name(app):
+   s = p_read(p_cat(app, "/AndroidManifest.xml", ""), 1048575, 0)
+   tag = 0
+   cyc load8(s) != 0 and tag == 0:
+      if p_starts(s, "<!--") == 1:
+         s = s + 4
+         cyc load8(s) != 0 and p_starts(s, "-->") == 0:
+            s = s + 1
+      else:
+         if p_starts(s, "<manifest") == 1 and load8(s + 9) <= 32:
+            tag = s
+         else:
+            s = s + 1
+   if tag == 0:
+      return "app"
+   end = tag
+   quote = 0
+   cyc load8(end) != 0 and (quote != 0 or load8(end) != 62):
+      c = load8(end)
+      if quote == 0:
+         if c == 34 or c == 39:
+            quote = c
+      else:
+         if c == quote:
+            quote = 0
+      end = end + 1
+   name = p_attr(tag, end, "package")
+   if name == 0:
+      return "app"
+   version = p_attr(tag, end, "android:versionName")
+   if version == 0:
+      return name
+   return p_cat(name, "-", version)
+
 # ---- the APK build
 # javac must be 21 or newer
 fun p_java21(st, javac):
@@ -879,11 +1040,15 @@ fun p_apk(st):
    if release == 1 and (load64(st + 48) == 0) != (load64(st + 56) == 0):
       p_halt("--key needs --cert, and --cert needs --key", "", "or give --ks instead")
    work = p_work_dir(st)
+   if load64(st + 136) != 0:
+      kt = p_sources(st, p_cat(app, "/kotlin", ""), ".kt", 0) + p_sources(st, p_cat(app, "/java", ""), ".kt", 0)
+      java = p_sources(st, p_cat(app, "/java", ""), ".java", 0) + p_sources(st, p_cat(app, "/kotlin", ""), ".java", 0)
+      p_needs(st, p_isdir(p_cat(app, "/res", "")), kt, java)
    if load64(st + 24) == 0:
-      name = "/build/app-debug.apk"
+      tail = "-debug.apk"
       if release == 1:
-         name = "/build/app-release-unsigned.apk"
-      store64(st + 24, p_cat(app, name, ""))
+         tail = "-release-unsigned.apk"
+      store64(st + 24, p_cat(p_cat(app, "/build/", p_app_name(app)), tail, ""))
    if release == 0:
       p_debug_key(st)
    p_resources(st)
@@ -933,7 +1098,10 @@ fun p_usage():
    p_out("  proar --apk APPDIR [-o OUT.apk] [--release] [--ks FILE] [--key PEM --cert PEM]\n")
    p_out("        [--android-jar JAR] [--kotlin-stdlib JAR] [--min-sdk N] [--target-sdk N]\n")
    p_out("  proar --aosp [FOLDER] [targets...]   build the Android.bp tree in FOLDER\n")
-   p_out("  proar --NAME ARGS...   run one module; proar --list shows them\n")
+   p_out("  proar --module:\"NAME\" ARGS...   run one module; proar --list shows them\n")
+   p_out("  proar --module:\"NAME, NAME\" SOURCE [-o OUT]   build SOURCE with those modules\n")
+   p_out("  proar --module:\"all\" SOURCE [-o OUT]      build SOURCE with whatever it needs\n")
+   p_out("  Without -o, an APK is named after the app: APPDIR/build/PACKAGE-VERSION-debug.apk\n")
    return 2
 
 # --aosp [FOLDER] [targets...]: read the Android.bp tree, write
@@ -1018,6 +1186,12 @@ fun proar_cli():
    if argc < 2:
       return p_usage()
    first = load64(args + 8)
+   if p_starts(first, "--module:") == 1:
+      return p_module_call(st, argc, args)
+   return p_dispatch(st, first, argc, args)
+
+# first names the command; its own arguments start at args[2]
+fun p_dispatch(st, first, argc, args):
    if p_eq(first, "--list") == 1:
       return p_list(st)
    if p_eq(first, "--aosp") == 1:
@@ -1045,6 +1219,45 @@ fun proar_cli():
    p_err("proar halt! unknown module ")
    p_err(first)
    p_err("\n  Hint: proar --list\n")
+   return 1
+
+# --module:"a" runs one module with the arguments after it.
+# --module:"a, b, c" builds a source folder using those modules.
+fun p_module_call(st, argc, args):
+   list = load64(args + 8) + 9
+   from = 2
+   if load8(list) == 0:
+      if argc < 3:
+         return p_usage()
+      list = load64(args + 16)
+      from = 3
+   count = 0
+   cyc p_item(list, count) != 0:
+      name = p_item(list, count)
+      if p_row(name) == 0 and p_eq(name, "apk") == 0 and p_eq(name, "aosp") == 0 and p_eq(name, "all") == 0:
+         p_halt("unknown module: ", name, "proar --list")
+      count = count + 1
+   if count == 0:
+      p_halt("no module named after --module:", "", "for example --module:\"zip\"")
+   view = args + (from - 2) * 8
+   left = argc - (from - 2)
+   if count == 1 and p_eq(p_item(list, 0), "all") == 0:
+      return p_dispatch(st, p_cat("--", p_item(list, 0), ""), left, view)
+   if left < 3:
+      p_halt("give the source folder after --module:", "", "proar with no arguments shows the usage")
+   src = load64(view + 16)
+   if p_exists(p_cat(src, "/AndroidManifest.xml", "")) == 1:
+      store64(st + 136, list)
+      store64(st + 16, src)
+      p_apk_options(st, left, view)
+      p_apk(st)
+      return 0
+   if p_exists(p_cat(src, "/Android.bp", "")) == 1:
+      if p_listed(list, "soong") == 0 or p_listed(list, "ninja") == 0:
+         p_halt("an Android.bp tree needs the modules soong and ninja", "", "use --module:\"soong, ninja\"")
+      p_aosp(st, left, view)
+      return 0
+   p_halt("no AndroidManifest.xml or Android.bp in ", src, "P-Roar cannot build this folder yet")
    return 1
 
 syscall(94, proar_cli())

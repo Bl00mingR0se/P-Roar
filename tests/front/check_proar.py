@@ -145,7 +145,7 @@ with tempfile.TemporaryDirectory() as t:
     write(native, "lib/arm64-v8a/libhello.so", b"\x7fELF" + os.urandom(5000))
     write(native, "assets/a.txt", "asset\n")
     r = run("--apk", "native")
-    out = os.path.join(native, "build/app-debug.apk")
+    out = os.path.join(native, "build/org.proar.hello-debug.apk")
     base = ["AndroidManifest.xml", "lib/arm64-v8a/libhello.so", "assets/a.txt"]
     if r.returncode:
         fail("native build " + r.stderr + r.stdout)
@@ -176,13 +176,13 @@ with tempfile.TemporaryDirectory() as t:
     subprocess.run(["keytool", "-genkeypair", "-keystore", ks, "-storepass", "secret1", "-keypass", "secret1", "-alias", "a",
                     "-keyalg", "RSA", "-keysize", "2048", "-validity", "30", "-dname", "CN=r"], check=True, capture_output=True, env=env)
     r = run("--apk", "native2", "--release", "--ks", ks, extra={"HOME": nohome})
-    unsigned = os.path.join(rel, "build/app-release-unsigned.apk")
+    unsigned = os.path.join(rel, "build/org.proar.hello-release-unsigned.apk")
     lines = [l.strip() for l in r.stdout.split("\n") if l.strip().startswith("apksigner sign")]
     if r.returncode or not os.path.exists(unsigned) or not lines or os.listdir(nohome):
         fail("release build %s %s %s" % (r.returncode, r.stdout, r.stderr))
     else:
         s = subprocess.run(lines[0], shell=True, input="secret1\n", capture_output=True, text=True, cwd=t, env=env)
-        signed = os.path.join(rel, "build/app-release.apk")
+        signed = os.path.join(rel, "build/org.proar.hello-release.apk")
         if s.returncode or not os.path.exists(signed):
             fail("printed apksigner command: %s %s" % (lines[0], s.stderr[-300:]))
         else:
@@ -227,9 +227,9 @@ public class Main extends Activity {
     if r.returncode:
         fail("java build " + r.stdout + r.stderr)
     else:
-        with zipfile.ZipFile(os.path.join(jv, "build/app-debug.apk")) as z:
+        with zipfile.ZipFile(os.path.join(jv, "build/org.proar.jtest-debug.apk")) as z:
             got = z.namelist()
-        apk_ok(os.path.join(jv, "build/app-debug.apk"), got)
+        apk_ok(os.path.join(jv, "build/org.proar.jtest-debug.apk"), got)
         if not {"AndroidManifest.xml", "resources.arsc", "classes.dex"} <= set(got):
             fail("java APK holds %s" % got)
         with zipfile.ZipFile(os.path.join(jv, "build/proar/classes.jar")) as z:
@@ -295,6 +295,44 @@ public class Main extends Activity {
         fail("old platform halt " + r.stderr[-300:])
     if open(os.path.join(t, "unmarked/build/proar/mine.txt")).read() != "mine":
         fail("a folder P-Roar did not make was touched")
+    # --module:"a, b, c" builds the folder with those modules; same bytes as --apk
+    for args in (["--module:manifest, zip, sign", "native"], ["--module:manifest,zip,sign", "native"],
+                 ["--module:", "manifest, zip, sign", "native"], ["--module:all", "native"], ["--module:apk", "native"]):
+        os.remove(out)
+        r = run(*args)
+        if r.returncode or not os.path.exists(out) or open(out, "rb").read() != first:
+            fail("%s: %s%s" % (args, r.stdout[-200:], r.stderr[-300:]))
+    r = run("--module:all", "native", "-o", os.path.join(t, "named.apk"))
+    if r.returncode or not os.path.exists(os.path.join(t, "named.apk")):
+        fail("--module: with -o " + r.stderr[-300:])
+    module_halts = [
+        (["--module:zip, sign", "native"], 'modules: manifest\n  Hint: proar --module:"manifest, zip, sign" native'),
+        (["--module:res, kotlin, zip, sign", "jv"], "modules: java dex"),
+        (["--module:manifest, nosuch", "native"], "unknown module: nosuch"),
+        (["--module:", "  "], "no module named"),
+        (["--module:manifest, zip"], "give the source folder"),
+        (["--module:manifest, zip", "empty"], "no AndroidManifest.xml or Android.bp"),
+    ]
+    for args, msg in module_halts:
+        r = run(*args)
+        if r.returncode != 1 or msg not in r.stderr:
+            fail("halt %s rc %d %r" % (args, r.returncode, r.stderr[-300:]))
+    # the default output is named after the app
+    for i, (manifest, want) in enumerate((
+            ('<!-- <manifest package="wrong.one"> -->\n<manifest xmlns:android="http://schemas.android.com/apk/res/android"\n'
+             "  package = 'org.proar.q'\n  android:versionName = '2.5-rc1'>", "org.proar.q-2.5-rc1"),
+            ('<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.proar.v" android:versionName="../../x">',
+             "org.proar.v"))):
+        d = os.path.join(t, "name%d" % i)
+        write(d, "AndroidManifest.xml", manifest + '\n  <application android:hasCode="false"/>\n</manifest>\n')
+        r = run("--module:all", "name%d" % i)
+        made = glob.glob(os.path.join(d, "build/*.apk"))
+        if r.returncode or [os.path.basename(m) for m in made] != [want + "-debug.apk"]:
+            fail("app name %s: %s %s" % (want, made, r.stderr[-300:]))
+    # one module: the arguments after it go to the module
+    r = run("--module:zip", "pack", "z2.apk", "AndroidManifest.xml=native/AndroidManifest.xml")
+    if r.returncode or not os.path.exists(os.path.join(t, "z2.apk")):
+        fail("--module:zip pass-through " + r.stderr)
     # module pass-through
     r = run("--zip", "pack", "z.apk", "AndroidManifest.xml=native/AndroidManifest.xml")
     if r.returncode or not os.path.exists(os.path.join(t, "z.apk")):
@@ -302,6 +340,6 @@ public class Main extends Activity {
     r = run("--manifest", "native/AndroidManifest.xml", "m.bin")
     if r.returncode or open(os.path.join(t, "m.bin"), "rb").read(2) != b"\x03\x00":
         fail("--manifest pass-through " + r.stderr)
-print("PROAR %s bad=%d (%d halt cases; d8 and kotlinc are stand-ins here%s)" % ("OK" if bad == 0 else "FAIL", bad, len(halts) + 1,
+print("PROAR %s bad=%d (%d halt cases; d8 and kotlinc are stand-ins here%s)" % ("OK" if bad == 0 else "FAIL", bad, len(halts) + len(module_halts) + 1,
       "; so is the core library jar" if stand_in else ""))
 sys.exit(1 if bad else 0)

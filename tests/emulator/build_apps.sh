@@ -21,8 +21,18 @@ mkdir -p "$out/native/lib/arm64-v8a" "$out/demo/lib/arm64-v8a"
 
 for app in native demo; do
   echo "=== $app"
-  proar --apk "$out/$app"
-  apk="$out/$app/build/app-debug.apk"
+  if [ "$app" = native ]; then
+    # --module: must name every module the build uses, and say which are missing
+    if proar --module:"manifest, zip" "$out/$app" > "$out/$app.missing.txt" 2>&1; then
+      echo "a build without the sign module must stop"; exit 1
+    fi
+    grep -q 'needs these modules: sign' "$out/$app.missing.txt" || { cat "$out/$app.missing.txt"; exit 1; }
+    proar --module:"manifest, zip, sign" "$out/$app"
+    apk="$out/$app/build/org.proar.hello-1.0-debug.apk"
+  else
+    proar --apk "$out/$app"
+    apk="$out/$app/build/org.proar.demo-1.0-debug.apk"
+  fi
   zipalign -c -P 16 -v 4 "$apk" > "$out/$app.zipalign.txt" || { cat "$out/$app.zipalign.txt"; exit 1; }
   apksigner verify --min-sdk-version 24 --print-certs "$apk"
   aapt2 dump badging "$apk" > "$out/$app.badging.txt"
