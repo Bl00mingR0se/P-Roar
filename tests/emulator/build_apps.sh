@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
+# Builds the two sample apps with proar --apk, then checks each APK with Google's
+# tools: alignment, signature, manifest, and apksigner signing the same unsigned
+# APK with the same key must give the same bytes. usage: build_apps.sh OUTDIR
+# Needs proar, zipalign, apksigner, aapt2 and openssl on PATH, ANDROID_JAR and an NDK.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+out="$1"
+rm -rf "$out/native" "$out/demo"
+mkdir -p "$out"
+ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:?set ANDROID_NDK_HOME}}"
+cc="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+cflags=(-shared -fPIC -O2 -Wall -Wextra -Werror -Wl,-z,max-page-size=16384)
+
+cp -r "$here/native" "$here/demo" "$out/"
+mkdir -p "$out/native/lib/arm64-v8a" "$out/demo/lib/arm64-v8a"
+"$cc" "${cflags[@]}" -o "$out/native/lib/arm64-v8a/libproarhello.so" "$here/hello.c" -llog -landroid
+"$cc" "${cflags[@]}" -o "$out/demo/lib/arm64-v8a/libproardemo.so" "$here/jni.c"
+
+for app in native demo; do
+  echo "=== $app"
+  proar --apk "$out/$app"
+  apk="$out/$app/build/app-debug.apk"
+  zipalign -c -P 16 -v 4 "$apk" > "$out/$app.zipalign.txt" || { cat "$out/$app.zipalign.txt"; exit 1; }
+  apksigner verify --min-sdk-version 24 --print-certs "$apk"
+  aapt2 dump badging "$apk" > "$out/$app.badging.txt"
+  cat "$out/$app.badging.txt"
+  openssl pkcs8 -topk8 -nocrypt -inform PEM -outform DER -in "$HOME/.proar/debug-key.pem" -out "$out/key.pk8"
+  openssl x509 -in "$HOME/.proar/debug-cert.pem" -outform DER -out "$out/cert.der"
+  apksigner sign --alignment-preserved true --min-sdk-version 24 \
+    --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled false --v4-signing-enabled false \
+    --key "$out/key.pk8" --cert "$out/cert.der" --out "$out/$app.ref.apk" "$out/$app/build/proar/unsigned.apk"
+  cmp "$out/$app.ref.apk" "$apk"
+  echo "$app: identical to apksigner's own signature"
+  cp "$apk" "$out/$app.apk"
+done
+rm -f "$out/key.pk8"
+grep -q "package: name='org.proar.hello'" "$out/native.badging.txt"
+grep -q "package: name='org.proar.demo'" "$out/demo.badging.txt"

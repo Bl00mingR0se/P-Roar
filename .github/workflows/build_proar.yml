@@ -2,7 +2,7 @@ name: Build P-Roar (ARM64)
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, T2 ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
@@ -26,14 +26,14 @@ jobs:
           for k in checker lex parse driver;do mv inq-arm64-$k inq_$k;done
           mv inq-arm64-emit inq_arm64;chmod +x inq_*
 
-      - name: Emit all 54 P-Roar ARM64 ELF64 binaries
+      - name: Emit all 55 P-Roar ARM64 ELF64 binaries
         shell: bash
         run: |
           set -euo pipefail
           INQ="$PWD/inq_driver"
           chmod +x "$INQ"
           mkdir -p out
-          for tool in inq_imgbuild proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_gen_cpucaps proar_gen_sysreg proar_graph proar_hidl proar_iso proar_java proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack p_loader p_whisper; do
+          for tool in inq_imgbuild proar proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_gen_cpucaps proar_gen_sysreg proar_graph proar_hidl proar_iso proar_java proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack p_loader p_whisper; do
             echo "=== Emitting out/${tool}-arm64 ==="
             "$INQ" --emit-arm64 "tools/${tool}.inq" "out/${tool}-arm64"
             test -s "out/${tool}-arm64"
@@ -50,11 +50,100 @@ jobs:
           python3 tests/check_precedence.py tools/proar_aapt.inq
           python3 tests/aapt/check_aapt.py out/proar_aapt-arm64
 
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Test the zip, signing, Kotlin reader and front-end tools
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -q apksigner zipalign openssl android-sdk-platform-23
+          mkdir -p bin-test
+          for f in out/*-arm64; do n=$(basename "$f" -arm64); cp "$f" "bin-test/$n"; chmod +x "bin-test/$n"; done
+          cp out/android_public.tbl bin-test/
+          python3 tests/check_precedence.py tools/proar.inq tools/proar_zip.inq tools/proar_sign.inq tools/proar_kotlin.inq
+          python3 tests/zip/check_zip.py bin-test/proar_zip
+          python3 tests/sign/check_sign.py bin-test/proar_sign bin-test/proar_zip
+          python3 tests/kt/check_kt.py bin-test/proar_kotlin
+          ANDROID_JAR=/usr/lib/android-sdk/platforms/android-23/android.jar python3 tests/front/check_proar.py bin-test
+
       - name: Upload P-Roar ARM64 artifacts
         uses: actions/upload-artifact@v4
         with:
           name: P-Roar-arm64
           path: out/*
+
+  # Build two apps with proar --apk (real kotlinc and d8), compare their
+  # signatures with Google's apksigner, then install and start both on an emulator.
+  apk-on-emulator:
+    needs: build-arm64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout P-Roar
+        uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: P-Roar-arm64
+          path: proar-arm64
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: ARM64 P-Roar tools on this x86_64 runner, and the Android SDK
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q qemu-user-static
+          mkdir -p "$HOME/proar-bin"
+          for f in proar-arm64/*-arm64; do n=$(basename "$f" -arm64); cp "$f" "$HOME/proar-bin/$n"; chmod +x "$HOME/proar-bin/$n"; done
+          cp proar-arm64/android_public.tbl "$HOME/proar-bin/"
+          test -f "$ANDROID_HOME/platforms/android-36/core-for-system-modules.jar"
+          echo "$HOME/proar-bin" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
+          echo "ANDROID_JAR=$ANDROID_HOME/platforms/android-36/android.jar" >> "$GITHUB_ENV"
+
+      - name: Build the sample apps with proar --apk and compare with apksigner
+        run: |
+          set -euo pipefail
+          proar --list
+          kotlinc -version
+          bash tests/emulator/build_apps.sh "$RUNNER_TEMP/apps"
+
+      # The emulator needs hardware virtualization; the job's user may not use it by default.
+      - name: Allow the job to use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Install and start both apps on an Android 15 emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          ram-size: 4096M
+          disable-animations: true
+          emulator-boot-timeout: 900
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none -camera-front none
+          script: bash tests/emulator/run_apps.sh "$RUNNER_TEMP/apps"
+
+      - name: Keep the APKs and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-apps
+          path: |
+            ${{ runner.temp }}/apps/*.apk
+            ${{ runner.temp }}/apps/*.txt
 
   # The typed C compiler and block linker need compiler fixes newer than the v1.3.7 release:
   # v1.3.7 silently miscompiles programs over 65,536 tokens, and proar_cc1 is larger.
