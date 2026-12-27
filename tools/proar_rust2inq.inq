@@ -1733,7 +1733,14 @@ fun indent(st):
    ps(st, 16, gs(st, 16) + 1)
    return 0
 
+# v1.3.7 takes a block header with nothing under it and builds a wrong program,
+# so a block that closes right after its header gets a filler line first
 fun dedent(st):
+   n = gs(st, 8)
+   if n >= 2:
+      if load8(gs(st, 7) + n - 2) == 58:
+         if load8(gs(st, 7) + n - 1) == 10:
+            line(st, "z = 0")
    ps(st, 16, gs(st, 16) - 1)
    return 0
 

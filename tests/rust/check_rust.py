@@ -56,6 +56,13 @@ def both(name, rust, want=None):
     r = run(EMU + [CONV, src, name + ".inq"])
     if r.returncode:
         return fail(name, "converter: " + r.stderr.decode()[:600])
+    # v1.3.7 accepts an empty block without a word and builds a wrong program from it
+    with open(os.path.join(WORK, name + ".inq"), encoding="utf-8") as f:
+        lines = [x for x in f.read().split("\n") if x.strip()]
+    for i, x in enumerate(lines):
+        deeper = lines[i + 1] if i + 1 < len(lines) else ""
+        if x.endswith(":") and len(deeper) - len(deeper.lstrip()) != len(x) - len(x.lstrip()) + 3:
+            return fail(name, f"the converter wrote an empty block: {x.strip()!r}")
     r = run(INQC + [name + ".inq", name + ".bin"])
     if r.returncode or not os.path.exists(os.path.join(WORK, name + ".bin")):
         return fail(name, "inquisition: " + (r.stdout + r.stderr).decode()[-600:])
@@ -224,6 +231,17 @@ fn main() {
     while v > 100 {}
     if v > 0 {} else {}
     println!("{} {}", down(2000), true);
+}
+'''
+
+# nothing left to run after break or continue
+PROGRAMS["nothing_after"] = r'''
+fn main() {
+    let mut n = 0;
+    while n < 3 { n += 1; continue; {} }
+    loop { n += 1; if n > 5 { break; } {} }
+    loop { break; {} }
+    println!("{n}");
 }
 '''
 

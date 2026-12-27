@@ -824,7 +824,14 @@ fun indent(st):
    ps(st, 16, gs(st, 16) + 1)
    return 0
 
+# v1.3.7 takes a block header with nothing under it and builds a wrong program,
+# so a block that closes right after its header gets a filler line first
 fun dedent(st):
+   n = gs(st, 8)
+   if n >= 2:
+      if load8(gs(st, 7) + n - 2) == 58:
+         if load8(gs(st, 7) + n - 1) == 10:
+            line(st, "z = 0")
    ps(st, 16, gs(st, 16) - 1)
    return 0
 
@@ -1582,7 +1589,6 @@ fun statements(st, sw):
    outer = gs(st, 21)
    ps(st, 21, 0)
    any = 0
-   opened = 0 - 1
    cyc run_ends(st, sw) == 0:
       if kind_at(st, 0) == 0:
          nope(st, "the file ends inside a block", "add }")
@@ -1597,9 +1603,6 @@ fun statements(st, sw):
             flag(st, "if ", "g", gs(st, 19), " == 1:\n")
             indent(st)
             guards = guards + 1
-            opened = gs(st, 8)
-   if gs(st, 8) == opened:
-      line(st, "z = 0")
    cyc guards > 0:
       dedent(st)
       guards = guards - 1
@@ -1734,10 +1737,7 @@ fun switch_statement(st):
             indent(st)
             flag(st, "if ", "g", id, " == 1:\n")
             indent(st)
-            mark = gs(st, 8)
             statements(st, 1)
-            if gs(st, 8) == mark:
-               line(st, "z = 0")
             dedent(st)
             dedent(st)
    out = gs(st, 42)
@@ -1837,10 +1837,7 @@ fun loop(st, kind):
       ps(st, 4, step)
       flag(st, "if ", "b", id, " == 0:\n")
       indent(st)
-      mark = gs(st, 8)
       simple(st)
-      if gs(st, 8) == mark:
-         line(st, "z = 0")
       dedent(st)
       if at(st, ")") == 0:
          nope(st, "unexpected text in the for step", "simplify it")
