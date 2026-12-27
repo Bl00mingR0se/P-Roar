@@ -67,6 +67,19 @@ def read(path):
         return f.read()
 
 
+def segments_apart(name, path):
+    """no two loaded segments may touch the same 16 KiB page: emulation allows it, Linux does not"""
+    out = must([PRE + "readelf", "-lW", path])[1].decode()
+    spans = []
+    for line in out.split("\n"):
+        f = line.split()
+        if f and f[0] == "LOAD":
+            off, addr, filesz, memsz = int(f[1], 16), int(f[2], 16), int(f[4], 16), int(f[5], 16)
+            spans.append((addr, addr + memsz, off % 65536 == addr % 65536 and filesz <= memsz))
+    shared = [(hex(a[0]), hex(b[0])) for a, b in zip(spans, spans[1:]) if (a[1] - 1) // 16384 >= b[0] // 16384]
+    check(f"{name} segments", bool(spans) and not shared and all(s[2] for s in spans), f"shared pages {shared}")
+
+
 def both(name, script, objs):
     """link with GNU ld and with plinker; the flat images and symbol lists must be equal"""
     r = run([PRE + "ld", "-T", script, "--build-id=none", "-o", f"{name}.ref", *objs])
@@ -83,6 +96,7 @@ def both(name, script, objs):
     sa, sb = symbols(f"{name}.ref"), symbols(f"{name}.elf")
     ok = a == b and sa == sb
     check(name, ok, f"sizes {len(a)}/{len(b)} first difference {first} symbols only in ld {sorted(set(sa) - set(sb))[:5]} only in plinker {sorted(set(sb) - set(sa))[:5]}")
+    segments_apart(name, f"{name}.elf")
     return ok
 
 
@@ -117,6 +131,19 @@ for base, srcs in programs.items():
 open(work + "/odd_data.c", "w").write("char d[3] = {1, 2, 3}; int _start(void) { return d[0]; }\n")
 must([*EMU, CC1, "-c", "odd_data.c", "-o", "odd_data.o"])
 both("empty_bss", ROOT + "/plinker/user.ld", ["odd_data.o"])
+
+# .bss followed by initialised data in one page: the gap must be zeros in the file
+open(work + "/mixed.s", "w").write('.section .head.text,"ax"\n.global _start\n_start:\n  adrp x1, z\n  add x1, x1, :lo12:z\n  ldr x2, [x1]\n'
+                                   '  adrp x1, v\n  add x1, x1, :lo12:v\n  ldr x0, [x1]\n  add x0, x0, x2\n  mov x8, #94\n  svc 0\n'
+                                   '.section .bss,"aw",%nobits\nz: .skip 100000\n.section .late,"aw"\nv: .quad 42\n')
+must([PRE + "as", "mixed.s", "-o", "mixed.o"])
+open(work + "/mixed.ld", "w").write("ENTRY(_start) SECTIONS { . = 0x400000; .head.text : { *(.head.text) } . = ALIGN(0x10000);\n"
+                                    ".bss : { *(.bss) } .late : { *(.late) } /DISCARD/ : { *(.text) *(.data) } }\n")
+r = run([*EMU, PL, "-T", "mixed.ld", "-o", "mixed.elf", "mixed.o"])
+check("data after bss links", r[0] == 0, text(r))
+if r[0] == 0:
+    segments_apart("data after bss", "mixed.elf")
+    check("data after bss runs", run([*EMU, "./mixed.elf"], 30)[0] == 42, "wrong value or crash")
 
 # refusals: each must stop with its message and leave no output behind
 open(work + "/one.c", "w").write("int f(void) { return 1; }\n")
