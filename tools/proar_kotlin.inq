@@ -1428,8 +1428,12 @@ fun java_token(st, i, nl):
 fun java_declares(st, path):
    n = c_len(path)
    s = n
-   cyc s > 0 and load8(path + s - 1) != 47:
-      s = s - 1
+   slash = 0
+   cyc s > 0 and slash == 0:
+      if load8(path + s - 1) == 47:
+         slash = 1
+      else:
+         s = s - 1
    put_str(st, "class\t")
    put_bytes(st, path + s, n - 5 - s)
    put_str(st, "\tpublic\t\n")

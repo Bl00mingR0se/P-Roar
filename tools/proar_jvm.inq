@@ -324,9 +324,10 @@ fun earlier(g, k, lead, sep, built):
    i = 1
    cyc i < k:
       if load8(built + i) == 1:
-         if at > 0 and load8(s + at - 1) != 61:
-            store8(s + at, sep)
-            at = at + 1
+         if at > 0:
+            if load8(s + at - 1) != 61:
+               store8(s + at, sep)
+               at = at + 1
          d = packet_dir(g, i)
          if at + c_len(d) >= 1048000:
             die("the class path is too long", "")
@@ -499,11 +500,14 @@ fun can_run(path):
 # the java that the kotlinc script will start
 fun find_java(envp):
    p = env_value(envp, "JAVACMD")
-   if p != 0 and load8(p) != 0:
-      return p
+   # compiled programs may evaluate both sides of 'and': guard by nesting
+   if p != 0:
+      if load8(p) != 0:
+         return p
    p = env_value(envp, "JAVA_HOME")
-   if p != 0 and load8(p) != 0:
-      return cat3(p, "/bin/java", "")
+   if p != 0:
+      if load8(p) != 0:
+         return cat3(p, "/bin/java", "")
    p = env_value(envp, "PATH")
    if p == 0:
       return 0

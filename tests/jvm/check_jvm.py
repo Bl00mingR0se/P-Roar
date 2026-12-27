@@ -35,8 +35,8 @@ def fail(what, why=""):
     print(f"BAD {what}: {why[-3000:]}", flush=True)
 
 
-def sh(cmd, cwd=None, timeout=900):
-    return subprocess.run(cmd, cwd=cwd, env=ENV, capture_output=True, text=True, errors="replace", timeout=timeout)
+def sh(cmd, cwd=None, timeout=900, env=None):
+    return subprocess.run(cmd, cwd=cwd, env=env or ENV, capture_output=True, text=True, errors="replace", timeout=timeout)
 
 
 def listing(jar, out):
@@ -63,7 +63,18 @@ def run_app(jar, java, main, work, name):
     return (r.returncode, r.stdout), r.stderr
 
 
-def compare(bindir, label, files, main, packet_bytes, want_packets=0):
+def java_env(how):
+    """proar_jvm finds Java through JAVACMD, then JAVA_HOME, then PATH"""
+    env = {k: v for k, v in ENV.items() if k not in ("JAVACMD", "JAVA_HOME")}
+    java = os.path.realpath(shutil.which("java"))
+    if how == "JAVA_HOME":
+        env["JAVA_HOME"] = os.path.dirname(os.path.dirname(java))
+    if how == "JAVACMD":
+        env["JAVACMD"] = java
+    return env
+
+
+def compare(bindir, label, files, main, packet_bytes, want_packets=0, find="PATH"):
     """files: paths of .kt and .java"""
     work = tempfile.mkdtemp(prefix="jvm-")
     try:
@@ -79,7 +90,7 @@ def compare(bindir, label, files, main, packet_bytes, want_packets=0):
             f.write("".join(p + "\n" for p in files))
         os.makedirs(os.path.join(work, "w"))
         packed = os.path.join(work, "packed.jar")
-        r = sh([os.path.join(bindir, "proar_jvm"), KOTLINC, CLASSPATH, packed, os.path.join(work, "w"), sources, str(packet_bytes)])
+        r = sh([os.path.join(bindir, "proar_jvm"), KOTLINC, CLASSPATH, packed, os.path.join(work, "w"), sources, str(packet_bytes)], env=java_env(find))
         if r.returncode:
             fail(label, f"proar_jvm rc={r.returncode}: {r.stdout}{r.stderr}")
             return
@@ -265,8 +276,8 @@ def main():
     app = os.path.join(HERE, "app")
     files = sorted(os.path.join(d, n) for d, _, ns in os.walk(app) for n in ns)
     compare(bindir, "hand-written, smallest packets", files, "app.MainKt", 1, 8)
-    compare(bindir, "hand-written, small packets", files, "app.MainKt", 400, 3)
-    compare(bindir, "hand-written, one packet", files, "app.MainKt", 1000000, 1)
+    compare(bindir, "hand-written, small packets", files, "app.MainKt", 400, 3, "JAVA_HOME")
+    compare(bindir, "hand-written, one packet", files, "app.MainKt", 1000000, 1, "JAVACMD")
     ran = skipped = 0
     seed = 0
     while ran < seeds and seed < seeds * 3:
