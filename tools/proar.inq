@@ -443,6 +443,7 @@ fun p_list(st):
       i = i + 1
       row = p_modules(st, i)
    p_out("--apk  the whole APK build\n")
+   p_out("--aosp  build an Android.bp tree\n")
    return 0
 
 # ---- the APK build
@@ -927,8 +928,32 @@ fun p_usage():
    p_out("P-Roar\n")
    p_out("  proar --apk APPDIR [-o OUT.apk] [--release] [--ks FILE] [--key PEM --cert PEM]\n")
    p_out("        [--android-jar JAR] [--kotlin-stdlib JAR] [--min-sdk N] [--target-sdk N]\n")
+   p_out("  proar --aosp [FOLDER] [targets...]   build the Android.bp tree in FOLDER\n")
    p_out("  proar --NAME ARGS...   run one module; proar --list shows them\n")
    return 2
+
+# --aosp [FOLDER] [targets...]: read the Android.bp tree, write
+# out_soong/build.ninja, then build it. Only what proar_soong supports builds.
+fun p_aosp(st, argc, args):
+   folder = "."
+   if argc > 2:
+      folder = load64(args + 16)
+   bp = p_cat(folder, "/Android.bp", "")
+   if p_exists(bp) == 0:
+      p_halt("no Android.bp in ", folder, "give the source folder")
+   plan = "out_soong/build.ninja"
+   av = p_args(p_module(st, "proar_soong"))
+   p_add2(av, "emit", bp)
+   p_add(av, plan)
+   p_step(st, "blueprints", av)
+   av = p_args(p_module(st, "proar_ninja"))
+   p_add2(av, "build", plan)
+   k = 3
+   cyc k < argc:
+      p_add(av, load64(args + k * 8))
+      k = k + 1
+   p_step(st, "build", av)
+   return 0
 
 fun p_apk_options(st, argc, args):
    i = 3
@@ -991,6 +1016,9 @@ fun proar_cli():
    first = load64(args + 8)
    if p_eq(first, "--list") == 1:
       return p_list(st)
+   if p_eq(first, "--aosp") == 1:
+      p_aosp(st, argc, args)
+      return 0
    if p_eq(first, "--apk") == 1:
       if argc < 3:
          return p_usage()
