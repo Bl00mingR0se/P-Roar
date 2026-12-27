@@ -33,7 +33,7 @@ jobs:
           INQ="$PWD/inq_driver"
           chmod +x "$INQ"
           mkdir -p out
-          for tool in inq_imgbuild proar proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_gen_cpucaps proar_gen_sysreg proar_graph proar_hidl proar_iso proar_java proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack p_loader p_whisper; do
+          for tool in inq_imgbuild proar proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_gen_cpucaps proar_gen_sysreg proar_graph proar_hidl proar_iso proar_java proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack p_loader p_whisper proar_rust2inq; do
             echo "=== Emitting out/${tool}-arm64 ==="
             "$INQ" --emit-arm64 "tools/${tool}.inq" "out/${tool}-arm64"
             test -s "out/${tool}-arm64"
@@ -84,6 +84,17 @@ jobs:
           set -euo pipefail
           python3 tests/check_precedence.py tools/proar_soong.inq
           python3 tests/soong/check_soong.py bin-test --no-compile
+
+      # ---- Rust converter: differential test against rustc ----
+      - name: Test the Rust converter against rustc
+        run: |
+          set -euo pipefail
+          command -v rustc || sudo apt-get install -y -q rustc
+          rustc --version
+          printf '#!/bin/sh\nset -e\nS="$(realpath "$1")"; O="$(pwd)/$2"\ncd %s && ./inq_driver --emit-arm64 "$S" "$O"\nchmod +x "$O"\n' "$PWD" > inqc.sh
+          chmod +x inqc.sh out/proar_rust2inq-arm64
+          python3 tests/check_precedence.py tools/proar_rust2inq.inq
+          python3 tests/rust/check_rust.py out/proar_rust2inq-arm64 "$PWD/inqc.sh" --random 120
 
       - name: Upload P-Roar ARM64 artifacts
         uses: actions/upload-artifact@v4
