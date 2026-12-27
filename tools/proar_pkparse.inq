@@ -1,0 +1,429 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
+# proar_pkparse: turns Kconfig files into manifests, one file at a time.
+#
+#   proar_pkparse SRCTREE OUTDIR [list]
+#
+# Without a list, every file named Kconfig* under SRCTREE is converted. With a
+# list (one path per line, relative to SRCTREE) only those are.
+# OUTDIR/<path>.kmf holds one record per logical line: "<line number> <text>".
+# Help text, comments and blank lines are dropped and continued lines joined.
+# Nothing is expanded here: $(...) depends on the toolchain, so proar_pkconfig
+# expands it in source order.
+
+fun slen(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
+
+fun eput(s):
+   syscall(64, 2, s, slen(s))
+   return 0
+
+fun die2(msg, a):
+   eput("proar_pkparse halt! ")
+   eput(msg)
+   eput(" ")
+   eput(a)
+   eput("\n")
+   syscall(94, 1)
+   return 0
+
+fun map_mem(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if (p < 0) & (p > (0 - 4096)):
+      die2("out of", "memory")
+   return p
+
+# dst = a + "/" + b + c, at most 4095 bytes
+fun join(dst, a, b, c):
+   n = 0
+   i = 0
+   cyc load8(a + i) != 0:
+      if n < 4000:
+         store8(dst + n, load8(a + i))
+         n = n + 1
+      i = i + 1
+   if load8(b) != 0:
+      store8(dst + n, 47)
+      n = n + 1
+   i = 0
+   cyc load8(b + i) != 0:
+      if n >= 4080:
+         die2("path too long:", b)
+      store8(dst + n, load8(b + i))
+      n = n + 1
+      i = i + 1
+   i = 0
+   cyc load8(c + i) != 0:
+      store8(dst + n, load8(c + i))
+      n = n + 1
+      i = i + 1
+   store8(dst + n, 0)
+   return n
+
+fun is_kconfig_name(p):
+   word = "Kconfig"
+   i = 0
+   cyc i < 7:
+      if load8(p + i) != load8(word + i):
+         return 0
+      i = i + 1
+   return 1
+
+fun make_parents(path):
+   i = 1
+   cyc load8(path + i) != 0:
+      if load8(path + i) == 47:
+         store8(path + i, 0)
+         syscall(34, 0 - 100, path, 493)
+         store8(path + i, 47)
+      i = i + 1
+   return 0
+
+fun read_whole(path, info):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      die2("cannot open", path)
+   buf = map_mem(4194304)
+   n = 0
+   r = 1
+   cyc r > 0:
+      r = syscall(63, fd, buf + n, 4194300 - n)
+      if r < 0:
+         die2("cannot read", path)
+      n = n + r
+      if n >= 4194300:
+         die2("file too large:", path)
+   syscall(57, fd)
+   store64(info, n)
+   return buf
+
+fun put_number(dst, v):
+   digits = 1
+   t = v
+   cyc t >= 10:
+      t = t / 10
+      digits = digits + 1
+   i = digits - 1
+   cyc i >= 0:
+      q = v / 10
+      store8(dst + i, 48 + v - q * 10)
+      v = q
+      i = i - 1
+   return digits
+
+# width of the leading white space, tabs to the next multiple of 8
+fun indent_of(p, n):
+   i = 0
+   w = 0
+   cyc i < n:
+      c = load8(p + i)
+      if c == 32:
+         w = w + 1
+      else:
+         if c == 9:
+            w = (w & (0 - 8)) + 8
+         else:
+            return w
+      i = i + 1
+   return 0 - 1
+
+fun first_char(p, n):
+   i = 0
+   cyc i < n:
+      c = load8(p + i)
+      if (c != 32) & (c != 9):
+         return i
+      i = i + 1
+   return n
+
+fun is_name_char(c):
+   if (c >= 97) & (c <= 122):
+      return 1
+   if (c >= 65) & (c <= 90):
+      return 1
+   if (c >= 48) & (c <= 57):
+      return 1
+   if c == 95:
+      return 1
+   return c == 45
+
+# 1 when the line is "name =", "name :=" or "name +=": its value keeps any '#'
+fun is_assignment(p, n):
+   i = first_char(p, n)
+   start = i
+   more = 1
+   cyc more == 1:
+      more = 0
+      if i < n:
+         if is_name_char(load8(p + i)) != 0:
+            i = i + 1
+            more = 1
+   if i == start:
+      return 0
+   i = i + first_char(p + i, n - i)
+   if i >= n:
+      return 0
+   c = load8(p + i)
+   if c == 61:
+      return 1
+   if i + 1 >= n:
+      return 0
+   if (c == 58) | (c == 43):
+      return load8(p + i + 1) == 61
+   return 0
+
+# the length of the line without its comment: '#' outside quotes and $( )
+fun cut_comment(p, n):
+   quote = 0
+   depth = 0
+   i = 0
+   cyc i < n:
+      c = load8(p + i)
+      if c == 92:
+         i = i + 1
+      else:
+         if quote != 0:
+            if c == quote:
+               if depth == 0:
+                  quote = 0
+         else:
+            if depth == 0:
+               if (c == 34) | (c == 39):
+                  quote = c
+               if c == 35:
+                  return i
+         if c == 36:
+            if i + 1 < n:
+               if load8(p + i + 1) == 40:
+                  depth = depth + 1
+                  i = i + 1
+         else:
+            if depth > 0:
+               if c == 40:
+                  depth = depth + 1
+               if c == 41:
+                  depth = depth - 1
+      i = i + 1
+   return n
+
+fun is_help(p, n):
+   if n != 4:
+      return 0
+   word = "help"
+   i = 0
+   cyc i < 4:
+      if load8(p + i) != load8(word + i):
+         return 0
+      i = i + 1
+   return 1
+
+# writes the manifest for one file
+fun convert(src, out):
+   info = map_mem(4096)
+   text = read_whole(src, info)
+   n = load64(info)
+   dst = map_mem(8388608)
+   line = map_mem(1048576)
+   used = 0
+   i = 0
+   number = 0
+   helping = 0
+   level = 0 - 1
+   cyc i < n:
+      # one logical line: physical lines joined by a trailing backslash
+      len = 0
+      first = number + 1
+      joined = 1
+      cyc joined == 1:
+         joined = 0
+         number = number + 1
+         more = 1
+         cyc more == 1:
+            more = 0
+            if i < n:
+               if load8(text + i) != 10:
+                  if len >= 1048000:
+                     die2("line too long in", src)
+                  store8(line + len, load8(text + i))
+                  len = len + 1
+                  i = i + 1
+                  more = 1
+         i = i + 1
+         if (helping == 0) & (len > 0):
+            if load8(line + len - 1) == 92:
+               len = len - 1
+               if i < n:
+                  joined = 1
+      drop = 0
+      if helping == 1:
+         w = indent_of(line, len)
+         if w < 0:
+            drop = 1
+         else:
+            if level < 0:
+               if w == 0:
+                  helping = 0
+               else:
+                  level = w
+                  drop = 1
+            else:
+               if w >= level:
+                  drop = 1
+               else:
+                  helping = 0
+      if drop == 0:
+         if is_assignment(line, len) == 0:
+            len = cut_comment(line, len)
+         start = first_char(line, len)
+         end = len
+         trimming = 1
+         cyc trimming == 1:
+            trimming = 0
+            if end > start:
+               c = load8(line + end - 1)
+               if (c == 32) | (c == 9) | (c == 13):
+                  end = end - 1
+                  trimming = 1
+         if end > start:
+            if is_help(line + start, end - start) != 0:
+               helping = 1
+               level = 0 - 1
+            if used + (end - start) + 32 >= 8388000:
+               die2("manifest too large for", src)
+            used = used + put_number(dst + used, first)
+            store8(dst + used, 32)
+            used = used + 1
+            k = start
+            cyc k < end:
+               store8(dst + used, load8(line + k))
+               used = used + 1
+               k = k + 1
+            store8(dst + used, 10)
+            used = used + 1
+   make_parents(out)
+   fd = syscall(56, 0 - 100, out, 577, 420)
+   if fd < 0:
+      die2("cannot write", out)
+   done = 0
+   cyc done < used:
+      r = syscall(64, fd, dst + done, used - done)
+      if r <= 0:
+         die2("cannot write", out)
+      done = done + r
+   syscall(57, fd)
+   syscall(215, dst, 8388608)
+   syscall(215, line, 1048576)
+   syscall(215, text, 4194304)
+   syscall(215, info, 4096)
+   return 0
+
+fun one(tree, out, rel):
+   src = map_mem(4096)
+   dst = map_mem(4096)
+   join(src, tree, rel, "")
+   join(dst, out, rel, ".kmf")
+   convert(src, dst)
+   syscall(215, src, 4096)
+   syscall(215, dst, 4096)
+   return 0
+
+# every Kconfig* file under tree/rel; symbolic links are not followed
+fun walk(tree, out, rel, depth):
+   if depth > 40:
+      die2("directories nested too deeply at", rel)
+   path = map_mem(4096)
+   if load8(rel) != 0:
+      join(path, tree, rel, "")
+   else:
+      join(path, tree, "", "")
+   fd = syscall(56, 0 - 100, path, 16384, 0)
+   if fd < 0:
+      die2("cannot open directory", path)
+   buf = map_mem(65536)
+   sub = map_mem(4096)
+   count = 0
+   got = syscall(61, fd, buf, 65536)
+   cyc got > 0:
+      i = 0
+      cyc i < got:
+         entry = buf + i
+         size = load8(entry + 16) + load8(entry + 17) * 256
+         kind = load8(entry + 18)
+         name = entry + 19
+         hidden = load8(name) == 46
+         if hidden == 0:
+            if load8(rel) != 0:
+               join(sub, rel, name, "")
+            else:
+               join(sub, name, "", "")
+            if kind == 4:
+               count = count + walk(tree, out, sub, depth + 1)
+            if kind == 8:
+               if is_kconfig_name(name) != 0:
+                  one(tree, out, sub)
+                  count = count + 1
+         i = i + size
+      got = syscall(61, fd, buf, 65536)
+   if got < 0:
+      die2("cannot list", path)
+   syscall(57, fd)
+   syscall(215, buf, 65536)
+   syscall(215, sub, 4096)
+   syscall(215, path, 4096)
+   return count
+
+fun main_entry():
+   cmd = map_mem(1048576)
+   fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
+   if fd < 0:
+      die2("cannot read", "the command line")
+   n = syscall(63, fd, cmd, 1048575)
+   syscall(57, fd)
+   args = map_mem(4096)
+   count = 0
+   i = 0
+   cyc i < n:
+      if count >= 4:
+         count = 9
+         i = n
+      else:
+         store64(args + count * 8, cmd + i)
+         count = count + 1
+         cyc load8(cmd + i) != 0:
+            i = i + 1
+         i = i + 1
+   if (count < 3) | (count > 4):
+      eput("usage: proar_pkparse SRCTREE OUTDIR [list]\n")
+      syscall(94, 2)
+   tree = load64(args + 8)
+   out = load64(args + 16)
+   syscall(34, 0 - 100, out, 493)
+   files = 0
+   if count == 3:
+      files = walk(tree, out, "", 0)
+   else:
+      info = map_mem(4096)
+      text = read_whole(load64(args + 24), info)
+      len = load64(info)
+      k = 0
+      start = 0
+      cyc k < len:
+         if load8(text + k) == 10:
+            store8(text + k, 0)
+            if k > start:
+               one(tree, out, text + start)
+               files = files + 1
+            start = k + 1
+         k = k + 1
+   msg = map_mem(4096)
+   used = put_number(msg, files)
+   syscall(64, 1, "proar_pkparse: ", 15)
+   syscall(64, 1, msg, used)
+   syscall(64, 1, " manifests\n", 11)
+   syscall(94, 0)
+   return 0
+
+main_entry()

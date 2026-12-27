@@ -1,0 +1,1964 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
+# proar_pkconfig: works out a kernel configuration from the manifests that
+# proar_pkparse wrote, as "make <name>_defconfig" does. The value rules follow
+# the kernel's scripts/kconfig (symbol.c, menu.c, confdata.c).
+#
+#   proar_pkconfig MANIFESTDIR --defconfig FILE -o .config
+#       [--autoconf autoconf.h] [--auto-conf auto.conf] [--rustc-cfg rustc_cfg]
+#
+# Run it in the source tree with the same environment make gives Kconfig
+# (srctree, SRCARCH, CC, LD, RUSTC and so on). Checks such as cc-option run
+# the named tool through sh, exactly as Kconfig does.
+#
+# Symbol record, 8 bytes a field: 0 name, 8 type (0 none 1 bool 2 tristate
+# 3 int 4 hex 5 string), 16 flags (1 const 2 valid 4 write 8 written 16 user
+# value 32 transitional 64 choice), 24 value n/m/y as 0/1/2, 32 value text,
+# 40 user n/m/y, 48 user text, 56 visibility, 64 direct deps, 72 their value,
+# 80 reverse deps (select), 88 their value, 96 implied, 104 its value,
+# 112 first property, 120 last, 128 first menu, 136 last, 144 hash chain,
+# 152 next created, 160 next in choice, 168 in a choice.
+# Menu: 0 kind (1 config 2 menu 3 choice 4 comment 5 if), 8 symbol, 16 parent,
+# 24 next, 32 first child, 40 deps, 48 "visible if", 56 prompt, 64 next menu of
+# the symbol, 72 last child, 80 first choice member, 88 last.
+# Property: 0 kind (1 prompt 4 default 5 select 6 imply 7 range), 8 menu,
+# 16 expression, 24 condition, 40 text, 48 next.
+# Expression: 0 kind (1 symbol 2 not 3 and 4 or 5 = 6 != 7 < 8 <= 9 > 10 >=
+# 11 range), 8 left, 16 right.
+#
+# State: 0 arena next, 8 arena end, 16 hash table, 24 first symbol, 32 last,
+# 40 "n", 48 "m", 56 "y", 64 root menu, 72 current menu, 80 current entry,
+# 88 current choice, 96 modules symbol, 104 modules value, 112 variables,
+# 120 manifest directory, 128 environment, 136 environment size, 144 file
+# name, 152 line, 160 menu waiting to open, 168 source depth, 176 envp,
+# 184 token count, 192 token kinds, 200 token texts, 208 next token,
+# 216 shell commands run.
+
+# ---------------------------------------------------------------- basics
+fun slen(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
+
+fun eput(s):
+   syscall(64, 2, s, slen(s))
+   return 0
+
+fun quit():
+   syscall(94, 1)
+   return 0
+
+fun die2(msg, a):
+   eput("proar_pkconfig halt! ")
+   eput(msg)
+   eput(" ")
+   eput(a)
+   eput("\n")
+   quit()
+   return 0
+
+fun num_text(st, v):
+   buf = alloc(st, 32)
+   n = 31
+   neg = v < 0
+   if neg != 0:
+      v = 0 - v
+   more = 1
+   cyc more == 1:
+      n = n - 1
+      q = v / 10
+      store8(buf + n, 48 + v - q * 10)
+      v = q
+      if v == 0:
+         more = 0
+   if neg != 0:
+      n = n - 1
+      store8(buf + n, 45)
+   return buf + n
+
+# a parse error: file and line first
+fun bad(st, why):
+   eput("proar_pkconfig halt! ")
+   eput(load64(st + 144))
+   eput(":")
+   eput(num_text(st, load64(st + 152)))
+   eput(" - ")
+   eput(why)
+   eput("\n")
+   quit()
+   return 0
+
+fun map_mem(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if (p < 0) & (p > (0 - 4096)):
+      die2("out of", "memory")
+   return p
+
+fun alloc(st, n):
+   p = load64(st)
+   q = p + ((n + 15) & (0 - 16))
+   if q > load64(st + 8):
+      die2("out of memory", "(arena)")
+   store64(st, q)
+   return p
+
+fun copy(dst, src, n):
+   i = 0
+   cyc i < n:
+      store8(dst + i, load8(src + i))
+      i = i + 1
+   return 0
+
+fun dup_n(st, p, n):
+   q = alloc(st, n + 1)
+   copy(q, p, n)
+   store8(q + n, 0)
+   return q
+
+fun dup(st, s):
+   return dup_n(st, s, slen(s))
+
+fun same(a, b):
+   i = 0
+   cyc load8(a + i) == load8(b + i):
+      if load8(a + i) == 0:
+         return 1
+      i = i + 1
+   return 0
+
+# ---- a growing text: 0 data, 8 length, 16 room
+fun sb_new(st):
+   b = alloc(st, 32)
+   store64(b, alloc(st, 64))
+   store64(b + 16, 64)
+   return b
+
+fun sb_char(st, b, c):
+   n = load64(b + 8)
+   if n + 2 > load64(b + 16):
+      room = load64(b + 16) * 2
+      data = alloc(st, room)
+      copy(data, load64(b), n)
+      store64(b, data)
+      store64(b + 16, room)
+   store8(load64(b) + n, c)
+   store8(load64(b) + n + 1, 0)
+   store64(b + 8, n + 1)
+   return 0
+
+fun sb_text(st, b, s):
+   i = 0
+   cyc load8(s + i) != 0:
+      sb_char(st, b, load8(s + i))
+      i = i + 1
+   return 0
+
+fun sb_done(b):
+   return load64(b)
+
+# ---------------------------------------------------------------- files
+fun open_read(path):
+   return syscall(56, 0 - 100, path, 0, 0)
+
+# the whole file, or 0 when it cannot be opened
+fun read_file(st, path, max):
+   fd = open_read(path)
+   if fd < 0:
+      return 0
+   buf = map_mem(max)
+   n = 0
+   r = 1
+   cyc r > 0:
+      r = syscall(63, fd, buf + n, max - 1 - n)
+      if r < 0:
+         die2("cannot read", path)
+      n = n + r
+      if n >= max - 1:
+         die2("file too large:", path)
+   syscall(57, fd)
+   store8(buf + n, 0)
+   return buf
+
+fun write_file(path, data, n):
+   fd = syscall(56, 0 - 100, path, 577, 420)
+   if fd < 0:
+      die2("cannot write", path)
+   done = 0
+   cyc done < n:
+      r = syscall(64, fd, data + done, n - done)
+      if r <= 0:
+         die2("cannot write", path)
+      done = done + r
+   syscall(57, fd)
+   return 0
+
+# ---------------------------------------------------------------- environment
+fun read_env(st):
+   buf = map_mem(1048576)
+   fd = open_read("/proc/self/environ")
+   if fd < 0:
+      die2("cannot read", "the environment")
+   n = 0
+   r = 1
+   cyc r > 0:
+      r = syscall(63, fd, buf + n, 1048570 - n)
+      if r > 0:
+         n = n + r
+   syscall(57, fd)
+   store64(st + 128, buf)
+   store64(st + 136, n)
+   envp = alloc(st, 8 * 4096)
+   i = 0
+   count = 0
+   cyc i < n:
+      if count < 4095:
+         store64(envp + count * 8, buf + i)
+         count = count + 1
+      cyc load8(buf + i) != 0:
+         i = i + 1
+      i = i + 1
+   store64(st + 176, envp)
+   return 0
+
+# the value of name, or 0
+fun get_env(st, name):
+   buf = load64(st + 128)
+   n = load64(st + 136)
+   len = slen(name)
+   i = 0
+   cyc i < n:
+      k = 0
+      cyc (k < len) & (load8(buf + i + k) == load8(name + k)):
+         k = k + 1
+      if k == len:
+         if load8(buf + i + k) == 61:
+            return buf + i + k + 1
+      cyc load8(buf + i) != 0:
+         i = i + 1
+      i = i + 1
+   return 0
+
+# ---------------------------------------------------------------- shell
+# the command's output with trailing newlines cut and others turned to spaces
+fun run_shell(st, cmd):
+   store64(st + 216, load64(st + 216) + 1)
+   fds = alloc(st, 16)
+   if syscall(59, fds, 524288) < 0:
+      die2("cannot make a pipe for", cmd)
+   word = load64(fds)
+   rd = word & 4294967295
+   wr = word >> 32
+   sh = "/bin/sh"
+   if syscall(48, 0 - 100, sh, 1) < 0:
+      sh = "/system/bin/sh"
+   argv = alloc(st, 32)
+   store64(argv, sh)
+   store64(argv + 8, "-c")
+   store64(argv + 16, cmd)
+   pid = syscall(220, 17, 0, 0, 0, 0)
+   if pid < 0:
+      die2("cannot start", cmd)
+   if pid == 0:
+      syscall(24, wr, 1, 0)
+      syscall(221, sh, argv, load64(st + 176))
+      syscall(94, 127)
+   syscall(57, wr)
+   out = alloc(st, 16384)
+   n = 0
+   r = 1
+   cyc r > 0:
+      r = syscall(63, rd, out + n, 16000 - n)
+      if r > 0:
+         n = n + r
+      if n >= 16000:
+         die2("too much output from", cmd)
+   syscall(57, rd)
+   status = alloc(st, 16)
+   syscall(260, pid, status, 0, 0)
+   trimming = 1
+   cyc trimming == 1:
+      trimming = 0
+      if n > 0:
+         if load8(out + n - 1) == 10:
+            n = n - 1
+            trimming = 1
+   store8(out + n, 0)
+   i = 0
+   cyc i < n:
+      if load8(out + i) == 10:
+         store8(out + i, 32)
+      i = i + 1
+   return out
+
+# ---------------------------------------------------------------- macros
+# variable: 0 name, 8 value, 16 simple, 24 next
+fun find_var(st, name):
+   v = load64(st + 112)
+   cyc v != 0:
+      if same(load64(v), name) != 0:
+         return v
+      v = load64(v + 24)
+   return 0
+
+# argv: a block of 8-byte texts
+fun builtin(st, name, argc, argv):
+   if same(name, "shell") != 0:
+      need_args(st, argc, 1)
+      return run_shell(st, load64(argv))
+   if same(name, "error-if") != 0:
+      need_args(st, argc, 2)
+      if same(load64(argv), "y") != 0:
+         bad(st, load64(argv + 8))
+      return ""
+   if same(name, "warning-if") != 0:
+      need_args(st, argc, 2)
+      if same(load64(argv), "y") != 0:
+         eput("proar_pkconfig: warning: ")
+         eput(load64(argv + 8))
+         eput("\n")
+      return ""
+   if same(name, "info") != 0:
+      need_args(st, argc, 1)
+      eput(load64(argv))
+      eput("\n")
+      return ""
+   if same(name, "filename") != 0:
+      return load64(st + 144)
+   if same(name, "lineno") != 0:
+      return num_text(st, load64(st + 152))
+   return 0
+
+fun need_args(st, argc, want):
+   if argc != want:
+      bad(st, "wrong number of arguments to a function")
+   return 0
+
+# the inside of "$( ... )"
+fun eval_clause(st, p, len, argc, argv):
+   if len > 0:
+      n = 0
+      i = 0
+      cyc i < len:
+         c = load8(p + i)
+         if (c >= 48) & (c <= 57) & (n >= 0) & (n < 1000):
+            n = n * 10 + c - 48
+         else:
+            n = 0 - 1
+         i = i + 1
+      if (n > 0) & (n <= argc):
+         return load64(argv + (n - 1) * 8)
+   parts = alloc(st, 8 * 20)
+   lens = alloc(st, 8 * 20)
+   count = 0
+   nest = 0
+   prev = 0
+   i = 0
+   cyc i <= len:
+      cut = 0
+      if i == len:
+         cut = 1
+      else:
+         c = load8(p + i)
+         if (nest == 0) & (c == 44):
+            cut = 1
+         if c == 40:
+            nest = nest + 1
+         if c == 41:
+            nest = nest - 1
+      if cut == 1:
+         if count >= 17:
+            bad(st, "too many function arguments")
+         store64(parts + count * 8, p + prev)
+         store64(lens + count * 8, i - prev)
+         count = count + 1
+         prev = i + 1
+      i = i + 1
+   name = expand(st, load64(parts), load64(lens), argc, argv)
+   inner = alloc(st, 8 * 20)
+   k = 1
+   cyc k < count:
+      store64(inner + (k - 1) * 8, expand(st, load64(parts + k * 8), load64(lens + k * 8), argc, argv))
+      k = k + 1
+   given = count - 1
+   v = find_var(st, name)
+   if v != 0:
+      value = load64(v + 8)
+      if load64(v + 16) != 0:
+         return value
+      return expand(st, value, slen(value), given, inner)
+   r = builtin(st, name, given, inner)
+   if r != 0:
+      return r
+   if given == 0:
+      r = get_env(st, name)
+      if r != 0:
+         return r
+   return ""
+
+# p points at '$'; end is the number of bytes left. Appends the expansion to
+# out and returns the number of bytes used.
+fun expand_at(st, p, end, out, argc, argv):
+   if end < 2:
+      sb_char(st, out, 36)
+      return 1
+   if load8(p + 1) != 40:
+      sb_char(st, out, 36)
+      return 1
+   nest = 0
+   i = 2
+   cyc i < end:
+      c = load8(p + i)
+      if c == 40:
+         nest = nest + 1
+      if c == 41:
+         if nest == 0:
+            sb_text(st, out, eval_clause(st, p + 2, i - 2, argc, argv))
+            return i + 1
+         nest = nest - 1
+      i = i + 1
+   bad(st, "missing ) in a $( reference")
+   return end
+
+fun expand(st, p, len, argc, argv):
+   out = sb_new(st)
+   i = 0
+   cyc i < len:
+      c = load8(p + i)
+      if c == 36:
+         i = i + expand_at(st, p + i, len - i, out, argc, argv)
+      else:
+         sb_char(st, out, c)
+         i = i + 1
+   return sb_done(out)
+
+fun set_var(st, name, value, op):
+   v = find_var(st, name)
+   fresh = v == 0
+   if fresh != 0:
+      v = alloc(st, 32)
+      store64(v, name)
+      store64(v + 8, "")
+      store64(v + 24, load64(st + 112))
+      store64(st + 112, v)
+   if op == 61:
+      store64(v + 8, dup(st, value))
+      store64(v + 16, 0)
+      return 0
+   if op == 58:
+      store64(v + 16, 1)
+      store64(v + 8, expand(st, value, slen(value), 0, 0))
+      return 0
+   add = value
+   if load64(v + 16) != 0:
+      add = expand(st, value, slen(value), 0, 0)
+   b = sb_new(st)
+   sb_text(st, b, load64(v + 8))
+   if fresh == 0:
+      sb_char(st, b, 32)
+   sb_text(st, b, add)
+   store64(v + 8, sb_done(b))
+   return 0
+
+# ---------------------------------------------------------------- tokens
+# kinds: 1 word, 2 quoted text, 3 = , 4 !=, 5 <, 6 <=, 7 >, 8 >=, 9 !,
+# 10 (, 11 ), 12 &&, 13 ||
+fun is_name_char(c):
+   if (c >= 97) & (c <= 122):
+      return 1
+   if (c >= 65) & (c <= 90):
+      return 1
+   if (c >= 48) & (c <= 57):
+      return 1
+   if c == 95:
+      return 1
+   return c == 45
+
+fun add_token(st, kind, value):
+   n = load64(st + 184)
+   if n >= 510:
+      bad(st, "line has too many words")
+   store64(load64(st + 192) + n * 8, kind)
+   store64(load64(st + 200) + n * 8, value)
+   store64(st + 184, n + 1)
+   return 0
+
+# the two bytes at p, the second 0 at the end of the line
+fun next_byte(p, i, len):
+   if i + 1 < len:
+      return load8(p + i + 1)
+   return 0
+
+fun quoted(st, p, len, i):
+   q = load8(p + i)
+   out = sb_new(st)
+   i = i + 1
+   cyc i < len:
+      c = load8(p + i)
+      if c == 36:
+         i = i + expand_at(st, p + i, len - i, out, 0, 0)
+      else:
+         if c == 92:
+            if i + 1 < len:
+               sb_char(st, out, load8(p + i + 1))
+            i = i + 2
+         else:
+            if c == q:
+               add_token(st, 2, sb_done(out))
+               return i + 1
+            sb_char(st, out, c)
+            i = i + 1
+   bad(st, "a quoted text is not closed")
+   return len
+
+fun word(st, p, len, i):
+   out = sb_new(st)
+   more = 1
+   cyc more == 1:
+      more = 0
+      if i < len:
+         c = load8(p + i)
+         if c == 36:
+            i = i + expand_at(st, p + i, len - i, out, 0, 0)
+            more = 1
+         else:
+            if is_name_char(c) != 0:
+               sb_char(st, out, c)
+               i = i + 1
+               more = 1
+   if load8(sb_done(out)) != 0:
+      add_token(st, 1, sb_done(out))
+   return i
+
+# splits a line; an assignment is carried out here and leaves no tokens
+fun tokenize(st, p, len):
+   store64(st + 184, 0)
+   store64(st + 208, 0)
+   i = 0
+   cyc i < len:
+      c = load8(p + i)
+      if (c == 32) | (c == 9) | (c == 13):
+         i = i + 1
+      else:
+         d = next_byte(p, i, len)
+         if c == 35:
+            i = len
+         else:
+            if (c == 34) | (c == 39):
+               i = quoted(st, p, len, i)
+            else:
+               if (is_name_char(c) != 0) | (c == 36):
+                  i = word(st, p, len, i)
+               else:
+                  op = 0
+                  if (load64(st + 184) == 1) & (load64(load64(st + 192)) == 1):
+                     if c == 61:
+                        op = 61
+                     if (c == 58) & (d == 61):
+                        op = 58
+                     if (c == 43) & (d == 61):
+                        op = 43
+                  if op != 0:
+                     i = i + 1
+                     if op != 61:
+                        i = i + 1
+                     cyc (i < len) & ((load8(p + i) == 32) | (load8(p + i) == 9)):
+                        i = i + 1
+                     set_var(st, load64(load64(st + 200)), dup_n(st, p + i, len - i), op)
+                     store64(st + 184, 0)
+                     return 0
+                  i = i + operator(st, c, d)
+   return 0
+
+fun operator(st, c, d):
+   if (c == 124) & (d == 124):
+      add_token(st, 13, "")
+      return 2
+   if (c == 38) & (d == 38):
+      add_token(st, 12, "")
+      return 2
+   if c == 33:
+      if d == 61:
+         add_token(st, 4, "")
+         return 2
+      add_token(st, 9, "")
+      return 1
+   if c == 60:
+      if d == 61:
+         add_token(st, 6, "")
+         return 2
+      add_token(st, 5, "")
+      return 1
+   if c == 62:
+      if d == 61:
+         add_token(st, 8, "")
+         return 2
+      add_token(st, 7, "")
+      return 1
+   if c == 61:
+      add_token(st, 3, "")
+      return 1
+   if c == 40:
+      add_token(st, 10, "")
+      return 1
+   if c == 41:
+      add_token(st, 11, "")
+      return 1
+   return 1
+
+fun peek_kind(st):
+   i = load64(st + 208)
+   if i >= load64(st + 184):
+      return 0
+   return load64(load64(st + 192) + i * 8)
+
+fun peek_text(st):
+   i = load64(st + 208)
+   if i >= load64(st + 184):
+      return ""
+   return load64(load64(st + 200) + i * 8)
+
+fun take(st):
+   s = peek_text(st)
+   store64(st + 208, load64(st + 208) + 1)
+   return s
+
+fun at_word(st, w):
+   if peek_kind(st) != 1:
+      return 0
+   return same(peek_text(st), w)
+
+# ---------------------------------------------------------------- symbols
+fun hash(name):
+   h = 2166136261
+   i = 0
+   cyc load8(name + i) != 0:
+      h = ((h ^ load8(name + i)) * 16777619) & 4294967295
+      i = i + 1
+   return h & 65535
+
+fun new_symbol(st, name, flags):
+   s = alloc(st, 176)
+   store64(s, name)
+   store64(s + 16, flags)
+   store64(s + 32, "")
+   store64(s + 48, "")
+   if load64(st + 32) != 0:
+      store64(load64(st + 32) + 152, s)
+   else:
+      store64(st + 24, s)
+   store64(st + 32, s)
+   return s
+
+# 0 when there is no such symbol
+fun find_symbol(st, name, flags):
+   s = load64(load64(st + 16) + hash(name) * 8)
+   cyc s != 0:
+      if same(load64(s), name) != 0:
+         if (load64(s + 16) & 1) == flags:
+            return s
+      s = load64(s + 144)
+   return 0
+
+# quoted names are constants (flags 1) and apart from the config symbols
+fun lookup(st, name, flags):
+   if load8(name) != 0:
+      if load8(name + 1) == 0:
+         c = load8(name)
+         if c == 121:
+            return load64(st + 56)
+         if c == 109:
+            return load64(st + 48)
+         if c == 110:
+            return load64(st + 40)
+   s = find_symbol(st, name, flags)
+   if s != 0:
+      return s
+   s = new_symbol(st, dup(st, name), flags)
+   slot = load64(st + 16) + hash(name) * 8
+   store64(s + 144, load64(slot))
+   store64(slot, s)
+   return s
+
+# ---------------------------------------------------------------- expressions
+fun ex(st, kind, a, b):
+   e = alloc(st, 24)
+   store64(e, kind)
+   store64(e + 8, a)
+   store64(e + 16, b)
+   return e
+
+fun ex_sym(st, s):
+   return ex(st, 1, s, 0)
+
+# as in Kconfig, a missing side leaves the other
+fun ex_and(st, a, b):
+   if a == 0:
+      return b
+   if b == 0:
+      return a
+   return ex(st, 3, a, b)
+
+fun ex_or(st, a, b):
+   if a == 0:
+      return b
+   if b == 0:
+      return a
+   return ex(st, 4, a, b)
+
+fun symbol_operand(st):
+   k = peek_kind(st)
+   if k == 1:
+      return lookup(st, take(st), 0)
+   if k == 2:
+      return lookup(st, take(st), 1)
+   bad(st, "a symbol was expected")
+   return 0
+
+fun parse_unary(st):
+   k = peek_kind(st)
+   if k == 9:
+      take(st)
+      return ex(st, 2, parse_unary(st), 0)
+   if k == 10:
+      take(st)
+      e = parse_expr(st)
+      if peek_kind(st) != 11:
+         bad(st, ") was expected")
+      take(st)
+      return e
+   left = symbol_operand(st)
+   k = peek_kind(st)
+   if (k >= 3) & (k <= 8):
+      take(st)
+      return ex(st, k + 2, left, symbol_operand(st))
+   return ex_sym(st, left)
+
+fun parse_and(st):
+   e = parse_unary(st)
+   cyc peek_kind(st) == 12:
+      take(st)
+      e = ex(st, 3, e, parse_unary(st))
+   return e
+
+fun parse_expr(st):
+   e = parse_and(st)
+   cyc peek_kind(st) == 13:
+      take(st)
+      e = ex(st, 4, e, parse_and(st))
+   return e
+
+# "if <expr>" at the end of a line, or 0
+fun parse_if(st):
+   if at_word(st, "if") != 0:
+      take(st)
+      return parse_expr(st)
+   return 0
+
+fun end_line(st):
+   if load64(st + 208) < load64(st + 184):
+      bad(st, "unexpected words at the end of the line")
+   return 0
+
+# ---------------------------------------------------------------- menus
+fun add_entry(st, sym, kind):
+   m = alloc(st, 96)
+   store64(m, kind)
+   store64(m + 8, sym)
+   up = load64(st + 72)
+   store64(m + 16, up)
+   if load64(up + 72) != 0:
+      store64(load64(up + 72) + 24, m)
+   else:
+      store64(up + 32, m)
+   store64(up + 72, m)
+   if sym != 0:
+      if load64(sym + 136) != 0:
+         store64(load64(sym + 136) + 64, m)
+      else:
+         store64(sym + 128, m)
+      store64(sym + 136, m)
+   store64(st + 80, m)
+   return m
+
+fun add_prop(st, kind, expr, cond):
+   m = load64(st + 80)
+   p = alloc(st, 56)
+   store64(p, kind)
+   store64(p + 8, m)
+   store64(p + 16, expr)
+   store64(p + 24, cond)
+   store64(p + 40, "")
+   s = load64(m + 8)
+   if s != 0:
+      if load64(s + 120) != 0:
+         store64(load64(s + 120) + 48, p)
+      else:
+         store64(s + 112, p)
+      store64(s + 120, p)
+   return p
+
+# from a "prompt" or a type line (own 1), or a menu or comment title (own 0)
+fun add_prompt(st, text, cond, own):
+   p = add_prop(st, 1, 0, cond)
+   cyc (load8(text) == 32) | (load8(text) == 9):
+      text = text + 1
+   m = load64(st + 80)
+   if own == 1:
+      up = load64(m + 16)
+      cyc up != 0:
+         if load64(up + 48) != 0:
+            store64(p + 24, ex_and(st, load64(p + 24), load64(up + 48)))
+         up = load64(up + 16)
+   store64(m + 56, p)
+   store64(p + 40, text)
+   return p
+
+fun set_type(st, t):
+   s = load64(load64(st + 80) + 8)
+   if s == 0:
+      bad(st, "a type without a symbol")
+   if load64(s + 8) == 0:
+      store64(s + 8, t)
+   return 0
+
+fun open_menu(st):
+   m = load64(st + 160)
+   if m != 0:
+      store64(st + 72, m)
+      store64(st + 160, 0)
+   return 0
+
+fun close_menu(st, kind):
+   open_menu(st)
+   m = load64(st + 72)
+   if load64(m) != kind:
+      bad(st, "this end does not match the open block")
+   store64(st + 72, load64(m + 16))
+   if kind == 3:
+      store64(st + 88, 0)
+   return 0
+
+fun type_word(st):
+   if at_word(st, "bool") != 0:
+      return 1
+   if at_word(st, "tristate") != 0:
+      return 2
+   if at_word(st, "int") != 0:
+      return 3
+   if at_word(st, "hex") != 0:
+      return 4
+   if at_word(st, "string") != 0:
+      return 5
+   return 0
+
+fun member(st, choice, s):
+   if load64(s + 168) != 0:
+      return 0
+   store64(s + 168, 1)
+   if load64(choice + 88) != 0:
+      store64(load64(choice + 88) + 160, s)
+   else:
+      store64(choice + 80, s)
+   store64(choice + 88, s)
+   return 0
+
+# options of a config, choice, menu or comment; 0 when the line is not one
+fun option_line(st):
+   m = load64(st + 80)
+   if at_word(st, "depends") != 0:
+      take(st)
+      if at_word(st, "on") == 0:
+         bad(st, "depends on was expected")
+      take(st)
+      e = parse_expr(st)
+      store64(m + 40, ex_and(st, load64(m + 40), e))
+      end_line(st)
+      return 1
+   if at_word(st, "help") != 0:
+      return 1
+   if at_word(st, "visible") != 0:
+      take(st)
+      e = parse_if(st)
+      store64(m + 48, ex_and(st, load64(m + 48), e))
+      end_line(st)
+      return 1
+   t = type_word(st)
+   if t != 0:
+      take(st)
+      set_type(st, t)
+      if peek_kind(st) == 2:
+         text = take(st)
+         add_prompt(st, text, parse_if(st), 1)
+      end_line(st)
+      return 1
+   if at_word(st, "prompt") != 0:
+      take(st)
+      if peek_kind(st) != 2:
+         bad(st, "a quoted prompt was expected")
+      text = take(st)
+      add_prompt(st, text, parse_if(st), 1)
+      end_line(st)
+      return 1
+   t = 0 - 1
+   if at_word(st, "default") != 0:
+      t = 0
+   if at_word(st, "def_bool") != 0:
+      t = 1
+   if at_word(st, "def_tristate") != 0:
+      t = 2
+   if t >= 0:
+      take(st)
+      e = parse_expr(st)
+      add_prop(st, 4, e, parse_if(st))
+      if t > 0:
+         set_type(st, t)
+      end_line(st)
+      return 1
+   t = 0
+   if at_word(st, "select") != 0:
+      t = 5
+   if at_word(st, "imply") != 0:
+      t = 6
+   if t != 0:
+      take(st)
+      if peek_kind(st) != 1:
+         bad(st, "a symbol was expected")
+      s = lookup(st, take(st), 0)
+      add_prop(st, t, ex_sym(st, s), parse_if(st))
+      end_line(st)
+      return 1
+   if at_word(st, "range") != 0:
+      take(st)
+      low = symbol_operand(st)
+      high = symbol_operand(st)
+      add_prop(st, 7, ex(st, 11, low, high), parse_if(st))
+      end_line(st)
+      return 1
+   if at_word(st, "modules") != 0:
+      store64(st + 96, load64(m + 8))
+      return 1
+   if at_word(st, "transitional") != 0:
+      s = load64(m + 8)
+      store64(s + 16, load64(s + 16) | 32)
+      return 1
+   return 0
+
+fun quoted_argument(st):
+   if peek_kind(st) != 2:
+      bad(st, "a quoted text was expected")
+   return take(st)
+
+# one manifest line that produced tokens
+fun statement(st):
+   if peek_kind(st) != 1:
+      bad(st, "not a Kconfig statement")
+   if option_line(st) != 0:
+      return 0
+   open_menu(st)
+   if (at_word(st, "config") != 0) | (at_word(st, "menuconfig") != 0):
+      is_menu = at_word(st, "menuconfig")
+      take(st)
+      if peek_kind(st) != 1:
+         bad(st, "a symbol name was expected")
+      s = lookup(st, take(st), 0)
+      kind = 1
+      if is_menu != 0:
+         kind = 2
+      add_entry(st, s, kind)
+      choice = load64(st + 88)
+      if choice != 0:
+         member(st, choice, s)
+      return 0
+   if at_word(st, "choice") != 0:
+      take(st)
+      s = new_symbol(st, 0, 64)
+      store64(s + 8, 1)
+      m = add_entry(st, s, 3)
+      store64(st + 88, m)
+      store64(st + 160, m)
+      return 0
+   if at_word(st, "endchoice") != 0:
+      close_menu(st, 3)
+      return 0
+   if at_word(st, "endmenu") != 0:
+      close_menu(st, 2)
+      return 0
+   if at_word(st, "endif") != 0:
+      close_menu(st, 5)
+      return 0
+   if at_word(st, "if") != 0:
+      take(st)
+      e = parse_expr(st)
+      m = add_entry(st, 0, 5)
+      store64(m + 40, e)
+      store64(st + 72, m)
+      end_line(st)
+      return 0
+   if at_word(st, "menu") != 0:
+      take(st)
+      text = quoted_argument(st)
+      m = add_entry(st, 0, 2)
+      add_prompt(st, text, 0, 0)
+      store64(st + 160, m)
+      return 0
+   if at_word(st, "comment") != 0:
+      take(st)
+      text = quoted_argument(st)
+      add_entry(st, 0, 4)
+      add_prompt(st, text, 0, 0)
+      return 0
+   if at_word(st, "mainmenu") != 0:
+      take(st)
+      store64(st + 224, quoted_argument(st))
+      return 0
+   if at_word(st, "source") != 0:
+      take(st)
+      load_manifest(st, quoted_argument(st))
+      return 0
+   bad(st, "unknown statement")
+   return 0
+
+fun load_manifest(st, name):
+   depth = load64(st + 168)
+   if depth >= 40:
+      bad(st, "files are sourced too deeply")
+   store64(st + 168, depth + 1)
+   path = sb_new(st)
+   sb_text(st, path, load64(st + 120))
+   sb_char(st, path, 47)
+   sb_text(st, path, name)
+   sb_text(st, path, ".kmf")
+   text = read_file(st, sb_done(path), 4194304)
+   if text == 0:
+      die2("no manifest for", name)
+   old_name = load64(st + 144)
+   old_line = load64(st + 152)
+   store64(st + 144, dup(st, name))
+   i = 0
+   cyc load8(text + i) != 0:
+      number = 0
+      cyc (load8(text + i) >= 48) & (load8(text + i) <= 57):
+         number = number * 10 + load8(text + i) - 48
+         i = i + 1
+      if load8(text + i) == 32:
+         i = i + 1
+      store64(st + 152, number)
+      len = 0
+      cyc (load8(text + i + len) != 0) & (load8(text + i + len) != 10):
+         len = len + 1
+      tokenize(st, text + i, len)
+      if load64(st + 184) > 0:
+         statement(st)
+      i = i + len
+      if load8(text + i) == 10:
+         i = i + 1
+   open_menu(st)
+   syscall(215, text, 4194304)
+   store64(st + 144, old_name)
+   store64(st + 152, old_line)
+   store64(st + 168, depth)
+   return 0
+
+# ---------------------------------------------------------------- finishing
+# "m" in a condition means "m and MODULES"
+fun rewrite_m(st, e):
+   if e == 0:
+      return 0
+   k = load64(e)
+   if k == 2:
+      return ex(st, 2, rewrite_m(st, load64(e + 8)), 0)
+   if (k == 3) | (k == 4):
+      return ex(st, k, rewrite_m(st, load64(e + 8)), rewrite_m(st, load64(e + 16)))
+   if k == 1:
+      if load64(e + 8) == load64(st + 48):
+         mods = load64(st + 96)
+         if mods != 0:
+            return ex_and(st, e, ex_sym(st, mods))
+   return e
+
+fun finish_prop(st, m, p):
+   cond = ex_and(st, load64(m + 40), rewrite_m(st, load64(p + 24)))
+   store64(p + 24, cond)
+   kind = load64(p)
+   if (kind == 5) | (kind == 6):
+      target = load64(load64(p + 16) + 8)
+      slot = 80
+      if kind == 6:
+         slot = 96
+      both = ex_and(st, ex_sym(st, load64(m + 8)), cond)
+      store64(target + slot, ex_or(st, load64(target + slot), both))
+   return 0
+
+fun finalize(st, parent, inside_choice):
+   sym = load64(parent + 8)
+   if load64(parent + 32) != 0:
+      m = load64(parent + 32)
+      cyc m != 0:
+         store64(m + 40, ex_and(st, load64(parent + 40), rewrite_m(st, load64(m + 40))))
+         s = load64(m + 8)
+         if s != 0:
+            p = load64(s + 112)
+            cyc p != 0:
+               if load64(p + 8) == m:
+                  finish_prop(st, m, p)
+               p = load64(p + 48)
+         else:
+            p = load64(m + 56)
+            if p != 0:
+               finish_prop(st, m, p)
+         m = load64(m + 24)
+      choice = 0
+      if sym != 0:
+         choice = (load64(sym + 16) & 64) != 0
+      m = load64(parent + 32)
+      cyc m != 0:
+         finalize(st, m, choice)
+         m = load64(m + 24)
+   else:
+      if (inside_choice == 0) & (sym != 0):
+         store64(sym + 64, ex_or(st, load64(sym + 64), load64(parent + 40)))
+   return 0
+
+# ---------------------------------------------------------------- values
+fun min(a, b):
+   if a < b:
+      return a
+   return b
+
+fun max(a, b):
+   if a > b:
+      return a
+   return b
+
+# n, m, y
+fun tri_text(v):
+   if v == 2:
+      return "y"
+   if v == 1:
+      return "m"
+   return "n"
+
+fun string_value(s):
+   t = load64(s + 8)
+   if (t == 1) | (t == 2):
+      return tri_text(load64(s + 24))
+   return load64(s + 32)
+
+# tristate becomes bool while modules are off
+fun real_type(st, s):
+   t = load64(s + 8)
+   if (t == 2) & (load64(st + 104) == 0):
+      return 1
+   return t
+
+fun digit_of(c, base):
+   d = 99
+   if (c >= 48) & (c <= 57):
+      d = c - 48
+   if (c >= 97) & (c <= 102):
+      d = c - 87
+   if (c >= 65) & (c <= 70):
+      d = c - 55
+   if d >= base:
+      return 0 - 1
+   return d
+
+# parses a whole number; store64(ok) is 1 when all of s was used
+fun to_number(s, base, ok):
+   store64(ok, 0)
+   neg = 0
+   if load8(s) == 45:
+      neg = 1
+      s = s + 1
+   if load8(s) == 43:
+      s = s + 1
+   if load8(s) == 48:
+      c = load8(s + 1)
+      if (c == 120) | (c == 88):
+         if (base == 16) | (base == 0):
+            base = 16
+            s = s + 2
+      else:
+         if base == 0:
+            base = 8
+   if base == 0:
+      base = 10
+   v = 0
+   n = 0
+   cyc digit_of(load8(s), base) >= 0:
+      v = v * base + digit_of(load8(s), base)
+      s = s + 1
+      n = n + 1
+   if (n > 0) & (load8(s) == 0):
+      store64(ok, 1)
+   if neg != 0:
+      return 0 - v
+   return v
+
+# for comparisons: stores whether s is a number of the symbol's kind
+fun compare_number(s, type, ok):
+   if (type == 1) | (type == 2):
+      store64(ok, 1)
+      if same(s, "n") != 0:
+         return 0
+      if same(s, "m") != 0:
+         return 1
+      if same(s, "y") != 0:
+         return 2
+      return 0 - 1
+   base = 0
+   if type == 3:
+      base = 10
+   if type == 4:
+      base = 16
+   return to_number(s, base, ok)
+
+fun compare_text(a, b):
+   i = 0
+   cyc (load8(a + i) == load8(b + i)) & (load8(a + i) != 0):
+      i = i + 1
+   return load8(a + i) - load8(b + i)
+
+fun eval(st, e):
+   if e == 0:
+      return 2
+   k = load64(e)
+   if k == 1:
+      s = load64(e + 8)
+      calc(st, s)
+      return load64(s + 24)
+   if k == 2:
+      return 2 - eval(st, load64(e + 8))
+   if k == 3:
+      a = eval(st, load64(e + 8))
+      return min(a, eval(st, load64(e + 16)))
+   if k == 4:
+      a = eval(st, load64(e + 8))
+      return max(a, eval(st, load64(e + 16)))
+   left = load64(e + 8)
+   right = load64(e + 16)
+   calc(st, left)
+   calc(st, right)
+   x = string_value(left)
+   y = string_value(right)
+   r = 0
+   text = 1
+   if (load64(left + 8) != 5) | (load64(right + 8) != 5):
+      oka = alloc(st, 16)
+      okb = alloc(st, 16)
+      a = compare_number(x, load64(left + 8), oka)
+      b = compare_number(y, load64(right + 8), okb)
+      if (load64(oka) != 0) & (load64(okb) != 0):
+         text = 0
+         r = (a > b) - (a < b)
+   if text == 1:
+      r = compare_text(x, y)
+   holds = 0
+   if k == 5:
+      holds = r == 0
+   if k == 6:
+      holds = r != 0
+   if k == 7:
+      holds = r < 0
+   if k == 8:
+      holds = r <= 0
+   if k == 9:
+      holds = r > 0
+   if k == 10:
+      holds = r >= 0
+   return holds * 2
+
+fun has_value(s):
+   return (load64(s + 16) & 16) != 0
+
+fun set_flag(s, f):
+   store64(s + 16, load64(s + 16) | f)
+   return 0
+
+fun clear_flag(s, f):
+   store64(s + 16, load64(s + 16) - (load64(s + 16) & f))
+   return 0
+
+fun to_bool(st, s, v):
+   if (v == 1) & (real_type(st, s) == 1):
+      return 2
+   return v
+
+fun visibility(st, s):
+   if (load64(s + 16) & 32) != 0:
+      store64(s + 56, 2)
+      return 0
+   v = 0
+   p = load64(s + 112)
+   cyc p != 0:
+      if load64(p) == 1:
+         v = max(v, eval(st, load64(p + 24)))
+      p = load64(p + 48)
+   if v == 1:
+      if (load64(s + 8) != 2) | (load64(st + 104) == 0):
+         v = 2
+   store64(s + 56, v)
+   if load64(s + 168) != 0:
+      return 0
+   v = 2
+   if load64(s + 64) != 0:
+      v = eval(st, load64(s + 64))
+   store64(s + 72, to_bool(st, s, v))
+   v = 0
+   if load64(s + 80) != 0:
+      v = eval(st, load64(s + 80))
+   store64(s + 88, to_bool(st, s, v))
+   v = 0
+   if load64(s + 96) != 0:
+      v = eval(st, load64(s + 96))
+   store64(s + 104, to_bool(st, s, v))
+   return 0
+
+fun default_prop(st, s):
+   p = load64(s + 112)
+   cyc p != 0:
+      if load64(p) == 4:
+         if eval(st, load64(p + 24)) != 0:
+            return p
+      p = load64(p + 48)
+   return 0
+
+# the symbol a default names, or 0
+fun prop_symbol(p):
+   e = load64(p + 16)
+   if load64(e) == 1:
+      return load64(e + 8)
+   return 0
+
+# the choice block a symbol's prompt sits in, or 0
+fun choice_menu(s):
+   m = load64(s + 128)
+   found = 0
+   cyc (m != 0) & (found == 0):
+      if load64(m + 56) != 0:
+         found = m
+      m = load64(m + 64)
+   if found == 0:
+      return 0
+   up = load64(found + 16)
+   cyc up != 0:
+      c = load64(up + 8)
+      if c != 0:
+         if (load64(c + 16) & 64) != 0:
+            return up
+         return 0
+      up = load64(up + 16)
+   return 0
+
+# the next entry below top, depth first, or 0
+fun next_below(m, top):
+   if load64(m + 32) != 0:
+      return load64(m + 32)
+   cyc m != top:
+      if load64(m + 24) != 0:
+         return load64(m + 24)
+      m = load64(m + 16)
+   return 0
+
+fun choice_default(st, choice):
+   c = load64(choice + 8)
+   p = load64(c + 112)
+   cyc p != 0:
+      if load64(p) == 4:
+         if eval(st, load64(p + 24)) != 0:
+            d = prop_symbol(p)
+            if d != 0:
+               if load64(d + 56) != 0:
+                  return d
+      p = load64(p + 48)
+   m = next_below(choice, choice)
+   cyc m != 0:
+      s = load64(m + 8)
+      if s != 0:
+         if load64(s + 56) != 0:
+            return s
+      m = next_below(m, choice)
+   return 0
+
+fun calc_choice(st, choice):
+   res = 0
+   s = load64(choice + 80)
+   cyc s != 0:
+      visibility(st, s)
+      if res == 0:
+         if load64(s + 56) != 0:
+            if (has_value(s) != 0) & (load64(s + 40) == 2):
+               res = s
+      s = load64(s + 160)
+   if res == 0:
+      res = choice_default(st, choice)
+      if res != 0:
+         if (has_value(res) != 0) & (load64(res + 40) == 0):
+            res = 0
+   if res == 0:
+      m = next_below(choice, choice)
+      cyc (m != 0) & (res == 0):
+         s = load64(m + 8)
+         if s != 0:
+            if (load64(s + 56) != 0) & (has_value(s) == 0):
+               res = s
+         m = next_below(m, choice)
+   if res == 0:
+      # the last visible member
+      s = load64(choice + 80)
+      cyc s != 0:
+         if load64(s + 56) != 0:
+            res = s
+         s = load64(s + 160)
+   m = next_below(choice, choice)
+   cyc m != 0:
+      s = load64(m + 8)
+      if s != 0:
+         if load64(s + 56) != 0:
+            v = 0
+            if s == res:
+               v = 2
+            store64(s + 24, v)
+            set_flag(s, 6)
+      m = next_below(m, choice)
+   return 0
+
+fun range_prop(st, s):
+   p = load64(s + 112)
+   cyc p != 0:
+      if load64(p) == 7:
+         if eval(st, load64(p + 24)) != 0:
+            return p
+      p = load64(p + 48)
+   return 0
+
+fun check_range(st, s):
+   t = load64(s + 8)
+   if (t != 3) & (t != 4):
+      return 0
+   p = range_prop(st, s)
+   if p == 0:
+      return 0
+   base = 10
+   if t == 4:
+      base = 16
+   ok = alloc(st, 16)
+   v = to_number(load64(s + 32), base, ok)
+   low = load64(load64(p + 16) + 8)
+   calc(st, low)
+   if v >= to_number(load64(low + 32), base, ok):
+      high = load64(load64(p + 16) + 16)
+      calc(st, high)
+      if v <= to_number(load64(high + 32), base, ok):
+         return 0
+      low = high
+   store64(s + 32, load64(low + 32))
+   return 0
+
+fun calc(st, s):
+   if (load64(s + 16) & 2) != 0:
+      return 0
+   set_flag(s, 2)
+   t = load64(s + 8)
+   if t == 0:
+      store64(s + 32, load64(s))
+      if load64(s) == 0:
+         store64(s + 32, "")
+      store64(s + 24, 0)
+      return 0
+   text = "n"
+   if t == 3:
+      text = "0"
+   if t == 4:
+      text = "0x0"
+   if t == 5:
+      text = ""
+   clear_flag(s, 4)
+   visibility(st, s)
+   if load64(s + 56) != 0:
+      set_flag(s, 4)
+   store64(s + 24, 0)
+   store64(s + 32, text)
+   tri = 0
+   prop = 0
+   if (t == 1) | (t == 2):
+      cm = choice_menu(s)
+      if cm != 0:
+         calc_choice(st, cm)
+         tri = load64(s + 24)
+      else:
+         given = 0
+         if load64(s + 56) != 0:
+            if has_value(s) != 0:
+               tri = min(load64(s + 40), load64(s + 56))
+               given = 1
+         if given == 0:
+            if load64(s + 88) != 0:
+               set_flag(s, 4)
+            if (load64(s + 16) & 64) == 0:
+               prop = default_prop(st, s)
+               if prop != 0:
+                  a = eval(st, load64(prop + 16))
+                  tri = min(a, eval(st, load64(prop + 24)))
+                  if tri != 0:
+                     set_flag(s, 4)
+               if load64(s + 104) != 0:
+                  set_flag(s, 4)
+                  tri = min(max(tri, load64(s + 104)), load64(s + 72))
+         if load64(s + 72) < load64(s + 88):
+            if load64(s) != 0:
+               eput("proar_pkconfig: warning: unmet direct dependencies for ")
+               eput(load64(s))
+               eput("\n")
+         tri = max(tri, load64(s + 88))
+      tri = to_bool(st, s, tri)
+   else:
+      done = 0
+      if load64(s + 56) != 0:
+         if has_value(s) != 0:
+            text = load64(s + 48)
+            done = 1
+      if done == 0:
+         prop = default_prop(st, s)
+         if prop != 0:
+            d = prop_symbol(prop)
+            if d != 0:
+               set_flag(s, 4)
+               calc(st, d)
+               text = load64(d + 32)
+   # a value taken from a renamed symbol the user set counts as the user's
+   if prop != 0:
+      if has_value(s) == 0:
+         d = prop_symbol(prop)
+         if d != 0:
+            if ((load64(d + 16) & 32) != 0) & (has_value(d) != 0):
+               store64(s + 40, tri)
+               store64(s + 48, text)
+               set_flag(s, 16)
+   store64(s + 24, tri)
+   store64(s + 32, text)
+   check_range(st, s)
+   if s == load64(st + 96):
+      store64(st + 104, load64(s + 24))
+   if (load64(s + 16) & (64 | 32)) != 0:
+      clear_flag(s, 4)
+   return 0
+
+# ---------------------------------------------------------------- defconfig
+fun move_first(st, choice, s):
+   first = load64(choice + 80)
+   if first == s:
+      return 0
+   prev = first
+   cyc prev != 0:
+      if load64(prev + 160) == s:
+         store64(prev + 160, load64(s + 160))
+         if load64(choice + 88) == s:
+            store64(choice + 88, prev)
+         store64(s + 160, first)
+         store64(choice + 80, s)
+         return 0
+      prev = load64(prev + 160)
+   return 0
+
+# a number as Kconfig accepts it for int and hex
+fun valid_number(p, t):
+   if t == 3:
+      if load8(p) == 45:
+         p = p + 1
+      if load8(p) == 48:
+         return load8(p + 1) == 0
+      if digit_of(load8(p), 10) < 0:
+         return 0
+      cyc digit_of(load8(p), 10) >= 0:
+         p = p + 1
+      return load8(p) == 0
+   if load8(p) == 48:
+      if (load8(p + 1) == 120) | (load8(p + 1) == 88):
+         p = p + 2
+   if digit_of(load8(p), 16) < 0:
+      return 0
+   cyc digit_of(load8(p), 16) >= 0:
+      p = p + 1
+   return load8(p) == 0
+
+fun set_user(st, s, value):
+   t = load64(s + 8)
+   c = load8(value)
+   if (t == 1) | (t == 2):
+      v = 0 - 1
+      if c == 110:
+         v = 0
+      if c == 121:
+         v = 2
+      if (c == 109) & (t == 2):
+         v = 1
+      if v < 0:
+         return 0
+      store64(s + 40, v)
+      set_flag(s, 16)
+      return 1
+   if t == 5:
+      if c != 34:
+         return 0
+      out = sb_new(st)
+      i = 1
+      cyc load8(value + i) != 0:
+         d = load8(value + i)
+         if d == 34:
+            store64(s + 48, sb_done(out))
+            set_flag(s, 16)
+            return 1
+         if d == 92:
+            i = i + 1
+            d = load8(value + i)
+         if d != 0:
+            sb_char(st, out, d)
+            i = i + 1
+      return 0
+   if (t == 3) | (t == 4):
+      if valid_number(value, t) == 0:
+         return 0
+      store64(s + 48, dup(st, value))
+      set_flag(s, 16)
+      return 1
+   return 0
+
+fun one_setting(st, name, value):
+   s = find_symbol(st, name, 0)
+   if s == 0:
+      return 0
+   if set_user(st, s, value) != 0:
+      cm = choice_menu(s)
+      if cm != 0:
+         move_first(st, cm, s)
+   return 0
+
+fun starts(p, w):
+   i = 0
+   cyc load8(w + i) != 0:
+      if load8(p + i) != load8(w + i):
+         return 0
+      i = i + 1
+   return 1
+
+fun read_defconfig(st, path):
+   text = read_file(st, path, 4194304)
+   if text == 0:
+      die2("cannot open", path)
+   i = 0
+   cyc load8(text + i) != 0:
+      len = 0
+      cyc (load8(text + i + len) != 0) & (load8(text + i + len) != 10):
+         len = len + 1
+      line = dup_n(st, text + i, len)
+      i = i + len
+      if load8(text + i) == 10:
+         i = i + 1
+      cyc (len > 0) & (load8(line + max(len - 1, 0)) <= 32):
+         len = len - 1
+         store8(line + len, 0)
+      if starts(line, "# CONFIG_") != 0:
+         k = 9
+         cyc (load8(line + k) != 0) & (load8(line + k) != 32):
+            k = k + 1
+         if load8(line + k) == 32:
+            if same(line + k, " is not set") != 0:
+               store8(line + k, 0)
+               one_setting(st, line + 9, "n")
+      if starts(line, "CONFIG_") != 0:
+         k = 7
+         cyc (load8(line + k) != 0) & (load8(line + k) != 61):
+            k = k + 1
+         if load8(line + k) == 61:
+            store8(line + k, 0)
+            one_setting(st, line + 7, line + k + 1)
+   syscall(215, text, 4194304)
+   return 0
+
+# ---------------------------------------------------------------- output
+fun escaped(st, out, v):
+   sb_char(st, out, 34)
+   i = 0
+   cyc load8(v + i) != 0:
+      c = load8(v + i)
+      if (c == 34) | (c == 92):
+         sb_char(st, out, 92)
+      sb_char(st, out, c)
+      i = i + 1
+   sb_char(st, out, 34)
+   return 0
+
+# form 0: .config, form 1: auto.conf
+fun print_symbol(st, out, s, form):
+   t = load64(s + 8)
+   if t == 0:
+      return 0
+   v = string_value(s)
+   if (t == 1) | (t == 2):
+      if load8(v) == 110:
+         if form == 0:
+            sb_text(st, out, "# CONFIG_")
+            sb_text(st, out, load64(s))
+            sb_text(st, out, " is not set\n")
+         return 0
+   sb_text(st, out, "CONFIG_")
+   sb_text(st, out, load64(s))
+   sb_char(st, out, 61)
+   if (t == 5) & (form == 0):
+      escaped(st, out, v)
+   else:
+      sb_text(st, out, v)
+   sb_char(st, out, 10)
+   return 0
+
+# 1 when a menu or comment title is to be shown
+fun title_visible(st, m):
+   p = load64(m + 56)
+   if p == 0:
+      return 0
+   if load64(m + 48) != 0:
+      if eval(st, load64(m + 48)) == 0:
+         return 0
+   return eval(st, load64(p + 24)) != 0
+
+# like conf_write: every menu entry in order
+fun write_config(st, path):
+   out = sb_new(st)
+   sb_text(st, out, "#\n# Automatically generated file; DO NOT EDIT.\n# ")
+   sb_text(st, out, load64(st + 224))
+   sb_text(st, out, "\n#\n")
+   root = load64(st + 64)
+   m = load64(root + 32)
+   newline = 0
+   cyc m != 0:
+      s = load64(m + 8)
+      if s == 0:
+         if title_visible(st, m) != 0:
+            sb_text(st, out, "\n#\n# ")
+            sb_text(st, out, load64(load64(m + 56) + 40))
+            sb_text(st, out, "\n#\n")
+            newline = 0
+      else:
+         if (load64(s + 16) & (64 | 8)) == 0:
+            calc(st, s)
+            if (load64(s + 16) & 4) != 0:
+               if newline != 0:
+                  sb_char(st, out, 10)
+                  newline = 0
+               set_flag(s, 8)
+               print_symbol(st, out, s, 0)
+      if load64(m + 32) != 0:
+         m = load64(m + 32)
+      else:
+         climbing = 1
+         cyc climbing == 1:
+            climbing = 0
+            if (load64(m + 8) == 0) & (m != root):
+               if load64(m) == 2:
+                  if title_visible(st, m) != 0:
+                     sb_text(st, out, "# end of ")
+                     sb_text(st, out, load64(load64(m + 56) + 40))
+                     sb_char(st, out, 10)
+                     newline = 1
+            if load64(m + 24) != 0:
+               m = load64(m + 24)
+            else:
+               m = load64(m + 16)
+               if m != 0:
+                  climbing = 1
+   write_file(path, sb_done(out), load64(out + 8))
+   return 0
+
+fun define(st, out, s, suffix, prefix, value):
+   sb_text(st, out, "#define CONFIG_")
+   sb_text(st, out, load64(s))
+   sb_text(st, out, suffix)
+   sb_char(st, out, 32)
+   sb_text(st, out, prefix)
+   sb_text(st, out, value)
+   sb_char(st, out, 10)
+   return 0
+
+fun hex_prefix(v):
+   if load8(v) == 48:
+      if (load8(v + 1) == 120) | (load8(v + 1) == 88):
+         return ""
+   return "0x"
+
+fun for_header(st, out, s):
+   t = load64(s + 8)
+   v = string_value(s)
+   if (t == 1) | (t == 2):
+      c = load8(v)
+      if c == 110:
+         return 0
+      if c == 109:
+         define(st, out, s, "_MODULE", "", "1")
+      else:
+         define(st, out, s, "", "", "1")
+      return 0
+   if t == 4:
+      define(st, out, s, "", hex_prefix(v), v)
+      return 0
+   if t == 5:
+      q = sb_new(st)
+      escaped(st, q, v)
+      define(st, out, s, "", "", sb_done(q))
+      return 0
+   define(st, out, s, "", "", v)
+   return 0
+
+fun for_rustc(st, out, s):
+   t = load64(s + 8)
+   v = string_value(s)
+   prefix = ""
+   if (t == 1) | (t == 2):
+      if load8(v) == 110:
+         return 0
+      sb_text(st, out, "--cfg=CONFIG_")
+      sb_text(st, out, load64(s))
+      sb_char(st, out, 10)
+   if t == 4:
+      prefix = hex_prefix(v)
+   sb_text(st, out, "--cfg=CONFIG_")
+   sb_text(st, out, load64(s))
+   sb_char(st, out, 61)
+   b = sb_new(st)
+   sb_text(st, b, prefix)
+   sb_text(st, b, v)
+   escaped(st, out, sb_done(b))
+   sb_char(st, out, 10)
+   return 0
+
+# form 1: auto.conf, 2: autoconf.h, 3: rustc_cfg
+fun write_list(st, path, form):
+   out = sb_new(st)
+   if form == 1:
+      sb_text(st, out, "#\n# Automatically generated file; DO NOT EDIT.\n# ")
+      sb_text(st, out, load64(st + 224))
+      sb_text(st, out, "\n#\n")
+   if form == 2:
+      sb_text(st, out, "/*\n * Automatically generated file; DO NOT EDIT.\n * ")
+      sb_text(st, out, load64(st + 224))
+      sb_text(st, out, "\n */\n")
+   s = load64(st + 24)
+   cyc s != 0:
+      if load64(s) != 0:
+         if (load64(s + 16) & 1) == 0:
+            calc(st, s)
+            if ((load64(s + 16) & 4) != 0) & (load64(s + 8) != 0):
+               if form == 1:
+                  print_symbol(st, out, s, 1)
+               if form == 2:
+                  for_header(st, out, s)
+               if form == 3:
+                  for_rustc(st, out, s)
+      s = load64(s + 152)
+   write_file(path, sb_done(out), load64(out + 8))
+   return 0
+
+# ---------------------------------------------------------------- main
+fun constant(st, name, value):
+   s = new_symbol(st, name, 1 | 2)
+   store64(s + 8, 2)
+   store64(s + 24, value)
+   store64(s + 32, name)
+   return s
+
+fun usage():
+   eput("usage: proar_pkconfig MANIFESTDIR --defconfig FILE -o .config\n")
+   eput("       [--autoconf autoconf.h] [--auto-conf auto.conf] [--rustc-cfg rustc_cfg]\n")
+   syscall(94, 2)
+   return 0
+
+fun main_entry():
+   st = map_mem(65536)
+   arena = map_mem(1073741824)
+   store64(st, arena)
+   store64(st + 8, arena + 1073741824)
+   store64(st + 16, map_mem(65536 * 8))
+   store64(st + 192, map_mem(4096))
+   store64(st + 200, map_mem(4096))
+   store64(st + 144, "Kconfig")
+   store64(st + 224, "Kernel Configuration")
+   cmd = map_mem(65536)
+   fd = open_read("/proc/self/cmdline")
+   if fd < 0:
+      die2("cannot read", "the command line")
+   n = syscall(63, fd, cmd, 65535)
+   syscall(57, fd)
+   defconfig = 0
+   output = 0
+   header = 0
+   autoconf = 0
+   rustc = 0
+   i = 0
+   cyc load8(cmd + i) != 0:
+      i = i + 1
+   i = i + 1
+   cyc i < n:
+      a = cmd + i
+      cyc load8(cmd + i) != 0:
+         i = i + 1
+      i = i + 1
+      if load8(a) != 45:
+         if load64(st + 120) != 0:
+            usage()
+         store64(st + 120, a)
+      else:
+         if i >= n:
+            usage()
+         v = cmd + i
+         cyc load8(cmd + i) != 0:
+            i = i + 1
+         i = i + 1
+         known = 0
+         if same(a, "--defconfig") != 0:
+            defconfig = v
+            known = 1
+         if same(a, "-o") != 0:
+            output = v
+            known = 1
+         if same(a, "--autoconf") != 0:
+            header = v
+            known = 1
+         if same(a, "--auto-conf") != 0:
+            autoconf = v
+            known = 1
+         if same(a, "--rustc-cfg") != 0:
+            rustc = v
+            known = 1
+         if known == 0:
+            usage()
+   if (load64(st + 120) == 0) | (defconfig == 0) | (output == 0):
+      usage()
+   read_env(st)
+   store64(st + 40, constant(st, "n", 0))
+   store64(st + 48, constant(st, "m", 1))
+   store64(st + 56, constant(st, "y", 2))
+   root = alloc(st, 96)
+   store64(root, 2)
+   store64(st + 64, root)
+   store64(st + 72, root)
+   store64(st + 80, root)
+   load_manifest(st, "Kconfig")
+   if load64(st + 72) != root:
+      die2("a menu or if block is not closed", "")
+   finalize(st, root, 0)
+   read_defconfig(st, defconfig)
+   mods = load64(st + 96)
+   if mods != 0:
+      calc(st, mods)
+   write_config(st, output)
+   if autoconf != 0:
+      write_list(st, autoconf, 1)
+   if header != 0:
+      write_list(st, header, 2)
+   if rustc != 0:
+      write_list(st, rustc, 3)
+   syscall(94, 0)
+   return 0
+
+main_entry()

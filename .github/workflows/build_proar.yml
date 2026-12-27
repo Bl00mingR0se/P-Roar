@@ -41,7 +41,7 @@ jobs:
           INQ="$PWD/inq_driver"
           chmod +x "$INQ"
           mkdir -p out
-          for tool in inq_imgbuild proar proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_gen_cpucaps proar_gen_sysreg proar_graph proar_hidl proar_iso proar_java proar_jvm proar_kpack proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_secsuite proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack p_loader p_whisper proar_rust2inq proar_cpp2inq proar_bootimg proar_unpack proar_ktc proar_ktgen proar_ktcheck proar_psembly proar_plinker proar_pmanifest; do
+          for tool in inq_imgbuild proar proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_gen_cpucaps proar_gen_sysreg proar_graph proar_hidl proar_iso proar_java proar_jvm proar_kpack proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_secsuite proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack p_loader p_whisper proar_rust2inq proar_cpp2inq proar_bootimg proar_unpack proar_ktc proar_ktgen proar_ktcheck proar_psembly proar_plinker proar_pmanifest proar_pkparse proar_pkconfig; do
             echo "=== Emitting out/${tool}-arm64 ==="
             "$INQ" --emit-arm64 "tools/${tool}.inq" "out/${tool}-arm64"
             test -s "out/${tool}-arm64"
@@ -426,3 +426,84 @@ jobs:
         with:
           name: P-Roar-arm64-cc1
           path: out/cc1/*
+
+  # P Kconfig: our parser and evaluator against the kernel's own scripts/kconfig
+  kconfig-arm64:
+    runs-on: ubuntu-24.04-arm
+    env:
+      # Android common kernel android17-6.18; git checks the content against this id
+      KERNEL_COMMIT: 1afe39edbe66c201d26f23f2e3396583238f6842
+    steps:
+      - name: Checkout P-Roar
+        uses: actions/checkout@v4
+      - name: Get inq v2.0.0-preview
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p sh_work inq-new
+          gh release download v2.0.0-preview -R Bl00mingR0se/Inquisition-language -p 'inq-arm64-*' -p SHA256SUMS.txt -D sh_work
+          cd sh_work
+          echo "$INQ_SUMS  SHA256SUMS.txt" | sha256sum -c
+          diff <(grep "  inq-arm64-" SHA256SUMS.txt | sort -k2) <(sha256sum inq-arm64-* | sort -k2)
+          for k in checker lex parse driver; do cp "inq-arm64-$k" "../inq-new/inq_$k"; done
+          cp inq-arm64-emit ../inq-new/inq_arm64
+          chmod +x ../inq-new/inq_*
+      - name: Build proar_pkparse and proar_pkconfig
+        run: |
+          set -euo pipefail
+          mkdir -p out/pk
+          for t in proar_pkparse proar_pkconfig; do
+            python3 tests/cc1/check_names.py "tools/$t.inq"
+            python3 tests/check_precedence.py "tools/$t.inq"
+            (cd inq-new && cp "../tools/$t.inq" in.inq && rm -f tok.tmp ir.tmp out.elf && ./inq_driver && cp out.elf "../out/pk/$t")
+            chmod +x "out/pk/$t"
+          done
+      - name: Fetch only the kernel's build and Rust files
+        run: |
+          set -euo pipefail
+          git init -q kernel && cd kernel
+          git sparse-checkout init --no-cone
+          printf '%s\n' 'Kconfig*' 'Makefile*' 'Kbuild*' '/scripts/' '/arch/arm64/configs/' '/rust/' '/build.config*' '/drivers/android/' > .git/info/sparse-checkout
+          git remote add origin https://android.googlesource.com/kernel/common
+          if ! git fetch -q --depth 1 --filter=blob:none origin "$KERNEL_COMMIT"; then
+            git remote set-url origin https://github.com/aosp-mirror/kernel_common
+            git fetch -q --depth 1 --filter=blob:none origin "$KERNEL_COMMIT"
+          fi
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$KERNEL_COMMIT"
+      - name: Compare with the kernel's own config tool (gki_defconfig and altered copies)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang lld llvm flex bison rustc
+          cd kernel
+          export srctree=. ARCH=arm64 SRCARCH=arm64 CC=clang LD=ld.lld NM=llvm-nm AR=llvm-ar HOSTCC=clang HOSTCXX=clang++
+          export RUSTC=rustc BINDGEN=bindgen PAHOLE=pahole PAHOLE_VERSION=0 KERNELVERSION=6.18.0
+          export CLANG_FLAGS="--target=aarch64-linux-gnu -fintegrated-as"
+          export CC_VERSION_TEXT="$(clang --version | head -1)" RUSTC_VERSION_TEXT="$(rustc --version)"
+          python3 -I ../tests/kconfig/check_kconfig.py . ../out/pk/proar_pkparse ../out/pk/proar_pkconfig --random 60
+      - name: Repeat with guard pages (reads or writes outside a buffer crash)
+        run: |
+          set -euo pipefail
+          for mode in end start; do
+            mkdir -p "out/pk-$mode"
+            for spec in proar_pkparse: proar_pkconfig:; do
+              t="${spec%:*}"; a="${spec#*:}"
+              python3 tests/guard_pages.py "tools/$t.inq" "out/pk-$mode/$t.guard.inq" "$mode" $a
+              (cd inq-new && cp "../out/pk-$mode/$t.guard.inq" in.inq && rm -f tok.tmp ir.tmp out.elf && ./inq_driver && cp out.elf "../out/pk-$mode/$t")
+              chmod +x "out/pk-$mode/$t"
+            done
+          done
+          cd kernel
+          export srctree=. ARCH=arm64 SRCARCH=arm64 CC=clang LD=ld.lld NM=llvm-nm AR=llvm-ar HOSTCC=clang HOSTCXX=clang++
+          export RUSTC=rustc BINDGEN=bindgen PAHOLE=pahole PAHOLE_VERSION=0 KERNELVERSION=6.18.0
+          export CLANG_FLAGS="--target=aarch64-linux-gnu -fintegrated-as"
+          export CC_VERSION_TEXT="$(clang --version | head -1)" RUSTC_VERSION_TEXT="$(rustc --version)"
+          "../out/pk-end/proar_pkparse" . /tmp/kmf-guard
+          for mode in end start; do
+            "../out/pk-$mode/proar_pkconfig" /tmp/kmf-guard --defconfig arch/arm64/configs/gki_defconfig -o "/tmp/$mode.config" || echo "guard build $mode stopped"
+          done
+          cmp /tmp/end.config /tmp/start.config
+          test "$(wc -l < /tmp/end.config)" -gt 8000

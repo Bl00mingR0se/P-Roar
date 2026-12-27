@@ -94,6 +94,7 @@ Every `P` in these folder names stands for Phoenix.
 | Part | Where | Does |
 | :--- | :--- | :--- |
 | P Manifest Manager | `tools/proar_pmanifest.inq`, `pmanifest/Blueprint/*.bp` | reads one blueprint at a time, writes one Ninja file per module, then `build.ninja` |
+| P Kconfig | `tools/proar_pkparse.inq`, `tools/proar_pkconfig.inq` | kernel Kconfig to manifests, one file at a time, then `.config` from a defconfig (same bytes as the kernel's `conf` for arm64 `gki_defconfig`) |
 | plinker | `tools/proar_plinker.inq`, `plinker/*.ld` | links by a linker script; CI compares it with GNU ld byte for byte |
 | psembly | `tools/proar_psembly.inq`, `psembly/*.s` | floating point routines that `proar_cc1` calls |
 
