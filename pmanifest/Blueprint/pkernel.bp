@@ -1,0 +1,21 @@
+// Copyright 2026 Bl00mingR0se. SPDX-License-Identifier: Apache-2.0
+// The kernel flow. kernel: true refuses any module that could use floating point.
+cc_object {
+    name: "pkernel_start",   // listed first in objs: its code is first in the image
+    srcs: ["examples/pkernel/start.c"],
+    general_regs_only: true,
+}
+
+cc_object {
+    name: "pkernel_main",
+    srcs: ["examples/pkernel/main.c"],
+    general_regs_only: true,
+}
+
+plinker_image {
+    name: "pkernel.elf",
+    script: "plinker/kernel.ld",
+    objs: ["pkernel_start", "pkernel_main"],
+    binary: "pkernel.img",
+    kernel: true,
+}

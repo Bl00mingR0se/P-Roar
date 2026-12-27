@@ -1,0 +1,1277 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
+# proar_plinker: P-Roar's linker-script linker, in pure Inquisition. AArch64 ELF64.
+# It follows the hand-written scripts in plinker/: the script decides where every
+# section goes. It links statically into an ELF executable and, if asked, a flat
+# image (what objcopy -O binary would give). It never guesses: an unknown script
+# word, a section the script does not place, an undefined or twice-defined symbol
+# or an unknown relocation stops the link.
+#
+# usage: proar_plinker -T script.ld -o out.elf [--binary out.bin] file.o ...
+#
+# Script language (a subset of GNU ld scripts, so CI can compare with GNU ld):
+#   ENTRY(symbol)
+#   SECTIONS {
+#     . = address;   . = ALIGN(n);   symbol = .;
+#     name : ALIGN(n) { symbol = .;  . = ALIGN(n);  *(.a .a.*)  KEEP(*(.b)) }
+#     /DISCARD/ : { *(.comment) }
+#   }
+#
+# st slots: 0 arena cur  8 arena end  16 script text  24 script size  32 position
+#   40 line  48 token  56 token length  64 script path  72 objects  80 object count
+#   88 symbol hash  96 symbol count  104 outputs  112 output count  120 dot
+#   128 entry name  136 entry length  144 inside an output section  152 peeked
+#   160 current output
+# object (96 B): 0 path, 8 bytes, 16 size, 24 section headers, 32 section count,
+#   40 symtab, 48 symbol count, 56 strtab, 64 strtab size, 72 per-section table
+#   (24 B each: 0 address, 8 state 0 free 1 placed 2 discarded, 16 output), 80 shstrtab
+# symbol (48 B): 0 name, 8 value, 16 state (1 strong, 2 weak, 3 script, 4 wanted),
+#   24 object, 32 index, 40 output section number
+# output (72 B): 0 name, 8 name length, 16 address, 24 size, 32 type (8 = no bits),
+#   40 flags, 48 file offset, 56 alignment, 64 header name offset
+
+# ---------------------------------------------------------------- basics
+fun slen(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
+
+fun eput(s):
+   syscall(64, 2, s, slen(s))
+   return 0
+
+fun eput_n(s, n):
+   syscall(64, 2, s, n)
+   return 0
+
+fun quit():
+   syscall(94, 1)
+   return 0
+
+fun die(msg):
+   eput("proar_plinker: error: ")
+   eput(msg)
+   eput("\n")
+   quit()
+   return 0
+
+fun die2(msg, a):
+   eput("proar_plinker: error: ")
+   eput(msg)
+   eput(": ")
+   eput(a)
+   eput("\n")
+   quit()
+   return 0
+
+fun die3(msg, a, b):
+   eput("proar_plinker: error: ")
+   eput(msg)
+   eput(": ")
+   eput(a)
+   eput(" in ")
+   eput(b)
+   eput("\n")
+   quit()
+   return 0
+
+fun eput_num(v):
+   # only for line numbers
+   if v >= 10:
+      eput_num(v / 10)
+   digits = "0123456789"
+   syscall(64, 2, digits + v % 10, 1)
+   return 0
+
+fun script_fail(st, msg):
+   eput("proar_plinker: ")
+   eput(load64(st + 64))
+   eput(":")
+   eput_num(load64(st + 40))
+   eput(": error: ")
+   eput(msg)
+   if load64(st + 56) > 0:
+      eput(" (near '")
+      eput_n(load64(st + 48), load64(st + 56))
+      eput("')")
+   eput("\n")
+   quit()
+   return 0
+
+fun map_mem(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if (p < 0) & (p > (0 - 4096)):
+      die("out of memory")
+   return p
+
+fun alloc(st, n):
+   p = load64(st)
+   q = p + ((n + 15) & (0 - 16))
+   if q > load64(st + 8):
+      die("out of memory (arena)")
+   store64(st, q)
+   return p
+
+fun align_up(v, a):
+   if a <= 1:
+      return v
+   return (v + a - 1) & (0 - a)
+
+# unsigned a < b (addresses in the upper half are negative as signed numbers)
+fun below(a, b):
+   if (a < 0) == (b < 0):
+      return a < b
+   return b < 0
+
+fun same(a, b):
+   i = 0
+   cyc load8(a + i) == load8(b + i):
+      if load8(a + i) == 0:
+         return 1
+      i = i + 1
+   return 0
+
+fun is_word(p, n, s):
+   i = 0
+   cyc i < n:
+      if load8(s + i) == 0:
+         return 0
+      if load8(p + i) != load8(s + i):
+         return 0
+      i = i + 1
+   return load8(s + n) == 0
+
+fun dup_n(st, p, n):
+   q = alloc(st, n + 1)
+   i = 0
+   cyc i < n:
+      store8(q + i, load8(p + i))
+      i = i + 1
+   store8(q + n, 0)
+   return q
+
+fun u16(p):
+   return load8(p) + load8(p + 1) * 256
+
+fun u32(p):
+   return u16(p) + u16(p + 2) * 65536
+
+fun u64(p):
+   return u32(p) + (u32(p + 4) << 32)
+
+fun put(p, v, n):
+   i = 0
+   cyc i < n:
+      store8(p + i, (v >> (i * 8)) & 255)
+      i = i + 1
+   return 0
+
+# ---------------------------------------------------------------- input objects
+fun inside(o, off, n):
+   if (off < 0) | (n < 0) | (off > load64(o + 16)) | (n > load64(o + 16) - off):
+      die2("the object file is damaged", load64(o))
+   return load64(o + 8) + off
+
+fun section(o, i):
+   return load64(o + 24) + i * 64
+
+fun section_name(o, i):
+   return load64(o + 80) + u32(section(o, i))
+
+fun load_object(st, path):
+   n = load64(st + 80)
+   if n >= 4096:
+      die("too many object files")
+   o = load64(st + 72) + n * 96
+   store64(st + 80, n + 1)
+   store64(o, path)
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      die2("cannot open", path)
+   size = syscall(62, fd, 0, 2)
+   if size < 64:
+      die2("not an ELF object", path)
+   base = syscall(222, 0, size, 1, 2, fd, 0)
+   if (base < 0) & (base > (0 - 4096)):
+      die2("cannot read", path)
+   syscall(57, fd)
+   store64(o + 8, base)
+   store64(o + 16, size)
+   if (u32(base) != 1179403647) | (load8(base + 4) != 2) | (load8(base + 5) != 1):
+      die2("not a 64-bit little-endian ELF file", path)
+   if (u16(base + 16) != 1) | (u16(base + 18) != 183):
+      die2("not an AArch64 relocatable object", path)
+   count = u16(base + 60)
+   str = u16(base + 62)
+   if (count == 0) | (str >= count):
+      die2("unsupported section table", path)
+   store64(o + 24, inside(o, u64(base + 40), count * 64))
+   store64(o + 32, count)
+   h = section(o, str)
+   store64(o + 80, inside(o, u64(h + 24), u64(h + 32)))
+   store64(o + 72, alloc(st, count * 24))
+   i = 0
+   cyc i < count:
+      h = section(o, i)
+      if u32(h + 4) != 8:
+         inside(o, u64(h + 24), u64(h + 32))
+      if u32(h + 4) == 2:
+         if load64(o + 40) != 0:
+            die2("two symbol tables", path)
+         store64(o + 40, inside(o, u64(h + 24), u64(h + 32)))
+         store64(o + 48, u64(h + 32) / 24)
+         link = u32(h + 40)
+         if link >= count:
+            die2("the object file is damaged", path)
+         s = section(o, link)
+         store64(o + 56, inside(o, u64(s + 24), u64(s + 32)))
+         store64(o + 64, u64(s + 32))
+      if u32(h + 4) == 4:
+         if u32(h + 44) >= count:
+            die2("the object file is damaged", path)
+      if u32(h + 4) == 9:
+         die2("REL relocations are not supported", path)
+      i = i + 1
+   return 0
+
+fun sym_entry(o, i):
+   if (i < 0) | (i >= load64(o + 48)):
+      die2("bad symbol number", load64(o))
+   return load64(o + 40) + i * 24
+
+fun sym_name(o, i):
+   off = u32(sym_entry(o, i))
+   if off >= load64(o + 64):
+      die2("bad symbol name", load64(o))
+   return load64(o + 56) + off
+
+# ---------------------------------------------------------------- global symbols
+fun sym_slot(st, name):
+   h = 2166136261
+   i = 0
+   cyc load8(name + i) != 0:
+      h = ((h ^ load8(name + i)) * 16777619) & 4294967295
+      i = i + 1
+   table = load64(st + 88)
+   k = h & 65535
+   cont = 1
+   cyc cont == 1:
+      s = table + k * 48
+      if load64(s) == 0:
+         cont = 0
+      else:
+         if same(load64(s), name):
+            return s
+         k = (k + 1) & 65535
+   n = load64(st + 96)
+   if n >= 50000:
+      die("too many global symbols")
+   store64(st + 96, n + 1)
+   store64(s, name)
+   return s
+
+fun collect_symbols(st):
+   n = 0
+   cyc n < load64(st + 80):
+      o = load64(st + 72) + n * 96
+      i = 1
+      cyc i < load64(o + 48):
+         e = sym_entry(o, i)
+         bind = load8(e + 4) >> 4
+         shndx = u16(e + 6)
+         if bind != 0:
+            if (bind != 1) & (bind != 2):
+               die3("unsupported symbol binding", sym_name(o, i), load64(o))
+            if shndx == 65522:
+               die3("common symbols are not supported (compile with -fno-common)", sym_name(o, i), load64(o))
+            s = sym_slot(st, sym_name(o, i))
+            state = load64(s + 16)
+            if shndx == 0:
+               if (state == 0) & (bind == 1):
+                  store64(s + 16, 4)
+            else:
+               take = (state == 0) | (state == 4) | ((state == 2) & (bind == 1))
+               if (state == 1) & (bind == 1):
+                  die3("symbol defined twice", sym_name(o, i), load64(o))
+               if take:
+                  store64(s + 16, bind)
+                  store64(s + 24, o)
+                  store64(s + 32, i)
+         i = i + 1
+      n = n + 1
+   return 0
+
+# ---------------------------------------------------------------- script reader
+fun is_word_char(c):
+   if (c >= 97) & (c <= 122):
+      return 1
+   if (c >= 65) & (c <= 90):
+      return 1
+   if (c >= 48) & (c <= 57):
+      return 1
+   return (c == 95) | (c == 46) | (c == 36) | (c == 42) | (c == 47) | (c == 45)
+
+fun skip_blank(st):
+   t = load64(st + 16)
+   n = load64(st + 24)
+   i = load64(st + 32)
+   cont = 1
+   cyc cont == 1:
+      cont = 0
+      if i < n:
+         c = load8(t + i)
+         if (c == 32) | (c == 9) | (c == 13) | (c == 10):
+            if c == 10:
+               store64(st + 40, load64(st + 40) + 1)
+            i = i + 1
+            cont = 1
+         else:
+            if (c == 47) & (i + 1 < n):
+               if load8(t + i + 1) == 42:
+                  i = i + 2
+                  open = 1
+                  cyc (open == 1) & (i < n):
+                     if load8(t + i) == 10:
+                        store64(st + 40, load64(st + 40) + 1)
+                     if (load8(t + i) == 42) & (i + 1 < n):
+                        if load8(t + i + 1) == 47:
+                           open = 0
+                           i = i + 1
+                     i = i + 1
+                  if open == 1:
+                     script_fail(st, "comment is not closed")
+                  cont = 1
+   store64(st + 32, i)
+   return 0
+
+# read the next token into st+48/st+56; length 0 = end of the script
+fun next(st):
+   if load64(st + 152) == 1:
+      store64(st + 152, 0)
+      return 0
+   skip_blank(st)
+   t = load64(st + 16)
+   n = load64(st + 24)
+   i = load64(st + 32)
+   store64(st + 48, t + i)
+   e = i
+   if i < n:
+      if is_word_char(load8(t + i)):
+         cyc (e < n) & is_word_char(load8(t + e)):
+            e = e + 1
+      else:
+         e = i + 1
+   store64(st + 56, e - i)
+   store64(st + 32, e)
+   return 0
+
+fun peek(st):
+   next(st)
+   store64(st + 152, 1)
+   return 0
+
+fun at(st, s):
+   return is_word(load64(st + 48), load64(st + 56), s)
+
+fun expect(st, s):
+   next(st)
+   if at(st, s) == 0:
+      eput("proar_plinker: expected ")
+      eput(s)
+      eput("\n")
+      script_fail(st, "unexpected text in the script")
+   return 0
+
+fun digit_value(c):
+   if (c >= 48) & (c <= 57):
+      return c - 48
+   if (c >= 97) & (c <= 102):
+      return c - 87
+   if (c >= 65) & (c <= 70):
+      return c - 55
+   return 99
+
+fun number(st):
+   p = load64(st + 48)
+   n = load64(st + 56)
+   base = 10
+   i = 0
+   if n > 2:
+      if (load8(p) == 48) & ((load8(p + 1) == 120) | (load8(p + 1) == 88)):
+         base = 16
+         i = 2
+   mult = 1
+   if n > 1:
+      c = load8(p + n - 1)
+      if c == 75:
+         mult = 1024
+         n = n - 1
+      if c == 77:
+         mult = 1048576
+         n = n - 1
+   if n == i:
+      script_fail(st, "expected a number")
+   v = 0
+   cyc i < n:
+      d = digit_value(load8(p + i))
+      if d >= base:
+         script_fail(st, "expected a number")
+      v = v * base + d
+      i = i + 1
+   return v * mult
+
+fun align_arg(st):
+   expect(st, "(")
+   next(st)
+   a = number(st)
+   if (a <= 0) | ((a & (a - 1)) != 0):
+      script_fail(st, "ALIGN needs a power of two")
+   expect(st, ")")
+   return a
+
+# value of "number", ".", "ALIGN(n)" joined by +
+fun expression(st, dot):
+   v = 0
+   more = 1
+   cyc more == 1:
+      next(st)
+      if at(st, "."):
+         v = v + dot
+      else:
+         if at(st, "ALIGN"):
+            v = v + align_up(dot, align_arg(st))
+         else:
+            v = v + number(st)
+      more = 0
+      peek(st)
+      if at(st, "+"):
+         next(st)
+         more = 1
+   return v
+
+fun define_script_symbol(st, name, value, output):
+   s = sym_slot(st, name)
+   state = load64(s + 16)
+   if (state == 1) | (state == 2) | (state == 3):
+      die2("symbol defined twice (script and object, or script twice)", name)
+   store64(s + 16, 3)
+   store64(s + 8, value)
+   store64(s + 40, output)
+   return 0
+
+# ---------------------------------------------------------------- matching input sections
+# pattern with * against a name
+fun glob(p, pn, s):
+   if pn == 0:
+      return load8(s) == 0
+   if load8(p) == 42:
+      if glob(p + 1, pn - 1, s):
+         return 1
+      if load8(s) == 0:
+         return 0
+      return glob(p, pn, s + 1)
+   if load8(p) != load8(s):
+      return 0
+   return glob(p + 1, pn - 1, s + 1)
+
+fun allocated(o, i):
+   h = section(o, i)
+   return (u64(h + 8) & 2) != 0
+
+# take every free section whose name matches one of the patterns, in input order.
+# pats: pointer and length pairs. list: count, then object and section pairs.
+fun gather(st, pats, npats, list, state):
+   n = 0
+   cyc n < load64(st + 80):
+      o = load64(st + 72) + n * 96
+      i = 1
+      cyc i < load64(o + 32):
+         m = load64(o + 72) + i * 24
+         h = section(o, i)
+         kind = u32(h + 4)
+         real = (kind == 1) | (kind == 8) | (kind == 7) | (kind == 14) | (kind == 15)
+         if (load64(m + 8) == 0) & real:
+            hit = 0
+            k = 0
+            cyc (k < npats) & (hit == 0):
+               if glob(load64(pats + k * 16), load64(pats + k * 16 + 8), section_name(o, i)):
+                  hit = 1
+               k = k + 1
+            if hit == 1:
+               store64(m + 8, state)
+               c = load64(list)
+               if c >= 20000:
+                  die("too many input sections in one script line")
+               store64(list + 8 + c * 16, o)
+               store64(list + 16 + c * 16, i)
+               store64(list, c + 1)
+         i = i + 1
+      n = n + 1
+   return 0
+
+# after "*": read "(patterns)" and gather
+fun input_line(st, state):
+   expect(st, "(")
+   pats = alloc(st, 64 * 16)
+   n = 0
+   next(st)
+   cyc at(st, ")") == 0:
+      if (load64(st + 56) == 0) | (is_word_char(load8(load64(st + 48))) == 0):
+         script_fail(st, "expected a section name pattern")
+      if n >= 64:
+         script_fail(st, "too many patterns")
+      store64(pats + n * 16, load64(st + 48))
+      store64(pats + n * 16 + 8, load64(st + 56))
+      n = n + 1
+      next(st)
+   if n == 0:
+      script_fail(st, "no patterns")
+   list = alloc(st, 8 + 20000 * 16)
+   gather(st, pats, n, list, state)
+   return list
+
+# ---------------------------------------------------------------- layout
+# items of one output section: 0 kind (1 symbol, 2 align, 3 sections), 8 value, 16 next
+fun add_item(st, head, kind, value):
+   it = alloc(st, 24)
+   store64(it, kind)
+   store64(it + 8, value)
+   if load64(head) == 0:
+      store64(head, it)
+   else:
+      store64(load64(head + 8) + 16, it)
+   store64(head + 8, it)
+   return it
+
+fun read_body(st, head, state):
+   expect(st, "{")
+   next(st)
+   cyc at(st, "}") == 0:
+      if at(st, "."):
+         expect(st, "=")
+         expect(st, "ALIGN")
+         add_item(st, head, 2, align_arg(st))
+         expect(st, ";")
+      else:
+         if at(st, "KEEP"):
+            expect(st, "(")
+            expect(st, "*")
+            add_item(st, head, 3, input_line(st, state))
+            expect(st, ")")
+         else:
+            if at(st, "*"):
+               add_item(st, head, 3, input_line(st, state))
+            else:
+               if (load64(st + 56) == 0) | (is_word_char(load8(load64(st + 48))) == 0):
+                  script_fail(st, "unsupported text in a section")
+               name = dup_n(st, load64(st + 48), load64(st + 56))
+               expect(st, "=")
+               expect(st, ".")
+               expect(st, ";")
+               add_item(st, head, 1, name)
+      next(st)
+   return 0
+
+fun output_at(st, i):
+   return load64(st + 104) + i * 72
+
+fun section_align(o, i):
+   a = u64(section(o, i) + 48)
+   if a < 1:
+      a = 1
+   if (a & (a - 1)) != 0:
+      die2("bad section alignment", load64(o))
+   return a
+
+# place the items of one output section starting at the current dot
+fun place_output(st, name, forced):
+   head = alloc(st, 16)
+   read_body(st, head, 1)
+   align = forced
+   total = 0
+   progbits = 0
+   flags = 0
+   matched = 0
+   moves_dot = 0
+   it = load64(head)
+   cyc it != 0:
+      if load64(it) == 2:
+         moves_dot = 1
+      if load64(it) == 3:
+         list = load64(it + 8)
+         i = 0
+         cyc i < load64(list):
+            o = load64(list + 8 + i * 16)
+            s = load64(list + 16 + i * 16)
+            h = section(o, s)
+            matched = matched + 1
+            flags = flags | (u64(h + 8) & 7)
+            if u64(h + 32) > 0:
+               if section_align(o, s) > align:
+                  align = section_align(o, s)
+               total = total + u64(h + 32)
+               if u32(h + 4) != 8:
+                  progbits = 1
+               if (u64(h + 8) & 1024) != 0:
+                  die2("thread-local sections are not supported", load64(o))
+            i = i + 1
+      it = load64(it + 16)
+   # as in GNU ld: an empty output section disappears, and its symbols belong to
+   # the section before it, unless the script also moves the location counter in it
+   keep = (total > 0) | ((moves_dot == 1) & (matched > 0))
+   dot = load64(st + 120)
+   start = dot
+   number = load64(st + 112)
+   if (keep == 0) & (number == 0):
+      # no section before it: the symbols go to the first one (write_tables)
+      number = 0 - 1
+   if keep:
+      start = align_up(dot, align)
+      if below(start, dot):
+         die2("section addresses wrap around", name)
+      number = load64(st + 112) + 1
+      if number >= 64:
+         die("too many output sections")
+   pos = start
+   it = load64(head)
+   cyc it != 0:
+      k = load64(it)
+      if k == 1:
+         define_script_symbol(st, load64(it + 8), pos, number)
+      if k == 2:
+         if keep:
+            pos = align_up(pos, load64(it + 8))
+      if k == 3:
+         list = load64(it + 8)
+         i = 0
+         cyc i < load64(list):
+            o = load64(list + 8 + i * 16)
+            s = load64(list + 16 + i * 16)
+            if keep:
+               pos = align_up(pos, section_align(o, s))
+            m = load64(o + 72) + s * 24
+            store64(m, pos)
+            store64(m + 16, number)
+            pos = pos + u64(section(o, s) + 32)
+            i = i + 1
+      it = load64(it + 16)
+   if keep == 0:
+      return 0
+   out = output_at(st, number - 1)
+   store64(out, name)
+   store64(out + 16, start)
+   store64(out + 24, pos - start)
+   kind = 8
+   if progbits == 1:
+      kind = 1
+   store64(out + 32, kind)
+   store64(out + 40, flags | 2)
+   store64(out + 56, align)
+   store64(st + 112, number)
+   store64(st + 120, pos)
+   return 0
+
+fun read_sections(st):
+   expect(st, "{")
+   next(st)
+   cyc at(st, "}") == 0:
+      if (load64(st + 56) == 0) | (is_word_char(load8(load64(st + 48))) == 0):
+         script_fail(st, "unsupported text in SECTIONS")
+      if at(st, "."):
+         expect(st, "=")
+         v = expression(st, load64(st + 120))
+         if below(v, load64(st + 120)) & (load64(st + 112) > 0):
+            script_fail(st, "the location counter cannot move backwards")
+         store64(st + 120, v)
+         expect(st, ";")
+      else:
+         if at(st, "/DISCARD/"):
+            expect(st, ":")
+            read_body(st, alloc(st, 16), 2)
+         else:
+            name = dup_n(st, load64(st + 48), load64(st + 56))
+            next(st)
+            if at(st, "="):
+               # like GNU ld, a symbol between sections belongs to the section before it
+               define_script_symbol(st, name, expression(st, load64(st + 120)), load64(st + 112))
+               expect(st, ";")
+            else:
+               if at(st, ":") == 0:
+                  script_fail(st, "expected = or :")
+               forced = 1
+               peek(st)
+               if at(st, "ALIGN"):
+                  next(st)
+                  forced = align_arg(st)
+               place_output(st, name, forced)
+      next(st)
+   return 0
+
+fun read_script(st):
+   next(st)
+   cyc load64(st + 56) != 0:
+      if at(st, "ENTRY"):
+         expect(st, "(")
+         next(st)
+         store64(st + 128, dup_n(st, load64(st + 48), load64(st + 56)))
+         expect(st, ")")
+      else:
+         if at(st, "SECTIONS"):
+            read_sections(st)
+         else:
+            script_fail(st, "unsupported script command")
+      next(st)
+   return 0
+
+# every section that must be in memory has to be placed by the script
+fun check_orphans(st):
+   n = 0
+   cyc n < load64(st + 80):
+      o = load64(st + 72) + n * 96
+      i = 1
+      cyc i < load64(o + 32):
+         if allocated(o, i) & (load64(load64(o + 72) + i * 24 + 8) == 0):
+            if (u64(section(o, i) + 32) > 0) & (u32(section(o, i) + 4) != 7):
+               die3("the script does not place a section", section_name(o, i), load64(o))
+         i = i + 1
+      n = n + 1
+   return 0
+
+# ---------------------------------------------------------------- values and relocations
+fun local_value(st, o, i):
+   e = sym_entry(o, i)
+   shndx = u16(e + 6)
+   if shndx == 65521:
+      return u64(e + 8)
+   if (shndx == 0) | (shndx >= load64(o + 32)):
+      die3("symbol has no section", sym_name(o, i), load64(o))
+   m = load64(o + 72) + shndx * 24
+   if load64(m + 8) != 1:
+      die3("reference to a section that was discarded or not placed", section_name(o, shndx), load64(o))
+   return load64(m) + u64(e + 8)
+
+fun resolve_symbols(st):
+   table = load64(st + 88)
+   k = 0
+   cyc k < 65536:
+      s = table + k * 48
+      if (load64(s) != 0) & ((load64(s + 16) == 1) | (load64(s + 16) == 2)):
+         o = load64(s + 24)
+         e = sym_entry(o, load64(s + 32))
+         shndx = u16(e + 6)
+         if (shndx != 65521) & (shndx < load64(o + 32)):
+            m = load64(o + 72) + shndx * 24
+            if load64(m + 8) == 1:
+               store64(s + 8, load64(m) + u64(e + 8))
+               store64(s + 40, load64(m + 16))
+            else:
+               store64(s + 16, 5)
+         else:
+            store64(s + 8, u64(e + 8))
+      k = k + 1
+   return 0
+
+fun symbol_value(st, o, i):
+   e = sym_entry(o, i)
+   bind = load8(e + 4) >> 4
+   if i == 0:
+      return 0
+   if bind == 0:
+      return local_value(st, o, i)
+   s = sym_slot(st, sym_name(o, i))
+   state = load64(s + 16)
+   if (state >= 1) & (state <= 3):
+      return load64(s + 8)
+   if state == 5:
+      die3("reference to a symbol in a discarded section", sym_name(o, i), load64(o))
+   if (bind == 2) & (u16(e + 6) == 0):
+      die3("an undefined weak symbol is used (not supported)", sym_name(o, i), load64(o))
+   die3("undefined symbol", sym_name(o, i), load64(o))
+   return 0
+
+fun fits(v, bits):
+   lim = 1 << (bits - 1)
+   return (v >= (0 - lim)) & (v < lim)
+
+# set bits [shift, shift + width) of the instruction at p
+fun patch(p, v, shift, width):
+   mask = ((1 << width) - 1) << shift
+   w = u32(p)
+   w = (w & (4294967295 ^ mask)) | ((v << shift) & mask)
+   put(p, w, 4)
+   return 0
+
+fun relocate_one(st, o, type, p, pc, value):
+   d = value - pc
+   if type == 0:
+      return 0
+   if type == 257:
+      put(p, value, 8)
+      return 0
+   if type == 258:
+      if (value < (0 - 2147483648)) | (value > 4294967295):
+         die2("32-bit absolute address out of range", load64(o))
+      put(p, value, 4)
+      return 0
+   if type == 260:
+      put(p, d, 8)
+      return 0
+   if type == 261:
+      if fits(d, 32) == 0:
+         die2("32-bit relative address out of range", load64(o))
+      put(p, d, 4)
+      return 0
+   if (type == 282) | (type == 283):
+      if (fits(d, 28) == 0) | ((d & 3) != 0):
+         die2("branch out of range (veneers are not supported)", load64(o))
+      return patch(p, d >> 2, 0, 26)
+   if (type == 280) | (type == 273):
+      if (fits(d, 21) == 0) | ((d & 3) != 0):
+         die2("conditional branch or literal load out of range", load64(o))
+      return patch(p, d >> 2, 5, 19)
+   if type == 279:
+      if (fits(d, 16) == 0) | ((d & 3) != 0):
+         die2("test-and-branch out of range", load64(o))
+      return patch(p, d >> 2, 5, 14)
+   if (type == 275) | (type == 276) | (type == 274):
+      if type != 274:
+         d = (value & (0 - 4096)) - (pc & (0 - 4096))
+         d = d / 4096
+      if (fits(d, 21) == 0) & (type != 276):
+         die2("ADRP or ADR target out of range", load64(o))
+      patch(p, d & 3, 29, 2)
+      return patch(p, (d >> 2) & 524287, 5, 19)
+   return relocate_low(st, o, type, p, value)
+
+# the low 12 bits of an address in an add, load or store
+fun relocate_low(st, o, type, p, value):
+   scale = 0 - 1
+   if (type == 277) | (type == 278):
+      scale = 0
+   if type == 284:
+      scale = 1
+   if type == 285:
+      scale = 2
+   if type == 286:
+      scale = 3
+   if type == 299:
+      scale = 4
+   if scale < 0:
+      eput("proar_plinker: relocation type ")
+      eput_num(type)
+      eput("\n")
+      die2("unsupported relocation type", load64(o))
+   low = value & 4095
+   if (low & ((1 << scale) - 1)) != 0:
+      die2("address is not aligned for this load or store", load64(o))
+   return patch(p, low >> scale, 10, 12)
+
+fun relocate(st, image):
+   n = 0
+   cyc n < load64(st + 80):
+      o = load64(st + 72) + n * 96
+      i = 1
+      cyc i < load64(o + 32):
+         h = section(o, i)
+         if u32(h + 4) == 4:
+            target = u32(h + 44)
+            m = load64(o + 72) + target * 24
+            if load64(m + 8) == 1:
+               number = load64(m + 16)
+               size = u64(section(o, target) + 32)
+               entry = load64(o + 8) + u64(h + 24)
+               count = u64(h + 32) / 24
+               k = 0
+               cyc k < count:
+                  off = u64(entry)
+                  info = u64(entry + 8)
+                  type = info & 4294967295
+                  width = 4
+                  if (type == 257) | (type == 260):
+                     width = 8
+                  if type != 0:
+                     if (number == 0) | (off < 0) | (off + width > size):
+                        die2("relocation outside its section", load64(o))
+                     out = output_at(st, number - 1)
+                     if load64(out + 32) == 8:
+                        die2("relocation in a section without bytes", load64(o))
+                     pc = load64(m) + off
+                     p = image + load64(out + 48) + (pc - load64(out + 16))
+                     value = symbol_value(st, o, info >> 32) + u64(entry + 16)
+                     relocate_one(st, o, type, p, pc, value)
+                  entry = entry + 24
+                  k = k + 1
+         i = i + 1
+      n = n + 1
+   return 0
+
+# ---------------------------------------------------------------- output
+# file offsets keep the same position inside a 64 KiB page as the address
+fun load_count(st):
+   n = 0
+   i = 0
+   cyc i < load64(st + 112):
+      if load64(output_at(st, i) + 24) > 0:
+         n = n + 1
+      i = i + 1
+   return n
+
+fun assign_offsets(st):
+   off = 64 + load_count(st) * 56
+   before = 0
+   i = 0
+   cyc i < load64(st + 112):
+      o = output_at(st, i)
+      addr = load64(o + 16)
+      want = addr & 65535
+      have = off & 65535
+      off = off + ((want - have) & 65535)
+      store64(o + 48, off)
+      if load64(o + 32) != 8:
+         off = off + load64(o + 24)
+      if off > 536870912:
+         die("output file too large")
+      if (before != 0) & (load64(o + 24) > 0):
+         b = before
+         end = load64(b + 16) + load64(b + 24)
+         if below(addr, end):
+            die2("sections overlap", load64(o))
+         if (load64(b + 40) != load64(o + 40)) & ((addr & (0 - 4096)) == ((end - 1) & (0 - 4096))):
+            die2("sections with different permissions share a page; add . = ALIGN(16384) before", load64(o))
+      if load64(o + 24) > 0:
+         before = o
+      i = i + 1
+   return off
+
+fun copy_sections(st, image):
+   n = 0
+   cyc n < load64(st + 80):
+      o = load64(st + 72) + n * 96
+      i = 1
+      cyc i < load64(o + 32):
+         m = load64(o + 72) + i * 24
+         h = section(o, i)
+         number = load64(m + 16)
+         if (load64(m + 8) == 1) & (number > 0) & (u32(h + 4) != 8):
+            out = output_at(st, number - 1)
+            src = load64(o + 8) + u64(h + 24)
+            dst = image + load64(out + 48) + (load64(m) - load64(out + 16))
+            size = u64(h + 32)
+            k = 0
+            cyc k < size:
+               store8(dst + k, load8(src + k))
+               k = k + 1
+         i = i + 1
+      n = n + 1
+   return 0
+
+fun add_string(buf, used, s):
+   i = 0
+   cyc load8(s + i) != 0:
+      store8(buf + used + i, load8(s + i))
+      i = i + 1
+   store8(buf + used + i, 0)
+   return used + i + 1
+
+fun program_header(p, o):
+   put(p, 1, 4)
+   perm = 4
+   if (load64(o + 40) & 1) != 0:
+      perm = perm + 2
+   if (load64(o + 40) & 4) != 0:
+      perm = perm + 1
+   put(p + 4, perm, 4)
+   put(p + 8, load64(o + 48), 8)
+   put(p + 16, load64(o + 16), 8)
+   put(p + 24, load64(o + 16), 8)
+   if load64(o + 32) != 8:
+      put(p + 32, load64(o + 24), 8)
+   put(p + 40, load64(o + 24), 8)
+   put(p + 48, 65536, 8)
+   return 0
+
+# symbol table, names and section headers after the loaded bytes; returns the file size
+fun write_tables(st, image, off, entry):
+   count = load64(st + 112)
+   off = align_up(off, 8)
+   symoff = off
+   str = map_mem(4194304)
+   strn = 1
+   nsym = 1
+   table = load64(st + 88)
+   k = 0
+   cyc k < 65536:
+      s = table + k * 48
+      state = load64(s + 16)
+      if (load64(s) != 0) & (state >= 1) & (state <= 3):
+         e = image + symoff + nsym * 24
+         put(e, strn, 4)
+         bind = 16
+         if state == 2:
+            bind = 32
+         size = 0
+         if state != 3:
+            src = sym_entry(load64(s + 24), load64(s + 32))
+            bind = bind + (load8(src + 4) & 15)
+            size = u64(src + 16)
+         put(e + 4, bind, 1)
+         shndx = load64(s + 40)
+         if shndx < 0:
+            shndx = 1
+         if shndx == 0:
+            shndx = 65521
+         put(e + 6, shndx, 2)
+         put(e + 8, load64(s + 8), 8)
+         put(e + 16, size, 8)
+         if strn + slen(load64(s)) >= 4000000:
+            die("symbol names too large")
+         strn = add_string(str, strn, load64(s))
+         nsym = nsym + 1
+      k = k + 1
+   stroff = symoff + nsym * 24
+   k = 0
+   cyc k < strn:
+      store8(image + stroff + k, load8(str + k))
+      k = k + 1
+   names = stroff + strn
+   n = 1
+   i = 0
+   cyc i < count:
+      o = output_at(st, i)
+      store64(o + 64, n)
+      n = add_string(image + names, n, load64(o))
+      i = i + 1
+   n_sym = n
+   n = add_string(image + names, n, ".symtab")
+   n_str = n
+   n = add_string(image + names, n, ".strtab")
+   n_shs = n
+   n = add_string(image + names, n, ".shstrtab")
+   shoff = align_up(names + n, 8)
+   i = 0
+   cyc i < count:
+      o = output_at(st, i)
+      h = image + shoff + (i + 1) * 64
+      put(h, load64(o + 64), 4)
+      put(h + 4, load64(o + 32), 4)
+      put(h + 8, load64(o + 40), 8)
+      put(h + 16, load64(o + 16), 8)
+      put(h + 24, load64(o + 48), 8)
+      put(h + 32, load64(o + 24), 8)
+      put(h + 48, load64(o + 56), 8)
+      i = i + 1
+   h = image + shoff + (count + 1) * 64
+   put(h, n_sym, 4)
+   put(h + 4, 2, 4)
+   put(h + 24, symoff, 8)
+   put(h + 32, nsym * 24, 8)
+   put(h + 40, count + 2, 4)
+   put(h + 44, 1, 4)
+   put(h + 48, 8, 8)
+   put(h + 56, 24, 8)
+   h = h + 64
+   put(h, n_str, 4)
+   put(h + 4, 3, 4)
+   put(h + 24, stroff, 8)
+   put(h + 32, strn, 8)
+   put(h + 48, 1, 8)
+   h = h + 64
+   put(h, n_shs, 4)
+   put(h + 4, 3, 4)
+   put(h + 24, names, 8)
+   put(h + 32, n, 8)
+   put(h + 48, 1, 8)
+   put(image, 1179403647, 4)
+   put(image + 4, 2, 1)
+   put(image + 5, 1, 1)
+   put(image + 6, 1, 1)
+   put(image + 16, 2, 2)
+   put(image + 18, 183, 2)
+   put(image + 20, 1, 4)
+   put(image + 24, entry, 8)
+   put(image + 32, 64, 8)
+   put(image + 40, shoff, 8)
+   put(image + 52, 64, 2)
+   put(image + 54, 56, 2)
+   put(image + 56, load_count(st), 2)
+   put(image + 58, 64, 2)
+   put(image + 60, count + 4, 2)
+   put(image + 62, count + 3, 2)
+   i = 0
+   n = 0
+   cyc i < count:
+      o = output_at(st, i)
+      if load64(o + 24) > 0:
+         program_header(image + 64 + n * 56, o)
+         n = n + 1
+      i = i + 1
+   return shoff + (count + 4) * 64
+
+# written beside the target and renamed, so a failed link leaves nothing half done
+fun write_file(st, path, p, n, mode):
+   tmp = alloc(st, slen(path) + 16)
+   k = add_string(tmp, 0, path) - 1
+   add_string(tmp, k, ".tmp")
+   fd = syscall(56, 0 - 100, tmp, 577, mode)
+   if fd < 0:
+      die2("cannot create", tmp)
+   done = 0
+   cyc done < n:
+      w = syscall(64, fd, p + done, n - done)
+      if w <= 0:
+         die2("cannot write", tmp)
+      done = done + w
+   syscall(57, fd)
+   if syscall(276, 0 - 100, tmp, 0 - 100, path, 0) < 0:
+      die2("cannot rename onto", path)
+   return 0
+
+# the loaded bytes from the lowest to the highest address
+fun write_binary(st, image, path):
+   lo = 0
+   hi = 0
+   have = 0
+   i = 0
+   cyc i < load64(st + 112):
+      o = output_at(st, i)
+      if (load64(o + 32) != 8) & (load64(o + 24) > 0):
+         a = load64(o + 16)
+         e = a + load64(o + 24)
+         if (have == 0) | below(a, lo):
+            lo = a
+         if (have == 0) | below(hi, e):
+            hi = e
+         have = 1
+      i = i + 1
+   size = hi - lo
+   if (have == 0) | (size <= 0) | (size > 536870912):
+      die("the flat image would be empty or larger than 512 MiB")
+   flat = map_mem(size + 4096)
+   i = 0
+   cyc i < load64(st + 112):
+      o = output_at(st, i)
+      if load64(o + 32) != 8:
+         dst = flat + (load64(o + 16) - lo)
+         src = image + load64(o + 48)
+         k = 0
+         cyc k < load64(o + 24):
+            store8(dst + k, load8(src + k))
+            k = k + 1
+      i = i + 1
+   write_file(st, path, flat, size, 420)
+   return 0
+
+# ---------------------------------------------------------------- command line
+fun usage():
+   eput("usage: proar_plinker -T script.ld -o out.elf [--binary out.bin] file.o ...\n")
+   quit()
+   return 0
+
+fun read_args(list):
+   buf = map_mem(1048576)
+   fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
+   if fd < 0:
+      die("cannot read the command line")
+   n = 0
+   r = 1
+   cyc r > 0:
+      r = syscall(63, fd, buf + n, 1048575 - n)
+      if r > 0:
+         n = n + r
+   syscall(57, fd)
+   if n >= 1048575:
+      die("command line too long")
+   i = 0
+   count = 0
+   cyc i < n:
+      if count >= 4200:
+         die("too many arguments")
+      store64(list + count * 8, buf + i)
+      count = count + 1
+      cyc load8(buf + i) != 0:
+         i = i + 1
+      i = i + 1
+   return count
+
+fun read_text(st, path):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      die2("cannot open", path)
+   buf = map_mem(1048576)
+   n = 0
+   r = 1
+   cyc r > 0:
+      r = syscall(63, fd, buf + n, 1048575 - n)
+      if r < 0:
+         die2("cannot read", path)
+      n = n + r
+      if n >= 1048575:
+         die2("script too large", path)
+   syscall(57, fd)
+   store64(st + 16, buf)
+   store64(st + 24, n)
+   store64(st + 40, 1)
+   store64(st + 64, path)
+   return 0
+
+fun main_entry():
+   st = map_mem(65536)
+   arena = map_mem(268435456)
+   store64(st, arena)
+   store64(st + 8, arena + 268435456)
+   store64(st + 72, map_mem(4096 * 96))
+   store64(st + 88, map_mem(65536 * 48))
+   store64(st + 104, map_mem(64 * 72))
+   list = map_mem(4200 * 8)
+   count = read_args(list)
+   script = 0
+   out = 0
+   binary = 0
+   i = 1
+   cyc i < count:
+      a = load64(list + i * 8)
+      if same(a, "-T") | same(a, "-o") | same(a, "--binary"):
+         if i + 1 >= count:
+            usage()
+         v = load64(list + (i + 1) * 8)
+         if same(a, "-T"):
+            script = v
+         else:
+            if same(a, "-o"):
+               out = v
+            else:
+               binary = v
+         i = i + 1
+      else:
+         if load8(a) == 45:
+            usage()
+         load_object(st, a)
+      i = i + 1
+   if (script == 0) | (out == 0) | (load64(st + 80) == 0):
+      usage()
+   read_text(st, script)
+   collect_symbols(st)
+   read_script(st)
+   check_orphans(st)
+   if load64(st + 112) == 0:
+      die("the script places nothing")
+   resolve_symbols(st)
+   size = assign_offsets(st)
+   image = map_mem(size + 16777216)
+   copy_sections(st, image)
+   relocate(st, image)
+   if load64(st + 128) == 0:
+      die("the script has no ENTRY(symbol)")
+   s = sym_slot(st, load64(st + 128))
+   state = load64(s + 16)
+   if (state < 1) | (state > 3):
+      die2("the entry symbol is not defined", load64(st + 128))
+   total = write_tables(st, image, size, load64(s + 8))
+   if binary != 0:
+      write_binary(st, image, binary)
+   write_file(st, out, image, total, 493)
+   return 0
+
+main_entry()
+return 0

@@ -1,0 +1,8 @@
+// Copyright 2026 Bl00mingR0se. SPDX-License-Identifier: Apache-2.0
+cc_object { name: "pfloat_main", srcs: ["examples/pfloat/main.c"] }
+
+plinker_image {
+    name: "pfloat.elf",
+    script: "plinker/user.ld",
+    objs: ["pfloat_main", "pfp_double", "pfp_float", "pfp_convert", "pfp_varargs"],
+}

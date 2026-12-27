@@ -41,12 +41,16 @@ jobs:
           INQ="$PWD/inq_driver"
           chmod +x "$INQ"
           mkdir -p out
-          for tool in inq_imgbuild proar proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_gen_cpucaps proar_gen_sysreg proar_graph proar_hidl proar_iso proar_java proar_jvm proar_kpack proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_secsuite proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack p_loader p_whisper proar_rust2inq proar_cpp2inq proar_bootimg proar_unpack proar_ktc proar_ktgen proar_ktcheck; do
+          for tool in inq_imgbuild proar proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_gen_cpucaps proar_gen_sysreg proar_graph proar_hidl proar_iso proar_java proar_jvm proar_kpack proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_secsuite proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack p_loader p_whisper proar_rust2inq proar_cpp2inq proar_bootimg proar_unpack proar_ktc proar_ktgen proar_ktcheck proar_psembly proar_plinker proar_pmanifest; do
             echo "=== Emitting out/${tool}-arm64 ==="
             "$INQ" --emit-arm64 "tools/${tool}.inq" "out/${tool}-arm64"
             test -s "out/${tool}-arm64"
           done
           cp tools/android/android_public.tbl out/
+          # ---- floating point routines and linker scripts travel with the tools ----
+          mkdir -p out/psembly out/plinker
+          cp psembly/*.s out/psembly/
+          cp plinker/*.ld out/plinker/
           ls -lh out/
 
       - name: Check operator precedence in the Kotlin compiler's source
@@ -334,10 +338,10 @@ jobs:
           for k in checker lex parse driver; do cp "inq-arm64-$k" "../inq-new/inq_$k"; done
           cp inq-arm64-emit ../inq-new/inq_arm64
           chmod +x ../inq-new/inq_*
-      - name: Build the C compiler and linkers
+      - name: Build the C compiler, linkers, psembly and P Manifest Manager
         run: |
           set -euo pipefail
-          tools="proar_cc1 proar_blklink proar_chain_link proar_chain_emit"
+          tools="proar_cc1 proar_blklink proar_chain_link proar_chain_emit proar_psembly proar_plinker proar_pmanifest proar_ninja"
           for t in $tools; do python3 tests/cc1/check_names.py "tools/$t.inq"; done
           mkdir -p out/cc1
           for t in $tools; do
@@ -345,6 +349,9 @@ jobs:
             chmod +x "out/cc1/$t"
           done
           cp -r include out/cc1/include
+          # ---- floating point routines, assembled by our own assembler ----
+          mkdir -p out/cc1/psembly
+          for f in psembly/*.s; do out/cc1/proar_psembly -o "out/cc1/psembly/$(basename "$f" .s).o" "$f"; done
       - name: Test the C compiler and linkers against gcc
         env:
           PROAR_BUILD: ${{ github.workspace }}/out/cc1
@@ -354,6 +361,22 @@ jobs:
           python3 tests/cc1/driver_test.py
           python3 tests/cc1/blk_test.py --far
           python3 tests/cc1/sha_test.py
+      # ---- floating point, linker scripts, manifest manager: one step each ----
+      - name: Test psembly and floating point against gcc
+        env:
+          PROAR_BUILD: ${{ github.workspace }}/out/cc1
+        run: python3 tests/cc1/fp_test.py --seeds 8
+      - name: Test proar_plinker against GNU ld
+        env:
+          PROAR_BUILD: ${{ github.workspace }}/out/cc1
+        run: python3 tests/cc1/plinker_test.py
+      - name: Test P Manifest Manager with proar_ninja
+        env:
+          PROAR_BUILD: ${{ github.workspace }}/out/cc1
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ninja-build
+          python3 tests/cc1/pmanifest_test.py
       # ---- Soong + Ninja: build a project and compare its programs with gcc ----
       - name: Build a project with proar_soong and proar_ninja
         run: |

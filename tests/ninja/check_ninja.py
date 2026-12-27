@@ -304,6 +304,15 @@ def harness_check():
         print("ok   harness usage")
 
 
+# ---- a manifest that a build statement writes: it is brought up to date first ----
+GEN = ("rule gen\n  command = echo $out >> ran.log && cat rules.in list.in > $out\n  generator = 1\n"
+       "rule cat\n  command = echo $out >> ran.log && cat $in > $out\n"
+       "build build.ninja: gen rules.in list.in\nbuild rules.in list.in: phony\n")
+ONE = "build a.o: cat a.c\n"
+TWO = ONE + "build b.o: cat b.c\n"
+scenario("manifest rebuild", {"rules.in": GEN, "list.in": ONE, "build.ninja": GEN + ONE, "a.c": "A\n", "b.c": "B\n"},
+         [S(), S(), S({"list.in": TWO}), S(), S({"list.in": TWO}, ["b.o"]), S({"list.in": ONE}), S()])
+
 tools_checks()
 harness_check()
 print(f"NINJA {'OK' if bad == 0 else 'FAILED'} bad={bad}")

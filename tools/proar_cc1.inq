@@ -4,6 +4,10 @@
 #
 # usage: proar_cc1 [-I dir] [-isystem dir] [-D name[=val]] [-U name] [-E] [-o out.o] file.c
 # Output: an ELF64 relocatable object for proar_chain_link.
+# float and double arithmetic is not emitted here: the compiler calls the small
+# routines in psembly/ (__ps_dadd and so on) with values as bit patterns in x0 and
+# x1. long double is not supported. -mgeneral-regs-only (kernel code) stops on any
+# floating point.
 # Anything it does not support stops with an error. It never guesses.
 #
 # Must build with inq v1.3.7, so this file uses no elif/stop/skip, no hex
@@ -26,6 +30,8 @@
 # 400 data align      408 bss align        416 scratch (64)    480 -E flag
 # 512.. basic types (void bool char schar uchar short ushort int uint long ulong float double
 #        and at 616 long double, 624 __int128)
+# 1008 floating point registers used by the current function's parameters
+# 1016 -mgeneral-regs-only      1024 psembly symbol list
 
 fun slen(s):
    n = 0
@@ -2646,6 +2652,9 @@ fun make_params(cc, o):
          die_tok(cc, "parameter name omitted in a definition")
       if load64(p + 8) < 0:
          die_tok(cc, "parameter has an incomplete type")
+      if is_flonum(p):
+         fp_guard(cc, p, cur_tok(cc))
+      refuse_hfa(cc, p, cur_tok(cc))
       store64(arr + i * 8, new_lvar(cc, id, p))
       i = i + 1
       p = load64(p + 80)
@@ -2668,8 +2677,15 @@ fun compile_function(cc, o):
    ty = load64(o + 8)
    store64(o + 96, 0)
    if (load64(ty + 56) & 1) != 0:
-      store64(o + 96, new_lvar(cc, 0, array_of(cc, load64(cc + 528), 64)))
+      # x0-x7, then q0-q7 unless floating point is switched off
+      area = 192
+      if load64(cc + 1016) != 0:
+         area = 64
+      store64(o + 96, new_lvar(cc, 0, array_of(cc, load64(cc + 528), area)))
    ret = load64(ty + 32)
+   if is_flonum(ret):
+      fp_guard(cc, ret, cur_tok(cc))
+   refuse_hfa(cc, ret, cur_tok(cc))
    if is_record(ret):
       if load64(ret + 8) < 0:
          die_tok(cc, "function returns an incomplete type")
@@ -2793,6 +2809,488 @@ fun hex_value(c):
    return 0 - 1
 
 # integer literal; st+0 gets base-10 flag, st+8 unsigned, st+16 long
+# ---------------------------------------------------------------- floating point: constants
+# Literals are converted exactly (big integer arithmetic, round to nearest even),
+# so no floating point is needed to build or run this compiler.
+
+fun is_long_double(t):
+   return is_flonum(t) & (load64(t + 8) == 16)
+
+# stop on long double, and on any floating point with -mgeneral-regs-only
+fun fp_guard(cc, ty, t):
+   if is_long_double(ty):
+      unsupported(cc, t, "long double")
+   if load64(cc + 1016) != 0:
+      die_at(cc, t, "floating point used with -mgeneral-regs-only")
+   return 0
+
+# big number: count, then 32-bit limbs
+fun big_new(cc):
+   return alloc(cc, 8 + 256 * 8)
+
+fun big_muladd(a, m, add):
+   n = load64(a)
+   carry = add
+   i = 0
+   cyc i < n:
+      v = load64(a + 8 + i * 8) * m + carry
+      store64(a + 8 + i * 8, v & 4294967295)
+      carry = v >> 32
+      i = i + 1
+   cyc carry != 0:
+      if n >= 256:
+         die("floating constant is too long")
+      store64(a + 8 + n * 8, carry & 4294967295)
+      carry = carry >> 32
+      n = n + 1
+   store64(a, n)
+   return 0
+
+fun bit_length(v):
+   n = 0
+   cyc v != 0:
+      v = v >> 1
+      n = n + 1
+   return n
+
+fun big_bits(a):
+   n = load64(a)
+   if n == 0:
+      return 0
+   return (n - 1) * 32 + bit_length(load64(a + n * 8))
+
+fun big_bit(a, i):
+   if (i / 32) >= load64(a):
+      return 0
+   return (load64(a + 8 + (i / 32) * 8) >> (i % 32)) & 1
+
+fun big_ge(a, b):
+   n = load64(a)
+   if n != load64(b):
+      return n > load64(b)
+   i = n - 1
+   cyc i >= 0:
+      x = load64(a + 8 + i * 8)
+      y = load64(b + 8 + i * 8)
+      if x != y:
+         return x > y
+      i = i - 1
+   return 1
+
+# a = a - b, with a >= b
+fun big_sub(a, b):
+   n = load64(a)
+   borrow = 0
+   i = 0
+   cyc i < n:
+      y = 0
+      if i < load64(b):
+         y = load64(b + 8 + i * 8)
+      v = load64(a + 8 + i * 8) - y - borrow
+      borrow = 0
+      if v < 0:
+         v = v + 4294967296
+         borrow = 1
+      store64(a + 8 + i * 8, v)
+      i = i + 1
+   cont = 1
+   cyc cont == 1:
+      cont = 0
+      if n > 0:
+         if load64(a + n * 8) == 0:
+            n = n - 1
+            cont = 1
+   store64(a, n)
+   return 0
+
+# IEEE bits of (-1)^neg * m * 2^e, with m below 2^63; sticky = lost bits below m
+fun fp_pack(neg, m, e, sticky, prec):
+   bias = 127
+   sign = neg << 31
+   if prec == 53:
+      bias = 1023
+      sign = neg << 63
+   if m == 0:
+      return sign
+   len = bit_length(m)
+   top = e + len - 1
+   emin = 1 - bias
+   keep = prec
+   if top < emin:
+      keep = prec - (emin - top)
+   if keep < 0:
+      return sign
+   shift = len - keep
+   if shift > 0:
+      kept = 0
+      if shift < 64:
+         kept = m >> shift
+      half = (m >> (shift - 1)) & 1
+      rest = sticky | ((m & ((1 << (shift - 1)) - 1)) != 0)
+      if half & (rest | (kept & 1)):
+         kept = kept + 1
+   else:
+      kept = m << (0 - shift)
+   if top < emin:
+      return sign | kept
+   if kept == (1 << prec):
+      kept = kept >> 1
+      top = top + 1
+   if top > bias:
+      return sign | ((2 * bias + 1) << (prec - 1))
+   return sign | ((top + bias) << (prec - 1)) | (kept - (1 << (prec - 1)))
+
+fun fp_from_int(v, unsigned, prec):
+   neg = 0
+   if (unsigned == 0) & (v < 0):
+      neg = 1
+      v = 0 - v
+   e = 0
+   sticky = 0
+   if v < 0:
+      sticky = v & 1
+      v = v >> 1
+      e = 1
+   return fp_pack(neg, v, e, sticky, prec)
+
+# a finite constant from one format to the other
+fun fp_convert_const(bits, from, to):
+   if from == to:
+      return bits
+   bias = 127
+   neg = (bits >> 31) & 1
+   if from == 53:
+      bias = 1023
+      neg = (bits >> 63) & 1
+   exp = (bits >> (from - 1)) & (2 * bias + 1)
+   m = bits & ((1 << (from - 1)) - 1)
+   if exp == (2 * bias + 1):
+      die("floating constant out of range")
+   if exp == 0:
+      return fp_pack(neg, m, 1 - bias - (from - 1), 0, to)
+   return fp_pack(neg, m | (1 << (from - 1)), exp - bias - (from - 1), 0, to)
+
+# digits * 10^exp10 as IEEE bits
+fun fp_decimal(cc, t, digits, exp10, prec):
+   den = big_new(cc)
+   big_muladd(den, 10, 1)
+   i = 0
+   cyc i < exp10:
+      big_muladd(digits, 10, 0)
+      i = i + 1
+   i = 0
+   cyc i < (0 - exp10):
+      big_muladd(den, 10, 0)
+      i = i + 1
+   shift = 62 - (big_bits(digits) - big_bits(den))
+   if shift < 0:
+      shift = 0
+   rem = big_new(cc)
+   q = 0
+   extra = 0
+   sticky = 0
+   k = big_bits(digits) + shift - 1
+   cyc k >= 0:
+      bit = 0
+      if k >= shift:
+         bit = big_bit(digits, k - shift)
+      big_muladd(rem, 2, bit)
+      qbit = 0
+      if big_ge(rem, den):
+         big_sub(rem, den)
+         qbit = 1
+      if q < (1 << 61):
+         q = q * 2 + qbit
+      else:
+         extra = extra + 1
+         sticky = sticky | qbit
+      k = k - 1
+   if load64(rem) != 0:
+      sticky = 1
+   bits = fp_pack(0, q, extra - shift, sticky, prec)
+   inf = 2139095040
+   if prec == 53:
+      inf = 2047 << 52
+   if bits == inf:
+      die_at(cc, t, "floating constant is out of range")
+   if bits == 0:
+      die_at(cc, t, "floating constant is too small")
+   return bits
+
+# is this number token a floating constant?
+fun is_fp_literal(cc, t):
+   p = load64(t + 16)
+   n = load64(t + 24)
+   hex = 0
+   if (n > 1) & (load8(p) == 48):
+      if (load8(p + 1) == 120) | (load8(p + 1) == 88):
+         hex = 1
+   i = 0
+   cyc i < n:
+      c = load8(p + i)
+      if hex == 1:
+         if (c == 46) | (c == 112) | (c == 80):
+            unsupported(cc, t, "hexadecimal floating constants")
+      else:
+         if (c == 46) | (c == 101) | (c == 69):
+            return 1
+      i = i + 1
+   return 0
+
+fun fp_literal(cc, t):
+   p = load64(t + 16)
+   n = load64(t + 24)
+   digits = big_new(cc)
+   i = 0
+   count = 0
+   exp10 = 0
+   seen = 0
+   point = 0
+   cont = 1
+   cyc (i < n) & (cont == 1):
+      c = load8(p + i)
+      if is_digit(c):
+         seen = 1
+         if (c != 48) | (count > 0):
+            if count >= 800:
+               die_at(cc, t, "floating constant is too long")
+            big_muladd(digits, 10, c - 48)
+            count = count + 1
+         if point == 1:
+            exp10 = exp10 - 1
+         i = i + 1
+      else:
+         if (c == 46) & (point == 0):
+            point = 1
+            i = i + 1
+         else:
+            cont = 0
+   if seen == 0:
+      die_at(cc, t, "bad number")
+   if i < n:
+      c = load8(p + i)
+      if (c == 101) | (c == 69):
+         i = i + 1
+         sign = 1
+         if i < n:
+            c = load8(p + i)
+            if (c == 43) | (c == 45):
+               if c == 45:
+                  sign = 0 - 1
+               i = i + 1
+         ev = 0
+         have = 0
+         cont = 1
+         cyc (i < n) & (cont == 1):
+            c = load8(p + i)
+            if is_digit(c):
+               if ev < 100000:
+                  ev = ev * 10 + (c - 48)
+               have = 1
+               i = i + 1
+            else:
+               cont = 0
+         if have == 0:
+            die_at(cc, t, "bad exponent")
+         exp10 = exp10 + sign * ev
+   prec = 53
+   ty = load64(cc + 608)
+   if i < n:
+      c = load8(p + i)
+      if (c == 102) | (c == 70):
+         prec = 24
+         ty = load64(cc + 600)
+         i = i + 1
+      else:
+         if (c == 108) | (c == 76):
+            unsupported(cc, t, "long double")
+   if i != n:
+      die_at(cc, t, "bad number")
+   fp_guard(cc, ty, t)
+   bits = 0
+   if count > 0:
+      if (count + exp10) > 400:
+         die_at(cc, t, "floating constant is out of range")
+      if (count + exp10) < (0 - 400):
+         die_at(cc, t, "floating constant is too small")
+      bits = fp_decimal(cc, t, digits, exp10, prec)
+   return new_num(cc, bits, ty, t)
+
+fun fp_prec(ty):
+   if load64(ty) == 7:
+      return 24
+   return 53
+
+# value of a constant floating expression in a static initializer
+fun float_const(cc, n):
+   k = load64(n)
+   ty = load64(n + 8)
+   if is_long_double(ty):
+      unsupported(cc, load64(n + 64), "long double")
+   if (k == 1) & is_flonum(ty):
+      return load64(n + 32)
+   if (k == 29) & is_flonum(ty):
+      c = load64(n + 16)
+      from = load64(c + 8)
+      if is_flonum(from):
+         return fp_convert_const(float_const(cc, c), fp_prec(from), fp_prec(ty))
+      if is_const(c):
+         return fp_from_int(eval(cc, c), is_unsigned(from), fp_prec(ty))
+   if (k == 14) & is_flonum(ty):
+      top = 31
+      if load64(ty) == 8:
+         top = 63
+      return float_const(cc, load64(n + 16)) ^ (1 << top)
+   unsupported(cc, load64(n + 64), "floating constant expressions with operators in a static initializer")
+   return 0
+
+# only all-float or all-double records travel in floating point registers
+fun fp_members(ty, kind):
+   k = load64(ty)
+   if k == kind:
+      return 1
+   if k == 12:
+      return load64(ty + 40) * fp_members(load64(ty + 32), kind)
+   if (k != 13) & (k != 14):
+      return 0 - 1000000
+   total = 0
+   m = load64(ty + 48)
+   cyc m != 0:
+      c = fp_members(load64(m + 8), kind)
+      if k == 13:
+         total = total + c
+      else:
+         if (c > total) | (c < 0):
+            total = c
+      m = load64(m + 24)
+   return total
+
+fun is_hfa(ty):
+   if is_record(ty) == 0:
+      return 0
+   f = fp_members(ty, 7)
+   d = fp_members(ty, 8)
+   return ((f > 0) & (f <= 4)) | ((d > 0) & (d <= 4))
+
+fun refuse_hfa(cc, ty, t):
+   if is_hfa(ty):
+      unsupported(cc, t, "passing a struct of only floating point members by value")
+   return 0
+
+# ---------------------------------------------------------------- floating point: calls into psembly
+fun fp_symbol(cc, name):
+   e = load64(cc + 1024)
+   cyc e != 0:
+      if load64(e) == name:
+         return load64(e + 8)
+      if seq(load64(e), name):
+         return load64(e + 8)
+      e = load64(e + 16)
+   o = new_gvar(cc, 0, func_type(cc, load64(cc + 584)))
+   store64(o + 32, name)
+   store64(o + 16, 16 | 64)
+   e = alloc(cc, 24)
+   store64(e, name)
+   store64(e + 8, o)
+   store64(e + 16, load64(cc + 1024))
+   store64(cc + 1024, e)
+   return o
+
+fun fp_call(cc, name):
+   return add_call(cc, fp_symbol(cc, name))
+
+# fmov x<r>, d<v>  and  fmov d<v>, x<r>
+fun emit_from_fp(cc, r, v):
+   return emit(cc, 2657484800 + v * 32 + r)
+
+fun emit_to_fp(cc, v, r):
+   return emit(cc, 2657550336 + r * 32 + v)
+
+# x0 = 1 if the floating value in x0 is not zero
+fun fp_truth(cc, ty):
+   if load64(ty) == 7:
+      return fp_call(cc, "__ps_ftrue")
+   return fp_call(cc, "__ps_dtrue")
+
+fun fp_binary_name(k, single):
+   if single == 1:
+      if k == 15:
+         return "__ps_fadd"
+      if k == 16:
+         return "__ps_fsub"
+      if k == 17:
+         return "__ps_fmul"
+      if k == 18:
+         return "__ps_fdiv"
+      if k == 25:
+         return "__ps_feq"
+      if k == 26:
+         return "__ps_fne"
+      if k == 27:
+         return "__ps_flt"
+      return "__ps_fle"
+   if k == 15:
+      return "__ps_dadd"
+   if k == 16:
+      return "__ps_dsub"
+   if k == 17:
+      return "__ps_dmul"
+   if k == 18:
+      return "__ps_ddiv"
+   if k == 25:
+      return "__ps_deq"
+   if k == 26:
+      return "__ps_dne"
+   if k == 27:
+      return "__ps_dlt"
+   return "__ps_dle"
+
+# x0 holds a value of type from; make it a value of type to
+fun gen_fp_cast(cc, from, to):
+   if load64(to) == 2:
+      return fp_truth(cc, from)
+   single = load64(from) == 7
+   if is_flonum(from) & is_flonum(to):
+      if load64(from) == load64(to):
+         return 0
+      if single:
+         return fp_call(cc, "__ps_f2d")
+      return fp_call(cc, "__ps_d2f")
+   if is_flonum(to):
+      u = is_unsigned(from)
+      if load64(to) == 7:
+         if u:
+            return fp_call(cc, "__ps_u2f")
+         return fp_call(cc, "__ps_i2f")
+      if u:
+         return fp_call(cc, "__ps_u2d")
+      return fp_call(cc, "__ps_i2d")
+   size = load64(to + 8)
+   u = is_unsigned(to)
+   if size == 8:
+      if u:
+         if single:
+            fp_call(cc, "__ps_f2ul")
+         else:
+            fp_call(cc, "__ps_d2ul")
+      else:
+         if single:
+            fp_call(cc, "__ps_f2l")
+         else:
+            fp_call(cc, "__ps_d2l")
+   else:
+      if u & (size == 4):
+         if single:
+            fp_call(cc, "__ps_f2u")
+         else:
+            fp_call(cc, "__ps_d2u")
+      else:
+         if single:
+            fp_call(cc, "__ps_f2i")
+         else:
+            fp_call(cc, "__ps_d2i")
+   return emit_extend(cc, to)
+
 fun int_literal(cc, t, st):
    p = load64(t + 16)
    n = load64(t + 24)
@@ -3027,7 +3525,7 @@ fun is_unsigned(t):
 fun is_const(n):
    k = load64(n)
    if k == 1:
-      return 1
+      return is_flonum(load64(n + 8)) == 0
    if ((k >= 15) & (k <= 28)) | (k == 10) | (k == 11) | (k == 8):
       if is_const(load64(n + 16)) == 0:
          return 0
@@ -3049,6 +3547,8 @@ fun eval(cc, n):
    k = load64(n)
    ty = load64(n + 8)
    if k == 1:
+      if is_flonum(ty):
+         die_at(cc, load64(n + 64), "not a constant integer expression")
       return norm_value(load64(n + 32), ty)
    if ((k >= 15) & (k <= 28)):
       return eval_binary(cc, n)
@@ -3243,18 +3743,35 @@ fun decay_type(cc, t):
 fun check_int_value(cc, n, t):
    ty = load64(n + 8)
    if is_flonum(ty):
-      unsupported(cc, t, "floating point")
+      die_at(cc, t, "floating point is not allowed here")
    if (load64(ty) == 1) | is_record(ty):
       die_at(cc, t, "this operand has no value")
    return 0
 
+# an integer or floating operand
+fun check_arith(cc, n, t):
+   ty = load64(n + 8)
+   if (is_integer(ty) == 0) & (is_flonum(ty) == 0):
+      die_at(cc, t, "invalid operands")
+   return 0
+
 fun new_cast(cc, e, ty, t):
-   if is_flonum(ty) | is_flonum(load64(e + 8)):
-      unsupported(cc, t, "floating point")
+   et = load64(e + 8)
    if is_record(ty) | (load64(ty) == 12):
       die_at(cc, t, "cannot convert to this type")
    if load64(ty) != 1:
-      check_int_value(cc, e, t)
+      if is_flonum(ty) | is_flonum(et):
+         if (is_integer(et) == 0) & (is_flonum(et) == 0):
+            die_at(cc, t, "cannot convert to or from floating point")
+         if (is_integer(ty) == 0) & (is_flonum(ty) == 0):
+            die_at(cc, t, "cannot convert to or from floating point")
+         if is_long_double(et):
+            unsupported(cc, t, "long double")
+         fp_guard(cc, ty, t)
+         if is_flonum(et):
+            fp_guard(cc, et, t)
+      else:
+         check_int_value(cc, e, t)
    n = new_node(cc, 29, t)
    store64(n + 8, ty)
    store64(n + 16, e)
@@ -3263,6 +3780,8 @@ fun new_cast(cc, e, ty, t):
 # implicit conversion of e to type ty
 fun convert(cc, e, ty, t):
    et = load64(e + 8)
+   if is_long_double(ty) | is_long_double(et):
+      unsupported(cc, t, "long double")
    if is_record(ty):
       if is_record(et) == 0:
          die_at(cc, t, "expected a struct or union value")
@@ -3305,7 +3824,26 @@ fun unary_node(cc, kind, l, ty, t):
    return n
 
 # arithmetic and comparison with the usual conversions
+fun fp_usual_binary(cc, kind, l, r, t):
+   if (kind >= 19) & (kind <= 24):
+      die_at(cc, t, "this operator needs integers")
+   check_arith(cc, l, t)
+   check_arith(cc, r, t)
+   lt = promoted_type(cc, l)
+   rt = promoted_type(cc, r)
+   if is_long_double(lt) | is_long_double(rt):
+      unsupported(cc, t, "long double")
+   ct = common_type(cc, lt, rt)
+   fp_guard(cc, ct, t)
+   l = convert(cc, l, ct, t)
+   r = convert(cc, r, ct, t)
+   if (kind >= 25) & (kind <= 28):
+      return binary_node(cc, kind, l, r, ty_int(cc), t)
+   return binary_node(cc, kind, l, r, ct, t)
+
 fun usual_binary(cc, kind, l, r, t):
+   if is_flonum(load64(l + 8)) | is_flonum(load64(r + 8)):
+      return fp_usual_binary(cc, kind, l, r, t)
    check_int_value(cc, l, t)
    check_int_value(cc, r, t)
    lt = promoted_type(cc, l)
@@ -3500,8 +4038,8 @@ fun post_incdec(cc, n, sign, t):
    if is_scalar(ty) == 0:
       die_at(cc, t, "increment of a non-scalar")
    if is_flonum(ty):
-      unsupported(cc, t, "floating point")
-   if is_bitfield(n) | (load64(ty) == 2):
+      fp_guard(cc, ty, t)
+   if is_bitfield(n) | (load64(ty) == 2) | is_flonum(ty):
       return post_via_temp(cc, n, sign, t)
    delta = sign
    if load64(ty) == 10:
@@ -3553,7 +4091,7 @@ fun assign(cc):
 fun check_cond(cc, n, t):
    ty = load64(n + 8)
    if is_flonum(ty):
-      unsupported(cc, t, "floating point")
+      fp_guard(cc, ty, t)
    if (load64(ty) == 1) | is_record(ty):
       die_at(cc, t, "condition must be a scalar")
    return 0
@@ -3786,6 +4324,13 @@ fun unary_op(cc, c, e, t):
    if c == 33:
       check_cond(cc, e, t)
       return unary_node(cc, 12, e, ty_int(cc), t)
+   if is_flonum(load64(e + 8)):
+      if c == 126:
+         die_at(cc, t, "this operator needs an integer")
+      fp_guard(cc, load64(e + 8), t)
+      if c == 45:
+         return unary_node(cc, 14, e, load64(e + 8), t)
+      return e
    check_int_value(cc, e, t)
    ty = promoted_type(cc, e)
    if is_integer(ty) == 0:
@@ -3915,11 +4460,7 @@ fun func_of(cc, n, t):
 fun call_arg(cc, p, ft, t):
    a = assign(cc)
    aty = load64(a + 8)
-   if is_flonum(aty):
-      unsupported(cc, t, "floating point arguments")
    if p != 0:
-      if is_flonum(p):
-         unsupported(cc, t, "floating point arguments")
       a = convert(cc, a, p, t)
    else:
       if (load64(ft + 56) & 17) == 0:
@@ -3930,7 +4471,12 @@ fun call_arg(cc, p, ft, t):
       else:
          if has_base(aty) | (load64(aty) == 11):
             a = convert(cc, a, decay_type(cc, aty), t)
+         if load64(aty) == 7:
+            a = convert(cc, a, load64(cc + 608), t)
    at = load64(a + 8)
+   if is_flonum(at):
+      fp_guard(cc, at, t)
+   refuse_hfa(cc, at, t)
    if is_record(at):
       if load64(at + 8) > 16:
          store64(a + 80, temp_local(cc, at))
@@ -3941,7 +4487,8 @@ fun call_expr(cc, fn, t):
    ft = func_of(cc, fn, t)
    ret = load64(ft + 32)
    if is_flonum(ret):
-      unsupported(cc, t, "floating point return values")
+      fp_guard(cc, ret, t)
+   refuse_hfa(cc, ret, t)
    p = load64(ft + 48)
    head = 0
    tail = 0
@@ -4020,6 +4567,8 @@ fun primary(cc):
    k = load64(t)
    if k == 3:
       advance(cc)
+      if is_fp_literal(cc, t):
+         return fp_literal(cc, t)
       st = alloc(cc, 24)
       v = int_literal(cc, t, st)
       return new_num(cc, v, literal_type(cc, v, st), t)
@@ -4138,7 +4687,10 @@ fun builtin_va(cc, w, t):
       expect(cc, 44)
       ty = typename(cc)
       if is_flonum(ty):
-         unsupported(cc, t, "floating point va_arg")
+         if load64(ty) == 7:
+            die_at(cc, t, "a float is passed as double here; use va_arg(ap, double)")
+         fp_guard(cc, ty, t)
+      refuse_hfa(cc, ty, t)
       if load64(ty + 8) < 0:
          die_at(cc, t, "va_arg of an incomplete type")
       n = unary_node(cc, 37, ap, ty, t)
@@ -4672,6 +5224,14 @@ fun write_entry(cc, o, x):
    drop_relocs(o, off, sz)
    if is_record(ty):
       return copy_image(cc, o, off, e, sz)
+   from_float = 0
+   if load64(e) == 29:
+      from_float = is_flonum(load64(load64(e + 16) + 8))
+   if is_flonum(ty) | is_flonum(load64(e + 8)) | from_float:
+      if is_flonum(ty) == 0:
+         unsupported(cc, load64(e + 64), "a floating constant as a static integer initializer")
+      put_bytes(img + off, float_const(cc, e), sz)
+      return 0
    if is_const(e):
       put_bytes(img + off, eval(cc, e), sz)
       return 0
@@ -5340,6 +5900,8 @@ fun is_addr_type(ty):
 
 # x<rt> = value of type ty at address x<rn>
 fun emit_load(cc, rt, rn, ty):
+   if is_long_double(ty):
+      die("not supported yet: long double")
    if is_addr_type(ty):
       return emit_mov(cc, rt, rn)
    if load64(ty) == 1:
@@ -5351,6 +5913,8 @@ fun emit_store(cc, rt, rn, size):
    return emit_mem(cc, store_op(size), rt, rn, 0, size)
 
 fun emit_load_local(cc, rt, off, ty):
+   if is_long_double(ty):
+      die("not supported yet: long double")
    size = load64(ty + 8)
    signed = is_signed_type(ty)
    if off <= 256:
@@ -5368,6 +5932,8 @@ fun emit_store_local(cc, r, off, size):
 # make x0 hold a properly extended value of type ty
 fun emit_extend(cc, ty):
    k = load64(ty)
+   if (k == 7) | (k == 8):
+      return 0
    if k == 2:
       emit(cc, 4043309087)
       return emit(cc, 2594113504)
@@ -5391,6 +5957,8 @@ fun emit_extend(cc, ty):
 
 # is x0 (a value of type from) already a correct value of type to?
 fun cast_is_free(from, to):
+   if is_flonum(from) | is_flonum(to):
+      return 0
    if load64(to) == 2:
       return load64(from) == 2
    if load64(to) == 10:
@@ -5781,6 +6349,10 @@ fun cond_code(k, u):
 fun gen_binary(cc, n):
    k = load64(n)
    ty = load64(n + 8)
+   operand = load64(load64(n + 16) + 8)
+   if is_flonum(operand):
+      gen_operands(cc, n)
+      return fp_call(cc, fp_binary_name(k, load64(operand) == 7))
    if gen_binary_imm(cc, n) == 1:
       return emit_extend(cc, ty)
    gen_operands(cc, n)
@@ -5819,6 +6391,8 @@ fun emit_cset(cc, cond):
 # branch to label when the value of n is zero (want 0) or non-zero (want 1)
 fun gen_branch_on(cc, n, want, label):
    gen_expr(cc, n)
+   if is_flonum(load64(n + 8)):
+      fp_truth(cc, load64(n + 8))
    return emit_branch(cc, 1 + want, label)
 
 fun gen_logical(cc, n):
@@ -5858,6 +6432,8 @@ fun gen_cast(cc, n):
    gen_expr(cc, e)
    if load64(ty) == 1:
       return 0
+   if is_flonum(load64(e + 8)) | is_flonum(ty):
+      return gen_fp_cast(cc, load64(e + 8), ty)
    if cast_is_free(load64(e + 8), ty):
       return 0
    return emit_extend(cc, ty)
@@ -5865,6 +6441,13 @@ fun gen_cast(cc, n):
 fun gen_unary(cc, n):
    k = load64(n)
    gen_expr(cc, load64(n + 16))
+   from = load64(load64(n + 16) + 8)
+   if is_flonum(from):
+      if k == 14:
+         if load64(from) == 7:
+            return fp_call(cc, "__ps_fneg")
+         return fp_call(cc, "__ps_dneg")
+      fp_truth(cc, from)
    if k == 12:
       emit(cc, 4043309087)
       return emit_cset(cc, 0)
@@ -5939,10 +6522,17 @@ fun gen_va_start(cc, n):
    emit_mem(cc, 4177526784, 0, 1, 0, 8)
    emit_local_addr(cc, 0, local_off(load64(f + 96)) - 64)
    emit_mem(cc, 4177526784, 0, 1, 8, 8)
-   emit_mem(cc, 4177526784, 31, 1, 16, 8)
+   if load64(cc + 1016) != 0:
+      emit_mem(cc, 4177526784, 31, 1, 16, 8)
+      emit_imm(cc, 0, 0 - (8 - ngrn) * 8)
+      emit_mem(cc, 3103784960, 0, 1, 24, 4)
+      return emit_mem(cc, 3103784960, 31, 1, 28, 4)
+   emit_local_addr(cc, 0, local_off(load64(f + 96)) - 192)
+   emit_mem(cc, 4177526784, 0, 1, 16, 8)
    emit_imm(cc, 0, 0 - (8 - ngrn) * 8)
    emit_mem(cc, 3103784960, 0, 1, 24, 4)
-   return emit_mem(cc, 3103784960, 31, 1, 28, 4)
+   emit_imm(cc, 0, 0 - (8 - load64(cc + 1008)) * 16)
+   return emit_mem(cc, 3103784960, 0, 1, 28, 4)
 
 # x0 = address of the next variadic argument of size bytes
 fun gen_va_next(cc, size, align16):
@@ -5982,7 +6572,10 @@ fun gen_va_arg(cc, n):
          gen_va_next(cc, 8, 0)
          return emit_mem(cc, 4181721088, 0, 0, 0, 8)
       return gen_va_next(cc, size, load64(ty + 88) == 16)
-   gen_va_next(cc, size, 0)
+   if is_flonum(ty):
+      fp_call(cc, "__ps_vadbl")
+   else:
+      gen_va_next(cc, size, 0)
    return emit_load(cc, 0, 0, ty)
 
 fun gen_expr(cc, n):
@@ -6060,8 +6653,19 @@ fun arg_place(cc, ty, ly):
       if size <= 16:
          pieces = (size + 7) / 8
          align16 = load64(ty + 88) == 16
+   store64(ly + 48, 0)
    if is_flonum(ty):
-      die("floating point is not supported yet")
+      store64(ly + 32, 1)
+      store64(ly + 48, 1)
+      nsrn = load64(ly + 40)
+      if nsrn < 8:
+         store64(ly + 16, nsrn)
+         store64(ly + 40, nsrn + 1)
+         return 0
+      store64(ly + 16, 0 - 1)
+      store64(ly + 24, nsaa)
+      store64(ly + 8, nsaa + 8)
+      return 0
    if align16:
       ngrn = ((ngrn + 1) / 2) * 2
    store64(ly + 32, pieces)
@@ -6112,7 +6716,7 @@ fun emit_load_sp(cc, r, off):
 
 # move pushed pieces into registers and the outgoing stack area
 fun place_args(cc, args, total, area):
-   ly = alloc(cc, 40)
+   ly = alloc(cc, 56)
    a = args
    k = 0
    cyc a != 0:
@@ -6122,7 +6726,11 @@ fun place_args(cc, args, total, area):
       cyc j < load64(ly + 32):
          src = area + 16 * (total - 1 - k)
          if reg >= 0:
-            emit_load_sp(cc, reg + j, src)
+            if load64(ly + 48) != 0:
+               emit_load_sp(cc, 9, src)
+               emit_to_fp(cc, reg, 9)
+            else:
+               emit_load_sp(cc, reg + j, src)
          else:
             emit_load_sp(cc, 9, src)
             emit_mem(cc, 4177526784, 9, 31, load64(ly + 24) + 8 * j, 8)
@@ -6132,7 +6740,7 @@ fun place_args(cc, args, total, area):
    return 0
 
 fun stack_area(cc, args):
-   ly = alloc(cc, 40)
+   ly = alloc(cc, 56)
    a = args
    cyc a != 0:
       arg_place(cc, load64(a + 8), ly)
@@ -6172,6 +6780,8 @@ fun gen_call(cc, n):
    return gen_call_result(cc, n, ret)
 
 fun gen_call_result(cc, n, ret):
+   if is_flonum(ret):
+      return emit_from_fp(cc, 0, 0)
    if is_record(ret) == 0:
       return emit_extend(cc, ret)
    buf = load64(n + 40)
@@ -6301,6 +6911,8 @@ fun gen_return(cc, n):
       ret = load64(load64(f + 8) + 32)
       if is_record(ret):
          gen_return_record(cc, ret)
+      if is_flonum(ret):
+         emit_to_fp(cc, 0, 0)
    return emit_branch(cc, 0, load64(cc + 336))
 
 fun gen_return_record(cc, ret):
@@ -6344,6 +6956,9 @@ fun store_param_reg(cc, o, ly):
    if reg < 0:
       return 0
    size = load64(ty + 8)
+   if load64(ly + 48) != 0:
+      emit_from_fp(cc, 9, reg)
+      return emit_store_local(cc, 9, local_off(o), size)
    if is_record(ty) == 0:
       return emit_store_local(cc, reg, local_off(o), size)
    if size > 16:
@@ -6388,14 +7003,15 @@ fun store_params(cc, o):
       n = n + 1
       p = load64(p + 80)
    arr = load64(o + 64)
-   ly = alloc(cc, 40)
+   ly = alloc(cc, 56)
    i = 0
    cyc i < n:
       store_param_reg(cc, load64(arr + i * 8), ly)
       i = i + 1
    store64(cc + 696, load64(ly))
    store64(cc + 704, load64(ly + 8))
-   ly = alloc(cc, 40)
+   store64(cc + 1008, load64(ly + 40))
+   ly = alloc(cc, 56)
    i = 0
    cyc i < n:
       store_param_rest(cc, load64(arr + i * 8), ly)
@@ -6409,6 +7025,12 @@ fun save_varargs(cc, area):
    cyc i < 8:
       emit_mem(cc, 4177526784, i, 9, i * 8, 8)
       i = i + 1
+   if load64(cc + 1016) == 0:
+      # str q<i>, [x9, #64 + 16 i]
+      i = 0
+      cyc i < 8:
+         emit(cc, 1031798784 + (4 + i) * 1024 + 9 * 32 + i)
+         i = i + 1
    return 0
 
 fun gen_function(cc, o, body):
@@ -7102,7 +7724,7 @@ fun harmless_f(a):
 fun harmless_m(a):
    if starts(a, "-march=armv") | starts(a, "-mcpu=") | starts(a, "-mtune="):
       return 1
-   if in_words(" -mbranch-protection=none -mno-outline-atomics -moutline-atomics -mgeneral-regs-only -mcmodel=small -mcmodel=tiny -mlittle-endian -mabi=lp64 -mno-strict-align", a):
+   if in_words(" -mbranch-protection=none -mno-outline-atomics -moutline-atomics -mcmodel=small -mcmodel=tiny -mlittle-endian -mabi=lp64 -mno-strict-align", a):
       return 1
    return in_words(" -mfix-cortex-a53-835769 -mfix-cortex-a53-843419 -mno-fix-cortex-a53-835769 -mno-fix-cortex-a53-843419 -msign-return-address=none -mharden-sls=none", a)
 
@@ -7161,6 +7783,9 @@ fun simple_option(cc, op, a):
       return 1
    if seq(a, "-c"):
       store64(op + 72, 1)
+      return 1
+   if seq(a, "-mgeneral-regs-only"):
+      store64(cc + 1016, 1)
       return 1
    if seq(a, "-nostdinc"):
       store64(op + 16, 1)
@@ -7723,6 +8348,27 @@ fun remove_temps(cc, op):
       e = load64(e + 8)
    return 0
 
+# the floating point routines live beside the compiler, one object per source file
+fun add_psembly(cc, argv, n):
+   d = program_dir(cc)
+   if (d == 0) | (load64(cc + 1016) != 0):
+      return n
+   names = "pfp_double.o pfp_float.o pfp_convert.o pfp_varargs.o "
+   i = 0
+   start = 0
+   cyc load8(names + i) != 0:
+      if load8(names + i) == 32:
+         name = dup_n(cc, names + start, i - start)
+         p = join3(cc, d, "/psembly/", name)
+         if file_exists(p) == 0:
+            p = join3(cc, d, "/../lib/proar/psembly/", name)
+         if file_exists(p):
+            store64(argv + n * 8, p)
+            n = n + 1
+         start = i + 1
+      i = i + 1
+   return n
+
 fun run_linker(cc, op, out, env):
    argv = alloc(cc, 64016)
    linker = find_linker(cc, op)
@@ -7743,6 +8389,7 @@ fun run_linker(cc, op, out, env):
       store64(argv + n * 8, p)
       n = n + 1
       e = load64(e + 8)
+   n = add_psembly(cc, argv, n)
    store64(argv + n * 8, 0)
    pid = syscall(220, 17, 0, 0, 0, 0)
    if pid < 0:

@@ -87,6 +87,27 @@ Signed overflow wraps (`-fwrapv`) and plain `char` is unsigned, as on ARM64. Any
 column. Structs, classes, references, pointers, arrays, `switch` and floats are
 not converted yet. CI compares it with g++. It is not wired into `-module` yet.
 
+## P (Phoenix) Manifest Manager, plinker and psembly
+
+Every `P` in these folder names stands for Phoenix.
+
+| Part | Where | Does |
+| :--- | :--- | :--- |
+| P Manifest Manager | `tools/proar_pmanifest.inq`, `pmanifest/Blueprint/*.bp` | reads one blueprint at a time, writes one Ninja file per module, then `build.ninja` |
+| plinker | `tools/proar_plinker.inq`, `plinker/*.ld` | links by a linker script; CI compares it with GNU ld byte for byte |
+| psembly | `tools/proar_psembly.inq`, `psembly/*.s` | floating point routines that `proar_cc1` calls |
+
+```sh
+proar_pmanifest --tools "$PREFIX/bin" pmanifest/Blueprint
+proar_ninja build out/build.ninja
+```
+
+`kernel: true` images accept only modules built with `general_regs_only`, so no
+floating point reaches a kernel image. `long double` and structs made only of
+floating point members passed by value are refused. The kernel example shows
+layout only: it does not boot, because there is no general assembler for
+start-up code yet.
+
 ## Progress & Roadmap
 
 **Latest verified C11 / Linux 6.18 (`17-qpr2`) ARM64 sweep (`v36i`):**

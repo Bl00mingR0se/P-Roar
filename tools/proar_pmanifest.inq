@@ -1,0 +1,823 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
+# proar_pmanifest: P (Phoenix) Manifest Manager. Coordinates the kernel flow.
+# It reads the blueprint files of one folder (pmanifest/Blueprint/*.bp), one at
+# a time, writes one Ninja fragment per module into OUT/plan/, and then writes
+# OUT/build.ninja, which includes them. Ninja runs psembly, proar_cc1 and
+# proar_plinker from those fragments; when a blueprint, the folder or this tool
+# changes, Ninja runs this tool again first.
+# A module that breaks is found by its own file: OUT/plan/<module>.ninja.
+#
+# usage (from the project root):
+#   proar_pmanifest --tools DIR [--out DIR] BLUEPRINT_DIR
+#   proar_ninja build OUT/build.ninja
+#
+# Blueprint syntax (strict; anything unknown stops the run):
+#   psembly_object { name: "x", srcs: ["a.s"], general_regs_only: true }
+#   cc_object      { name: "y", srcs: ["b.c"], cflags: ["-O2"], general_regs_only: true }
+#   plinker_image  { name: "z.elf", script: "plinker/kernel.ld", objs: ["x", "y"],
+#                    binary: "z.img", kernel: true }
+# objs keeps its order: it is the link order. A kernel image accepts only
+# modules with general_regs_only, so no floating point can get into it.
+#
+# st slots: 0 arena cur  8 arena end  16 out dir  24 tools dir  32 blueprint dir
+#   40 modules  48 module count  56 text  64 size  72 position  80 line  88 file
+#   96 token  104 token length  112 token kind (0 end, 1 word, 2 string, 3 punct)
+#   120 blueprint names  128 blueprint count
+# module (112 B): 0 name, 8 type (1 psembly, 2 cc, 3 image), 16 general_regs_only,
+#   24 kernel, 32 srcs or objs, 40 their count, 48 cflags, 56 cflag count,
+#   64 script, 72 binary, 80 file, 88 line, 96 keys seen
+
+# ---------------------------------------------------------------- basics
+fun slen(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
+
+fun eput(s):
+   syscall(64, 2, s, slen(s))
+   return 0
+
+fun eput_num(v):
+   if v >= 10:
+      eput_num(v / 10)
+   digits = "0123456789"
+   syscall(64, 2, digits + v % 10, 1)
+   return 0
+
+fun quit():
+   syscall(94, 1)
+   return 0
+
+fun die(msg, detail):
+   eput("proar_pmanifest: error: ")
+   eput(msg)
+   eput(detail)
+   eput("\n")
+   quit()
+   return 0
+
+fun fail_at(file, line, msg, detail):
+   eput("proar_pmanifest: ")
+   eput(file)
+   eput(":")
+   eput_num(line)
+   eput(": error: ")
+   eput(msg)
+   eput(detail)
+   eput("\n")
+   quit()
+   return 0
+
+fun fail(st, msg, detail):
+   return fail_at(load64(st + 88), load64(st + 80), msg, detail)
+
+fun map_mem(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if (p < 0) & (p > (0 - 4096)):
+      die("out of memory", "")
+   return p
+
+fun alloc(st, n):
+   p = load64(st)
+   q = p + ((n + 15) & (0 - 16))
+   if q > load64(st + 8):
+      die("out of memory (arena)", "")
+   store64(st, q)
+   return p
+
+fun same(a, b):
+   i = 0
+   cyc load8(a + i) == load8(b + i):
+      if load8(a + i) == 0:
+         return 1
+      i = i + 1
+   return 0
+
+fun dup_n(st, p, n):
+   q = alloc(st, n + 1)
+   i = 0
+   cyc i < n:
+      store8(q + i, load8(p + i))
+      i = i + 1
+   store8(q + n, 0)
+   return q
+
+fun join(st, a, b, c):
+   na = slen(a)
+   nb = slen(b)
+   nc = slen(c)
+   q = alloc(st, na + nb + nc + 1)
+   i = 0
+   cyc i < na:
+      store8(q + i, load8(a + i))
+      i = i + 1
+   i = 0
+   cyc i < nb:
+      store8(q + na + i, load8(b + i))
+      i = i + 1
+   i = 0
+   cyc i < nc:
+      store8(q + na + nb + i, load8(c + i))
+      i = i + 1
+   store8(q + na + nb + nc, 0)
+   return q
+
+# ---------------------------------------------------------------- what may be written
+fun plain_char(c):
+   if (c >= 97) & (c <= 122):
+      return 1
+   if (c >= 65) & (c <= 90):
+      return 1
+   if (c >= 48) & (c <= 57):
+      return 1
+   return (c == 95) | (c == 46) | (c == 45)
+
+# a module or file name: letters, digits, _ . - and not starting with . or -
+fun good_name(s):
+   if (load8(s) == 0) | (load8(s) == 46) | (load8(s) == 45):
+      return 0
+   i = 0
+   cyc load8(s + i) != 0:
+      if plain_char(load8(s + i)) == 0:
+         return 0
+      i = i + 1
+   return 1
+
+# a path: names joined by /, none of them "..". Nothing a shell or Ninja reads specially.
+fun good_path(s, absolute_ok):
+   if load8(s) == 0:
+      return 0
+   if (load8(s) == 47) & (absolute_ok == 0):
+      return 0
+   if load8(s) == 45:
+      return 0
+   i = 0
+   cyc load8(s + i) != 0:
+      c = load8(s + i)
+      if (plain_char(c) == 0) & (c != 47) & (c != 43):
+         return 0
+      start = i == 0
+      if i > 0:
+         start = load8(s + i - 1) == 47
+      if start & (c == 46):
+         if load8(s + i + 1) == 46:
+            if (load8(s + i + 2) == 0) | (load8(s + i + 2) == 47):
+               return 0
+      i = i + 1
+   return 1
+
+fun good_flag(s):
+   if load8(s) != 45:
+      return 0
+   c = load8(s + 1)
+   # output, input-kind and dependency flags belong to this tool
+   if (c == 111) | (c == 99) | (c == 69) | (c == 83) | (c == 77) | (c == 0):
+      return 0
+   i = 1
+   cyc load8(s + i) != 0:
+      d = load8(s + i)
+      if (plain_char(d) == 0) & (d != 61) & (d != 43) & (d != 44) & (d != 47):
+         return 0
+      i = i + 1
+   return 1
+
+# ---------------------------------------------------------------- files
+fun read_into(st, path, buf, max):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      die("cannot open ", path)
+   n = 0
+   r = 1
+   cyc r > 0:
+      r = syscall(63, fd, buf + n, max - n)
+      if r < 0:
+         die("cannot read ", path)
+      n = n + r
+      if n >= max:
+         die("file too large: ", path)
+   syscall(57, fd)
+   return n
+
+fun make_dir(path):
+   r = syscall(34, 0 - 100, path, 493)
+   if (r < 0) & (r != (0 - 17)):
+      die("cannot make the folder ", path)
+   return 0
+
+fun make_dirs(st, path):
+   n = slen(path)
+   i = 1
+   cyc i < n:
+      if load8(path + i) == 47:
+         make_dir(dup_n(st, path, i))
+      i = i + 1
+   make_dir(path)
+   return 0
+
+# a text being built: 0 buffer, 8 used
+fun text_new():
+   t = map_mem(4096)
+   store64(t, map_mem(1048576))
+   store64(t + 8, 0)
+   return t
+
+fun add(t, s):
+   n = load64(t + 8)
+   i = 0
+   cyc load8(s + i) != 0:
+      if n >= 1048575:
+         die("generated file too large", "")
+      store8(load64(t) + n, load8(s + i))
+      n = n + 1
+      i = i + 1
+   store64(t + 8, n)
+   return 0
+
+fun add2(t, a, b):
+   add(t, a)
+   return add(t, b)
+
+fun add3(t, a, b, c):
+   add(t, a)
+   add(t, b)
+   return add(t, c)
+
+fun save(t, path):
+   fd = syscall(56, 0 - 100, path, 577, 420)
+   if fd < 0:
+      die("cannot create ", path)
+   done = 0
+   cyc done < load64(t + 8):
+      w = syscall(64, fd, load64(t) + done, load64(t + 8) - done)
+      if w <= 0:
+         die("cannot write ", path)
+      done = done + w
+   syscall(57, fd)
+   return 0
+
+fun move(from, to):
+   if syscall(276, 0 - 100, from, 0 - 100, to, 0) < 0:
+      die("cannot rename onto ", to)
+   return 0
+
+# ---------------------------------------------------------------- the blueprint folder
+fun before(a, b):
+   i = 0
+   cyc (load8(a + i) == load8(b + i)) & (load8(a + i) != 0):
+      i = i + 1
+   return load8(a + i) < load8(b + i)
+
+# the *.bp names in the folder, sorted
+fun list_blueprints(st):
+   dir = load64(st + 32)
+   fd = syscall(56, 0 - 100, dir, 16384, 0)
+   if fd < 0:
+      die("cannot open the blueprint folder ", dir)
+   names = alloc(st, 1024 * 8)
+   count = 0
+   buf = map_mem(65536)
+   r = syscall(61, fd, buf, 65536)
+   cyc r > 0:
+      off = 0
+      cyc off < r:
+         e = buf + off
+         name = e + 19
+         n = slen(name)
+         if n > 3:
+            if same(name + n - 3, ".bp"):
+               if good_name(name) == 0:
+                  die("unsupported blueprint file name: ", name)
+               if count >= 1024:
+                  die("too many blueprint files in ", dir)
+               copy = dup_n(st, name, n)
+               k = count
+               moving = 1
+               cyc moving == 1:
+                  moving = 0
+                  if k > 0:
+                     if before(copy, load64(names + (k - 1) * 8)):
+                        store64(names + k * 8, load64(names + (k - 1) * 8))
+                        k = k - 1
+                        moving = 1
+               store64(names + k * 8, copy)
+               count = count + 1
+         off = off + load8(e + 16) + load8(e + 17) * 256
+      r = syscall(61, fd, buf, 65536)
+   if r < 0:
+      die("cannot list ", dir)
+   syscall(57, fd)
+   if count == 0:
+      die("no .bp files in ", dir)
+   store64(st + 120, names)
+   store64(st + 128, count)
+   return 0
+
+# ---------------------------------------------------------------- reading blueprints
+fun skip_blank(st):
+   t = load64(st + 56)
+   n = load64(st + 64)
+   i = load64(st + 72)
+   cont = 1
+   cyc cont == 1:
+      cont = 0
+      if i < n:
+         c = load8(t + i)
+         if (c == 32) | (c == 9) | (c == 13) | (c == 10):
+            if c == 10:
+               store64(st + 80, load64(st + 80) + 1)
+            i = i + 1
+            cont = 1
+         else:
+            if (c == 47) & (i + 1 < n):
+               if load8(t + i + 1) == 47:
+                  cyc (i < n) & (load8(t + i) != 10):
+                     i = i + 1
+                  cont = 1
+               else:
+                  if load8(t + i + 1) == 42:
+                     i = i + 2
+                     open = 1
+                     cyc (open == 1) & (i < n):
+                        if load8(t + i) == 10:
+                           store64(st + 80, load64(st + 80) + 1)
+                        if (load8(t + i) == 42) & (i + 1 < n):
+                           if load8(t + i + 1) == 47:
+                              open = 0
+                              i = i + 1
+                        i = i + 1
+                     if open == 1:
+                        fail(st, "comment is not closed", "")
+                     cont = 1
+   store64(st + 72, i)
+   return 0
+
+fun word_char(c):
+   return plain_char(c) & (c != 46) & (c != 45)
+
+fun next(st):
+   skip_blank(st)
+   t = load64(st + 56)
+   n = load64(st + 64)
+   i = load64(st + 72)
+   if i >= n:
+      store64(st + 112, 0)
+      store64(st + 96, "")
+      return 0
+   c = load8(t + i)
+   if c == 34:
+      e = i + 1
+      cyc (e < n) & (load8(t + e) != 34):
+         if (load8(t + e) == 10) | (load8(t + e) == 92) | (load8(t + e) == 0):
+            fail(st, "strings cannot hold line breaks or backslashes", "")
+         e = e + 1
+      if e >= n:
+         fail(st, "string is not closed", "")
+      store64(st + 96, dup_n(st, t + i + 1, e - i - 1))
+      store64(st + 112, 2)
+      store64(st + 72, e + 1)
+      return 0
+   e = i
+   cyc (e < n) & word_char(load8(t + e)):
+      e = e + 1
+   kind = 1
+   if e == i:
+      e = i + 1
+      kind = 3
+   store64(st + 96, dup_n(st, t + i, e - i))
+   store64(st + 112, kind)
+   store64(st + 72, e)
+   return 0
+
+fun is_punct(st, s):
+   if load64(st + 112) != 3:
+      return 0
+   return same(load64(st + 96), s)
+
+fun expect(st, s):
+   next(st)
+   if is_punct(st, s) == 0:
+      fail(st, "expected ", s)
+   return 0
+
+fun string_value(st):
+   next(st)
+   if load64(st + 112) != 2:
+      fail(st, "expected a string in quotes", "")
+   return load64(st + 96)
+
+fun bool_value(st):
+   next(st)
+   if load64(st + 112) == 1:
+      if same(load64(st + 96), "true"):
+         return 1
+      if same(load64(st + 96), "false"):
+         return 0
+   fail(st, "expected true or false", "")
+   return 0
+
+# ["a", "b"] : stores the list and its count
+fun string_list(st, slot_list, slot_count):
+   list = alloc(st, 512 * 8)
+   n = 0
+   expect(st, "[")
+   next(st)
+   cyc is_punct(st, "]") == 0:
+      if load64(st + 112) != 2:
+         fail(st, "expected a string in quotes", "")
+      if n >= 512:
+         fail(st, "list too long", "")
+      store64(list + n * 8, load64(st + 96))
+      n = n + 1
+      next(st)
+      if is_punct(st, ","):
+         next(st)
+      else:
+         if is_punct(st, "]") == 0:
+            fail(st, "expected , or ]", "")
+   store64(slot_list, list)
+   store64(slot_count, n)
+   return 0
+
+fun module_at(st, i):
+   return load64(st + 40) + i * 112
+
+fun find_module(st, name):
+   i = 0
+   cyc i < load64(st + 48):
+      if same(load64(module_at(st, i)), name):
+         return module_at(st, i)
+      i = i + 1
+   return 0
+
+fun once(st, m, bit, key):
+   if (load64(m + 96) & bit) != 0:
+      fail(st, "key given twice: ", key)
+   store64(m + 96, load64(m + 96) | bit)
+   return 0
+
+fun allow(st, m, ok, key):
+   if ok == 0:
+      fail(st, "this key does not belong to this module type: ", key)
+   return 0
+
+fun read_key(st, m, key):
+   type = load64(m + 8)
+   expect(st, ":")
+   if same(key, "name"):
+      once(st, m, 1, key)
+      store64(m, string_value(st))
+      return 0
+   if same(key, "srcs"):
+      allow(st, m, type != 3, key)
+      once(st, m, 2, key)
+      return string_list(st, m + 32, m + 40)
+   if same(key, "objs"):
+      allow(st, m, type == 3, key)
+      once(st, m, 2, key)
+      return string_list(st, m + 32, m + 40)
+   if same(key, "cflags"):
+      allow(st, m, type == 2, key)
+      once(st, m, 4, key)
+      return string_list(st, m + 48, m + 56)
+   if same(key, "general_regs_only"):
+      allow(st, m, type != 3, key)
+      once(st, m, 8, key)
+      store64(m + 16, bool_value(st))
+      return 0
+   if same(key, "script"):
+      allow(st, m, type == 3, key)
+      once(st, m, 16, key)
+      store64(m + 64, string_value(st))
+      return 0
+   if same(key, "binary"):
+      allow(st, m, type == 3, key)
+      once(st, m, 32, key)
+      store64(m + 72, string_value(st))
+      return 0
+   if same(key, "kernel"):
+      allow(st, m, type == 3, key)
+      once(st, m, 64, key)
+      store64(m + 24, bool_value(st))
+      return 0
+   fail(st, "unknown key: ", key)
+   return 0
+
+fun check_module(st, m):
+   name = load64(m)
+   if name == 0:
+      fail(st, "a module has no name", "")
+   if good_name(name) == 0:
+      fail(st, "unsupported module name: ", name)
+   if find_module(st, name) != m:
+      fail(st, "two modules have the name ", name)
+   if load64(m + 40) == 0:
+      fail(st, "nothing to build (srcs or objs is empty) in ", name)
+   i = 0
+   cyc i < load64(m + 40):
+      s = load64(load64(m + 32) + i * 8)
+      if load64(m + 8) != 3:
+         if good_path(s, 0) == 0:
+            fail(st, "unsupported source path: ", s)
+      i = i + 1
+   i = 0
+   cyc i < load64(m + 56):
+      s = load64(load64(m + 48) + i * 8)
+      if good_flag(s) == 0:
+         fail(st, "unsupported cflag: ", s)
+      i = i + 1
+   if load64(m + 8) == 3:
+      if load64(m + 64) == 0:
+         fail(st, "a plinker_image needs a script: ", name)
+      if good_path(load64(m + 64), 0) == 0:
+         fail(st, "unsupported script path: ", load64(m + 64))
+      if load64(m + 72) != 0:
+         if good_name(load64(m + 72)) == 0:
+            fail(st, "unsupported binary name: ", load64(m + 72))
+   return 0
+
+fun module_type(st, word):
+   if same(word, "psembly_object"):
+      return 1
+   if same(word, "cc_object"):
+      return 2
+   if same(word, "plinker_image"):
+      return 3
+   fail(st, "unknown module type: ", word)
+   return 0
+
+fun read_module(st):
+   if load64(st + 112) != 1:
+      fail(st, "expected a module type", "")
+   type = module_type(st, load64(st + 96))
+   n = load64(st + 48)
+   if n >= 1024:
+      fail(st, "too many modules", "")
+   m = module_at(st, n)
+   store64(m + 8, type)
+   store64(m + 80, load64(st + 88))
+   store64(m + 88, load64(st + 80))
+   expect(st, "{")
+   next(st)
+   cyc is_punct(st, "}") == 0:
+      if load64(st + 112) != 1:
+         fail(st, "expected a key or }", "")
+      read_key(st, m, load64(st + 96))
+      next(st)
+      if is_punct(st, ","):
+         next(st)
+      else:
+         if is_punct(st, "}") == 0:
+            fail(st, "expected , or }", "")
+   store64(st + 48, n + 1)
+   check_module(st, m)
+   return 0
+
+# ---------------------------------------------------------------- Ninja fragments
+fun stem(st, path):
+   n = slen(path)
+   start = 0
+   i = 0
+   cyc i < n:
+      if load8(path + i) == 47:
+         start = i + 1
+      i = i + 1
+   end = n
+   i = start + 1
+   cyc i < n:
+      if load8(path + i) == 46:
+         end = i
+      i = i + 1
+   return dup_n(st, path + start, end - start)
+
+fun object_path(st, m, i):
+   src = load64(load64(m + 32) + i * 8)
+   dir = join(st, load64(st + 16), "/obj/", load64(m))
+   return join(st, dir, "/", join(st, stem(st, src), ".o", ""))
+
+fun fragment_path(st, m, suffix):
+   return join(st, join(st, load64(st + 16), "/plan/", load64(m)), ".ninja", suffix)
+
+fun header(t, m):
+   add3(t, "# module ", load64(m), ", from ")
+   add(t, load64(m + 80))
+   add(t, "\n")
+   return 0
+
+fun object_fragment(st, m):
+   t = text_new()
+   header(t, m)
+   rule = "cc"
+   tool = "/proar_cc1"
+   flag = "-mgeneral-regs-only"
+   if load64(m + 8) == 1:
+      rule = "psembly"
+      tool = "/proar_psembly"
+      flag = "--general-regs-only"
+   i = 0
+   cyc i < load64(m + 40):
+      out = object_path(st, m, i)
+      k = 0
+      cyc k < i:
+         if same(object_path(st, m, k), out):
+            fail_at(load64(m + 80), load64(m + 88), "two sources give the same object: ", out)
+         k = k + 1
+      add3(t, "build ", out, ": ")
+      add3(t, rule, " ", load64(load64(m + 32) + i * 8))
+      add3(t, " | ", load64(st + 24), tool)
+      add(t, "\n  flags =")
+      if load64(m + 16) == 1:
+         add2(t, " ", flag)
+      k = 0
+      cyc k < load64(m + 56):
+         add2(t, " ", load64(load64(m + 48) + k * 8))
+         k = k + 1
+      add(t, "\n")
+      i = i + 1
+   save(t, fragment_path(st, m, ".new"))
+   return 0
+
+# every output name in OUT/img must be written by one image only
+fun check_outputs(st, m, name):
+   i = 0
+   cyc i < load64(st + 48):
+      o = module_at(st, i)
+      if (o != m) & (load64(o + 8) == 3):
+         if same(load64(o), name):
+            fail_at(load64(m + 80), load64(m + 88), "two images write ", name)
+         if load64(o + 72) != 0:
+            if same(load64(o + 72), name):
+               fail_at(load64(m + 80), load64(m + 88), "two images write ", name)
+      i = i + 1
+   return 0
+
+fun image_fragment(st, m):
+   t = text_new()
+   header(t, m)
+   img = join(st, load64(st + 16), "/img/", "")
+   elf = join(st, img, load64(m), "")
+   binary = 0
+   if load64(m + 72) != 0:
+      check_outputs(st, m, load64(m + 72))
+      if same(load64(m + 72), load64(m)):
+         fail_at(load64(m + 80), load64(m + 88), "binary has the image's own name: ", load64(m))
+      binary = join(st, img, load64(m + 72), "")
+   check_outputs(st, m, load64(m))
+   add2(t, "build ", elf)
+   if binary != 0:
+      add2(t, " ", binary)
+   add(t, ": plink")
+   i = 0
+   cyc i < load64(m + 40):
+      want = load64(load64(m + 32) + i * 8)
+      o = find_module(st, want)
+      if o == 0:
+         fail_at(load64(m + 80), load64(m + 88), "objs names a module that does not exist: ", want)
+      if load64(o + 8) == 3:
+         fail_at(load64(m + 80), load64(m + 88), "objs names an image, not an object module: ", want)
+      if (load64(m + 24) == 1) & (load64(o + 16) == 0):
+         fail_at(load64(m + 80), load64(m + 88), "a kernel image needs general_regs_only on module ", want)
+      k = 0
+      cyc k < i:
+         if same(load64(load64(m + 32) + k * 8), want):
+            fail_at(load64(m + 80), load64(m + 88), "objs names a module twice: ", want)
+         k = k + 1
+      k = 0
+      cyc k < load64(o + 40):
+         add2(t, " ", object_path(st, o, k))
+         k = k + 1
+      i = i + 1
+   add3(t, " | ", load64(m + 64), " ")
+   add2(t, load64(st + 24), "/proar_plinker")
+   add2(t, "\n  script = ", load64(m + 64))
+   add2(t, "\n  elf = ", elf)
+   add(t, "\n  binopt =")
+   if binary != 0:
+      add2(t, " --binary ", binary)
+   add(t, "\n")
+   save(t, fragment_path(st, m, ".new"))
+   return 0
+
+fun write_top(st):
+   t = text_new()
+   tools = load64(st + 24)
+   out = load64(st + 16)
+   dir = load64(st + 32)
+   add(t, "# written by proar_pmanifest; do not edit\nninja_required_version = 1.7\n\n")
+   add3(t, "rule psembly\n  command = ", tools, "/proar_psembly $flags -o $out $in\n  description = PSEMBLY $out\n")
+   add3(t, "rule cc\n  command = ", tools, "/proar_cc1 $flags -MD -MF $out.d -c $in -o $out\n  depfile = $out.d\n  description = CC $out\n")
+   add3(t, "rule plink\n  command = ", tools, "/proar_plinker -T $script -o $elf $binopt $in\n  description = PLINK $elf\n")
+   add3(t, "rule pmanifest\n  command = ", tools, "/proar_pmanifest --tools ")
+   add3(t, tools, " --out ", out)
+   add3(t, " ", dir, "\n  generator = 1\n  description = PMANIFEST\n\n")
+   add3(t, "build ", out, "/build.ninja: pmanifest | ")
+   add(t, dir)
+   i = 0
+   cyc i < load64(st + 128):
+      add3(t, " ", dir, "/")
+      add(t, load64(load64(st + 120) + i * 8))
+      i = i + 1
+   add3(t, " ", tools, "/proar_pmanifest\n")
+   # a blueprint that has been deleted must rerun this tool, not stop Ninja
+   i = 0
+   cyc i < load64(st + 128):
+      add3(t, "build ", dir, "/")
+      add2(t, load64(load64(st + 120) + i * 8), ": phony\n")
+      i = i + 1
+   add(t, "\n")
+   i = 0
+   cyc i < load64(st + 48):
+      add3(t, "include ", fragment_path(st, module_at(st, i), ""), "\n")
+      i = i + 1
+   save(t, join(st, out, "/build.ninja", ".new"))
+   return 0
+
+# ---------------------------------------------------------------- command line
+fun usage():
+   eput("usage: proar_pmanifest --tools DIR [--out DIR] BLUEPRINT_DIR\n")
+   quit()
+   return 0
+
+fun read_args(st):
+   buf = map_mem(65536)
+   n = read_into(st, "/proc/self/cmdline", buf, 65536)
+   i = 0
+   k = 0
+   waiting = 0
+   cyc i < n:
+      a = buf + i
+      if k > 0:
+         if waiting != 0:
+            store64(st + waiting, a)
+            waiting = 0
+         else:
+            if same(a, "--tools"):
+               waiting = 24
+            else:
+               if same(a, "--out"):
+                  waiting = 16
+               else:
+                  if (load8(a) == 45) | (load64(st + 32) != 0):
+                     usage()
+                  store64(st + 32, a)
+      k = k + 1
+      i = i + slen(a) + 1
+   if (load64(st + 24) == 0) | (load64(st + 32) == 0) | (waiting != 0):
+      usage()
+   if good_path(load64(st + 24), 1) == 0:
+      die("unsupported --tools path: ", load64(st + 24))
+   if good_path(load64(st + 16), 1) == 0:
+      die("unsupported --out path: ", load64(st + 16))
+   if good_path(load64(st + 32), 1) == 0:
+      die("unsupported blueprint folder path: ", load64(st + 32))
+   return 0
+
+fun main_entry():
+   st = map_mem(4096)
+   arena = map_mem(67108864)
+   store64(st, arena)
+   store64(st + 8, arena + 67108864)
+   store64(st + 16, "out")
+   store64(st + 40, map_mem(1024 * 112))
+   read_args(st)
+   list_blueprints(st)
+   make_dirs(st, join(st, load64(st + 16), "/plan", ""))
+   # ---- one blueprint at a time; object modules are written as soon as read ----
+   buf = map_mem(1048576)
+   i = 0
+   cyc i < load64(st + 128):
+      path = join(st, load64(st + 32), "/", load64(load64(st + 120) + i * 8))
+      store64(st + 56, buf)
+      store64(st + 64, read_into(st, path, buf, 1048576))
+      store64(st + 72, 0)
+      store64(st + 80, 1)
+      store64(st + 88, path)
+      next(st)
+      cyc load64(st + 112) != 0:
+         first = load64(st + 48)
+         read_module(st)
+         if load64(module_at(st, first) + 8) != 3:
+            object_fragment(st, module_at(st, first))
+         next(st)
+      i = i + 1
+   if load64(st + 48) == 0:
+      die("the blueprints define no modules", "")
+   # ---- images last: every module they name is known now ----
+   i = 0
+   cyc i < load64(st + 48):
+      if load64(module_at(st, i) + 8) == 3:
+         image_fragment(st, module_at(st, i))
+      i = i + 1
+   write_top(st)
+   # ---- nothing is replaced until everything has been checked ----
+   i = 0
+   cyc i < load64(st + 48):
+      m = module_at(st, i)
+      move(fragment_path(st, m, ".new"), fragment_path(st, m, ""))
+      i = i + 1
+   move(join(st, load64(st + 16), "/build.ninja", ".new"), join(st, load64(st + 16), "/build.ninja", ""))
+   return 0
+
+main_entry()
+return 0

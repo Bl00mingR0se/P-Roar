@@ -1,0 +1,751 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
+# proar_psembly: P-Roar's assembler for the psembly/ folder, in pure Inquisition.
+# AArch64 only. It knows exactly the instructions psembly uses; anything else
+# stops with file and line. Output is an ELF64 relocatable object. The syntax is
+# a subset of GNU as, so CI compares every byte of code with GNU as.
+#
+# usage: proar_psembly [--general-regs-only] -o out.o file.s
+#
+# st slots: 0 source  8 size  16 path  24 line  32 code buffer  40 code bytes
+#   48 label list (64 B each)  56 label count  64 general-regs-only  72 pass
+#   80 operand starts (8)  144 operand lengths (8)  208 operand count  216 arena
+#   224 arena used
+# label: 0 name, 8 length, 16 offset, 24 flags (1 defined, 2 global, 4 function), 32 size
+
+# ---------------------------------------------------------------- basics
+fun slen(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
+
+fun eput(s):
+   syscall(64, 2, s, slen(s))
+   return 0
+
+fun quit():
+   syscall(94, 1)
+   return 0
+
+fun die(msg):
+   eput("proar_psembly: error: ")
+   eput(msg)
+   eput("\n")
+   quit()
+   return 0
+
+fun eput_num(st, v):
+   buf = load64(st + 216) + 65000
+   n = 0
+   cyc (v != 0) | (n == 0):
+      store8(buf + 40 - n, 48 + v % 10)
+      v = v / 10
+      n = n + 1
+   syscall(64, 2, buf + 41 - n, n)
+   return 0
+
+fun fail(st, msg):
+   eput("proar_psembly: ")
+   eput(load64(st + 16))
+   eput(":")
+   eput_num(st, load64(st + 24))
+   eput(": error: ")
+   eput(msg)
+   eput("\n")
+   quit()
+   return 0
+
+fun map_mem(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if (p < 0) & (p > (0 - 4096)):
+      die("out of memory")
+   return p
+
+# p[0..n) equals the zero-terminated s
+fun is_word(p, n, s):
+   i = 0
+   cyc i < n:
+      if load8(s + i) == 0:
+         return 0
+      if load8(p + i) != load8(s + i):
+         return 0
+      i = i + 1
+   return load8(s + n) == 0
+
+fun is_space(c):
+   return (c == 32) | (c == 9) | (c == 13)
+
+fun is_name_char(c):
+   if (c >= 97) & (c <= 122):
+      return 1
+   if (c >= 65) & (c <= 90):
+      return 1
+   if (c >= 48) & (c <= 57):
+      return 1
+   return (c == 95) | (c == 46) | (c == 36)
+
+# ---------------------------------------------------------------- labels
+fun find_label(st, p, n):
+   i = 0
+   cyc i < load64(st + 56):
+      l = load64(st + 48) + i * 64
+      if load64(l + 8) == n:
+         j = 0
+         same = 1
+         cyc (j < n) & (same == 1):
+            if load8(load64(l) + j) != load8(p + j):
+               same = 0
+            j = j + 1
+         if same == 1:
+            return l
+      i = i + 1
+   return 0
+
+fun get_label(st, p, n):
+   l = find_label(st, p, n)
+   if l != 0:
+      return l
+   c = load64(st + 56)
+   if c >= 2000:
+      fail(st, "too many labels")
+   if n == 0:
+      fail(st, "a name is missing")
+   l = load64(st + 48) + c * 64
+   store64(l, p)
+   store64(l + 8, n)
+   store64(st + 56, c + 1)
+   return l
+
+# ---------------------------------------------------------------- operands
+# register: kind * 100 + number; kind 1 x, 2 w, 3 d, 4 s; 0 = not a register
+fun reg_of(st, p, n):
+   if n < 2:
+      return 0
+   c = load8(p)
+   k = 0
+   if c == 120:
+      k = 1
+   if c == 119:
+      k = 2
+   if c == 100:
+      k = 3
+   if c == 115:
+      k = 4
+   if k == 0:
+      return 0
+   if (k == 3) | (k == 4):
+      if load64(st + 64) == 1:
+         fail(st, "floating point register used with --general-regs-only")
+   if (n == 3) & (k <= 2):
+      if (load8(p + 1) == 122) & (load8(p + 2) == 114):
+         return k * 100 + 31
+   v = 0
+   i = 1
+   cyc i < n:
+      d = load8(p + i)
+      if (d < 48) | (d > 57):
+         return 0
+      v = v * 10 + (d - 48)
+      i = i + 1
+   if n > 3:
+      return 0
+   if (k <= 2) & (v > 30):
+      return 0
+   if v > 31:
+      return 0
+   return k * 100 + v
+
+fun nops(st):
+   return load64(st + 208)
+
+fun op_at(st, i):
+   return load64(st + 80 + i * 8)
+
+fun op_len(st, i):
+   return load64(st + 144 + i * 8)
+
+fun need(st, count):
+   if nops(st) != count:
+      fail(st, "wrong number of operands")
+   return 0
+
+# register operand i of one of the two kinds given; returns kind * 100 + number
+fun reg_in(st, i, k1, k2):
+   r = reg_of(st, op_at(st, i), op_len(st, i))
+   k = r / 100
+   if (r == 0) | ((k != k1) & (k != k2)):
+      fail(st, "wrong kind of register")
+   return r
+
+fun num(r):
+   return r % 100
+
+# "#N" or "N"
+fun imm_of(st, p, n):
+   i = 0
+   if (n > 0) & (load8(p) == 35):
+      i = 1
+   if i >= n:
+      fail(st, "expected a number")
+   v = 0
+   cyc i < n:
+      d = load8(p + i)
+      if (d < 48) | (d > 57):
+         fail(st, "expected a non-negative number")
+      v = v * 10 + (d - 48)
+      if v > 1000000:
+         fail(st, "number too large")
+      i = i + 1
+   return v
+
+fun cond_of(st, p, n):
+   names = "eqnecsccmiplvsvchilsgeltgtle"
+   i = 0
+   cyc i < 14:
+      if (n == 2) & (load8(p) == load8(names + i * 2)):
+         if load8(p + 1) == load8(names + i * 2 + 1):
+            return i
+      i = i + 1
+   fail(st, "unknown condition")
+   return 0
+
+# distance in instructions to a label defined in this file
+fun branch_to(st, i, bits):
+   if load64(st + 72) == 0:
+      return 0
+   l = find_label(st, op_at(st, i), op_len(st, i))
+   if l == 0:
+      fail(st, "unknown label")
+   if (load64(l + 24) & 1) == 0:
+      fail(st, "unknown label")
+   d = (load64(l + 16) - load64(st + 40)) / 4
+   lim = 1 << (bits - 1)
+   if (d >= lim) | (d < (0 - lim)):
+      fail(st, "branch out of range")
+   return d & ((1 << bits) - 1)
+
+# ---------------------------------------------------------------- encoding
+# sf bit for x registers, type bit for d registers
+fun sf(r):
+   if (r / 100) == 1:
+      return 2147483648
+   return 0
+
+fun dbit(r):
+   if (r / 100) == 3:
+      return 4194304
+   return 0
+
+fun rrr(st, base):
+   need(st, 3)
+   d = reg_in(st, 0, 3, 4)
+   a = reg_in(st, 1, d / 100, d / 100)
+   b = reg_in(st, 2, d / 100, d / 100)
+   return base + dbit(d) + num(b) * 65536 + num(a) * 32 + num(d)
+
+fun fmov_word(st):
+   need(st, 2)
+   d = reg_of(st, op_at(st, 0), op_len(st, 0))
+   s = reg_of(st, op_at(st, 1), op_len(st, 1))
+   dk = d / 100
+   sk = s / 100
+   nd = num(s) * 32 + num(d)
+   if (dk == 3) & (sk == 1):
+      return 2657550336 + nd
+   if (dk == 1) & (sk == 3):
+      return 2657484800 + nd
+   if (dk == 4) & (sk == 2):
+      return 505872384 + nd
+   if (dk == 2) & (sk == 4):
+      return 505806848 + nd
+   fail(st, "unsupported fmov form")
+   return 0
+
+# scvtf / ucvtf: float register from integer register
+fun cvt_to_fp(st, base):
+   need(st, 2)
+   d = reg_in(st, 0, 3, 4)
+   s = reg_in(st, 1, 1, 2)
+   return base + sf(s) + dbit(d) + num(s) * 32 + num(d)
+
+# fcvtzs / fcvtzu: integer register from float register
+fun cvt_to_int(st, base):
+   need(st, 2)
+   d = reg_in(st, 0, 1, 2)
+   s = reg_in(st, 1, 3, 4)
+   return base + sf(d) + dbit(s) + num(s) * 32 + num(d)
+
+fun enc_fcvt(st):
+   need(st, 2)
+   d = reg_in(st, 0, 3, 4)
+   s = reg_in(st, 1, 3, 4)
+   if ((d / 100) == 3) & ((s / 100) == 4):
+      return 505593856 + num(s) * 32 + num(d)
+   if ((d / 100) == 4) & ((s / 100) == 3):
+      return 509755392 + num(s) * 32 + num(d)
+   fail(st, "unsupported fcvt form")
+   return 0
+
+# ldr / str / ldrsw with [xN] or [xN, #imm]
+fun enc_mem(st, kind):
+   need(st, 2)
+   t = reg_in(st, 0, 1, 2)
+   p = op_at(st, 1)
+   n = op_len(st, 1)
+   if (n < 4) | (load8(p) != 91) | (load8(p + n - 1) != 93):
+      fail(st, "expected [register] or [register, #number]")
+   p = p + 1
+   n = n - 2
+   i = 0
+   cyc (i < n) & (load8(p + i) != 44):
+      i = i + 1
+   e = i
+   cyc (e > 0) & is_space(load8(p + e - 1)):
+      e = e - 1
+   base = reg_of(st, p, e)
+   if (base / 100) != 1:
+      fail(st, "the base must be an x register")
+   off = 0
+   if i < n:
+      j = i + 1
+      cyc (j < n) & is_space(load8(p + j)):
+         j = j + 1
+      off = imm_of(st, p + j, n - j)
+   size = 8
+   if (t / 100) == 2:
+      size = 4
+   word = 0
+   if kind == 1:
+      word = 4181721088
+      if size == 4:
+         word = 3107979264
+   if kind == 2:
+      word = 4177526784
+      if size == 4:
+         word = 3103784960
+   if kind == 3:
+      if (t / 100) != 1:
+         fail(st, "ldrsw loads into an x register")
+      word = 3112173568
+      size = 4
+   if ((off / size) * size != off) | ((off / size) > 4095):
+      fail(st, "offset out of range or not aligned")
+   return word + (off / size) * 1024 + num(base) * 32 + num(t)
+
+fun enc_add(st):
+   need(st, 3)
+   d = reg_in(st, 0, 1, 1)
+   a = reg_in(st, 1, 1, 1)
+   if (num(d) == 31) | (num(a) == 31):
+      fail(st, "add does not take xzr here")
+   b = reg_of(st, op_at(st, 2), op_len(st, 2))
+   if (b / 100) == 1:
+      return 2332033024 + num(b) * 65536 + num(a) * 32 + num(d)
+   v = imm_of(st, op_at(st, 2), op_len(st, 2))
+   if v > 4095:
+      fail(st, "number too large for add")
+   return 2432696320 + v * 1024 + num(a) * 32 + num(d)
+
+fun enc_cmp(st):
+   need(st, 2)
+   a = reg_in(st, 0, 1, 1)
+   v = imm_of(st, op_at(st, 1), op_len(st, 1))
+   if (v > 4095) | (num(a) == 31):
+      fail(st, "unsupported cmp form")
+   return 4043309087 + v * 1024 + num(a) * 32
+
+fun enc_mov(st):
+   need(st, 2)
+   d = reg_in(st, 0, 1, 1)
+   s = reg_in(st, 1, 1, 1)
+   return 2852127712 + num(s) * 65536 + num(d)
+
+fun encode(st, m, n):
+   if is_word(m, n, "ret"):
+      need(st, 0)
+      return 3596551104
+   if is_word(m, n, "fmov"):
+      return fmov_word(st)
+   if is_word(m, n, "fadd"):
+      return rrr(st, 505423872)
+   if is_word(m, n, "fsub"):
+      return rrr(st, 505427968)
+   if is_word(m, n, "fmul"):
+      return rrr(st, 505415680)
+   if is_word(m, n, "fdiv"):
+      return rrr(st, 505419776)
+   if is_word(m, n, "fneg"):
+      need(st, 2)
+      d = reg_in(st, 0, 3, 4)
+      s = reg_in(st, 1, d / 100, d / 100)
+      return 505495552 + dbit(d) + num(s) * 32 + num(d)
+   if is_word(m, n, "fcmp"):
+      need(st, 2)
+      a = reg_in(st, 0, 3, 4)
+      b = reg_in(st, 1, a / 100, a / 100)
+      return 505421824 + dbit(a) + num(b) * 65536 + num(a) * 32
+   return encode_more(st, m, n)
+
+fun encode_more(st, m, n):
+   if is_word(m, n, "cset"):
+      need(st, 2)
+      d = reg_in(st, 0, 1, 2)
+      c = cond_of(st, op_at(st, 1), op_len(st, 1))
+      return 446629856 + sf(d) + (c ^ 1) * 4096 + num(d)
+   if is_word(m, n, "scvtf"):
+      return cvt_to_fp(st, 505544704)
+   if is_word(m, n, "ucvtf"):
+      return cvt_to_fp(st, 505610240)
+   if is_word(m, n, "fcvtzs"):
+      return cvt_to_int(st, 506986496)
+   if is_word(m, n, "fcvtzu"):
+      return cvt_to_int(st, 507052032)
+   if is_word(m, n, "fcvt"):
+      return enc_fcvt(st)
+   if is_word(m, n, "ldr"):
+      return enc_mem(st, 1)
+   if is_word(m, n, "str"):
+      return enc_mem(st, 2)
+   if is_word(m, n, "ldrsw"):
+      return enc_mem(st, 3)
+   if is_word(m, n, "add"):
+      return enc_add(st)
+   if is_word(m, n, "cmp"):
+      return enc_cmp(st)
+   if is_word(m, n, "mov"):
+      return enc_mov(st)
+   if is_word(m, n, "b"):
+      need(st, 1)
+      return 335544320 + branch_to(st, 0, 26)
+   if (n == 4) & (load8(m) == 98) & (load8(m + 1) == 46):
+      need(st, 1)
+      c = cond_of(st, m + 2, 2)
+      return 1409286144 + branch_to(st, 0, 19) * 32 + c
+   fail(st, "instruction is not supported")
+   return 0
+
+# ---------------------------------------------------------------- lines
+# split the operand text at commas that are outside [ ]
+fun split_operands(st, p, n):
+   store64(st + 208, 0)
+   i = 0
+   cyc (i < n) & is_space(load8(p + i)):
+      i = i + 1
+   if i >= n:
+      return 0
+   start = i
+   depth = 0
+   cyc i <= n:
+      c = 44
+      if i < n:
+         c = load8(p + i)
+      if c == 91:
+         depth = depth + 1
+      if c == 93:
+         depth = depth - 1
+      if (c == 44) & ((depth == 0) | (i == n)):
+         a = start
+         b = i
+         cyc (a < b) & is_space(load8(p + a)):
+            a = a + 1
+         cyc (b > a) & is_space(load8(p + b - 1)):
+            b = b - 1
+         k = load64(st + 208)
+         if (b == a) | (k >= 8):
+            fail(st, "bad operand list")
+         store64(st + 80 + k * 8, p + a)
+         store64(st + 144 + k * 8, b - a)
+         store64(st + 208, k + 1)
+         start = i + 1
+      i = i + 1
+   return 0
+
+fun directive(st, m, n):
+   if is_word(m, n, ".text"):
+      need(st, 0)
+      return 0
+   if is_word(m, n, ".global"):
+      need(st, 1)
+      l = get_label(st, op_at(st, 0), op_len(st, 0))
+      store64(l + 24, load64(l + 24) | 2)
+      return 0
+   if is_word(m, n, ".type"):
+      need(st, 2)
+      if is_word(op_at(st, 1), op_len(st, 1), "%function") == 0:
+         fail(st, "only %function types are supported")
+      l = get_label(st, op_at(st, 0), op_len(st, 0))
+      store64(l + 24, load64(l + 24) | 4)
+      return 0
+   if is_word(m, n, ".size"):
+      need(st, 2)
+      l = get_label(st, op_at(st, 0), op_len(st, 0))
+      if load64(st + 72) == 1:
+         store64(l + 32, load64(st + 40) - load64(l + 16))
+      return 0
+   fail(st, "directive is not supported")
+   return 0
+
+fun do_line(st, p, n):
+   i = 0
+   cyc i + 1 < n:
+      if (load8(p + i) == 47) & (load8(p + i + 1) == 47):
+         n = i
+      i = i + 1
+   cyc (n > 0) & is_space(load8(p + n - 1)):
+      n = n - 1
+   cyc (n > 0) & is_space(load8(p)):
+      p = p + 1
+      n = n - 1
+   if n == 0:
+      return 0
+   m = 0
+   cyc (m < n) & (is_space(load8(p + m)) == 0):
+      m = m + 1
+   if (m == n) & (load8(p + n - 1) == 58):
+      k = 0
+      cyc k < n - 1:
+         if is_name_char(load8(p + k)) == 0:
+            fail(st, "bad label")
+         k = k + 1
+      l = get_label(st, p, n - 1)
+      if load64(st + 72) == 0:
+         if (load64(l + 24) & 1) != 0:
+            fail(st, "label defined twice")
+         store64(l + 24, load64(l + 24) | 1)
+         store64(l + 16, load64(st + 40))
+      return 0
+   split_operands(st, p + m, n - m)
+   if load8(p) == 46:
+      return directive(st, p, m)
+   w = encode(st, p, m)
+   at = load64(st + 40)
+   if at >= 1048576:
+      fail(st, "file too large")
+   c = load64(st + 32) + at
+   store8(c, w & 255)
+   store8(c + 1, (w >> 8) & 255)
+   store8(c + 2, (w >> 16) & 255)
+   store8(c + 3, (w >> 24) & 255)
+   store64(st + 40, at + 4)
+   return 0
+
+fun run_pass(st, pass):
+   store64(st + 72, pass)
+   store64(st + 40, 0)
+   store64(st + 24, 0)
+   src = load64(st)
+   size = load64(st + 8)
+   i = 0
+   cyc i < size:
+      e = i
+      cyc (e < size) & (load8(src + e) != 10):
+         e = e + 1
+      store64(st + 24, load64(st + 24) + 1)
+      do_line(st, src + i, e - i)
+      i = e + 1
+   return 0
+
+# ---------------------------------------------------------------- ELF object
+fun put(o, off, v, n):
+   i = 0
+   cyc i < n:
+      store8(o + off + i, (v >> (i * 8)) & 255)
+      i = i + 1
+   return 0
+
+fun put_name(o, off, p, n):
+   i = 0
+   cyc i < n:
+      store8(o + off + i, load8(p + i))
+      i = i + 1
+   store8(o + off + n, 0)
+   return n + 1
+
+fun section_header(o, h, name, type, flags):
+   put(o, h, name, 4)
+   put(o, h + 4, type, 4)
+   put(o, h + 8, flags, 8)
+   return 0
+
+fun section_place(o, h, off, size, align):
+   put(o, h + 24, off, 8)
+   put(o, h + 32, size, 8)
+   put(o, h + 48, align, 8)
+   return 0
+
+fun write_object(st, path):
+   o = map_mem(4194304)
+   code = load64(st + 32)
+   size = load64(st + 40)
+   i = 0
+   cyc i < size:
+      store8(o + 64 + i, load8(code + i))
+      i = i + 1
+   symoff = 64 + ((size + 7) / 8) * 8
+   # string table is built apart, then copied behind the symbols
+   str = map_mem(1048576)
+   strn = 1
+   count = 1
+   i = 0
+   cyc i < load64(st + 56):
+      l = load64(st + 48) + i * 64
+      f = load64(l + 24)
+      if (f & 2) != 0:
+         if (f & 1) == 0:
+            fail(st, "a .global name has no label")
+         s = symoff + count * 24
+         put(o, s, strn, 4)
+         info = 16
+         if (f & 4) != 0:
+            info = 18
+         put(o, s + 4, info, 1)
+         put(o, s + 6, 1, 2)
+         put(o, s + 8, load64(l + 16), 8)
+         put(o, s + 16, load64(l + 32), 8)
+         strn = strn + put_name(str, strn, load64(l), load64(l + 8))
+         count = count + 1
+      i = i + 1
+   stroff = symoff + count * 24
+   i = 0
+   cyc i < strn:
+      store8(o + stroff + i, load8(str + i))
+      i = i + 1
+   names = stroff + strn
+   n = 1
+   n_text = n
+   n = n + put_name(o + names, n, ".text", 5)
+   n_sym = n
+   n = n + put_name(o + names, n, ".symtab", 7)
+   n_str = n
+   n = n + put_name(o + names, n, ".strtab", 7)
+   n_shs = n
+   n = n + put_name(o + names, n, ".shstrtab", 9)
+   shoff = ((names + n + 7) / 8) * 8
+   h = shoff + 64
+   section_header(o, h, n_text, 1, 6)
+   section_place(o, h, 64, size, 4)
+   h = h + 64
+   section_header(o, h, n_sym, 2, 0)
+   section_place(o, h, symoff, count * 24, 8)
+   put(o, h + 40, 3, 4)
+   put(o, h + 44, 1, 4)
+   put(o, h + 56, 24, 8)
+   h = h + 64
+   section_header(o, h, n_str, 3, 0)
+   section_place(o, h, stroff, strn, 1)
+   h = h + 64
+   section_header(o, h, n_shs, 3, 0)
+   section_place(o, h, names, n, 1)
+   put(o, 0, 1179403647, 4)
+   put(o, 4, 2, 1)
+   put(o, 5, 1, 1)
+   put(o, 6, 1, 1)
+   put(o, 16, 1, 2)
+   put(o, 18, 183, 2)
+   put(o, 20, 1, 4)
+   put(o, 40, shoff, 8)
+   put(o, 52, 64, 2)
+   put(o, 58, 64, 2)
+   put(o, 60, 5, 2)
+   put(o, 62, 4, 2)
+   total = shoff + 5 * 64
+   fd = syscall(56, 0 - 100, path, 577, 420)
+   if fd < 0:
+      die("cannot create the output file")
+   done = 0
+   cyc done < total:
+      w = syscall(64, fd, o + done, total - done)
+      if w <= 0:
+         die("cannot write the output file")
+      done = done + w
+   syscall(57, fd)
+   return 0
+
+fun read_source(st, path):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      die("cannot open the input file")
+   buf = map_mem(2097152)
+   n = 0
+   r = 1
+   cyc r > 0:
+      r = syscall(63, fd, buf + n, 2097151 - n)
+      if r < 0:
+         die("cannot read the input file")
+      n = n + r
+      if n >= 2097151:
+         die("input file too large")
+   syscall(57, fd)
+   store64(st, buf)
+   store64(st + 8, n)
+   store64(st + 16, path)
+   return 0
+
+fun usage():
+   eput("usage: proar_psembly [--general-regs-only] -o out.o file.s\n")
+   quit()
+   return 0
+
+# the command line as a list of zero-terminated strings; returns the count
+fun read_args(list):
+   buf = map_mem(65536)
+   fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
+   if fd < 0:
+      die("cannot read the command line")
+   n = 0
+   r = 1
+   cyc r > 0:
+      r = syscall(63, fd, buf + n, 65535 - n)
+      if r > 0:
+         n = n + r
+   syscall(57, fd)
+   if n >= 65535:
+      die("command line too long")
+   i = 0
+   count = 0
+   cyc i < n:
+      if count >= 64:
+         die("too many arguments")
+      store64(list + count * 8, buf + i)
+      count = count + 1
+      cyc load8(buf + i) != 0:
+         i = i + 1
+      i = i + 1
+   return count
+
+fun main_entry():
+   st = map_mem(65536)
+   store64(st + 32, map_mem(1048576))
+   store64(st + 48, map_mem(131072))
+   store64(st + 216, map_mem(65536))
+   list = map_mem(4096)
+   count = read_args(list)
+   out = 0
+   input = 0
+   i = 1
+   cyc i < count:
+      a = load64(list + i * 8)
+      if is_word(a, slen(a), "-o"):
+         i = i + 1
+         if i >= count:
+            usage()
+         out = load64(list + i * 8)
+      else:
+         if is_word(a, slen(a), "--general-regs-only"):
+            store64(st + 64, 1)
+         else:
+            if (load8(a) == 45) | (input != 0):
+               usage()
+            input = a
+      i = i + 1
+   if (out == 0) | (input == 0):
+      usage()
+   read_source(st, input)
+   run_pass(st, 0)
+   run_pass(st, 1)
+   write_object(st, out)
+   return 0
+
+main_entry()
+return 0

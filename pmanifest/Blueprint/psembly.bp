@@ -1,0 +1,6 @@
+// Copyright 2026 Bl00mingR0se. SPDX-License-Identifier: Apache-2.0
+// Floating point routines. One module per file, so a fault points at one place.
+psembly_object { name: "pfp_double", srcs: ["psembly/pfp_double.s"] }
+psembly_object { name: "pfp_float", srcs: ["psembly/pfp_float.s"] }
+psembly_object { name: "pfp_convert", srcs: ["psembly/pfp_convert.s"] }
+psembly_object { name: "pfp_varargs", srcs: ["psembly/pfp_varargs.s"] }

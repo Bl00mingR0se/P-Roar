@@ -2593,8 +2593,36 @@ fun cmd_build(st):
    store64(st + 136, jobs)
    store64(st + 144, keep)
    load_manifest(st, arg(st, 2))
-   run_build(st, names)
-   return summary(st)
+   # ---- as Ninja does: a build statement that writes the manifest runs first ----
+   round = 0
+   cyc round < 100:
+      nd = node_find(st, canon(st, arg(st, 2)))
+      writes_itself = 0
+      if nd != 0:
+         writes_itself = load64(nd + 8) != 0
+      if writes_itself == 0:
+         run_build(st, names)
+         return summary(st)
+      self = v_new(st)
+      v_push(st, self, load64(nd))
+      run_build(st, self)
+      if load64(st + 120) > 0:
+         return summary(st)
+      ran = load64(st + 104)
+      # read everything again, from an empty state
+      next = new_state()
+      store64(next + 24, load64(st + 24))
+      store64(next + 32, load64(st + 32))
+      store64(next + 136, jobs)
+      store64(next + 144, keep)
+      st = next
+      load_manifest(st, arg(st, 2))
+      if ran == 0:
+         run_build(st, names)
+         return summary(st)
+      round = round + 1
+   n_die("the manifest is still out of date after 100 runs: ", arg(st, 2))
+   return 1
 
 fun cmd_tool(st):
    argc = load64(st + 32)
@@ -2706,7 +2734,7 @@ fun dispatch(st):
       return cmd_hcache_get(st)
    return usage()
 
-fun main_entry():
+fun new_state():
    st = n_map(4096)
    store64(st + 128, n_alloc(st, 256))
    store64(st + 40, scope_new(st, 0))
@@ -2718,6 +2746,10 @@ fun main_entry():
    store64(st + 160, v_new(st))
    store64(st + 168, v_new(st))
    store64(st + 280, v_new(st))
+   return st
+
+fun main_entry():
+   st = new_state()
    info = n_alloc(st, 16)
    buf = read_file("/proc/self/cmdline", info)
    if buf == 0:
