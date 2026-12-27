@@ -89,7 +89,10 @@ def apksigner_same(tmp, src, ours):
         return
     env = dict(os.environ, JAVA_TOOL_OPTIONS="", _JAVA_OPTIONS="")
     ref = os.path.join(tmp, "ref.apk")
-    r = sh(["apksigner", "sign", "--min-sdk-version", "24", "--v1-signing-enabled", "false", "--v2-signing-enabled", "true",
+    # build-tools 35 and newer realign libraries unless told to keep the alignment
+    h = sh(["apksigner", "sign", "--help"], cwd=tmp, env=env)
+    keep = ["--alignment-preserved", "true"] if "--alignment-preserved" in h.stdout + h.stderr else []
+    r = sh(["apksigner", "sign", *keep, "--min-sdk-version", "24", "--v1-signing-enabled", "false", "--v2-signing-enabled", "true",
             "--v3-signing-enabled", "false", "--v4-signing-enabled", "false",
             "--key", "key.pk8", "--cert", "cert.der", "--out", ref, src], cwd=tmp, env=env)
     if r.returncode:
