@@ -1,0 +1,2803 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
+# proar_rust2inq: converts a small, strict subset of Rust to Inquisition.
+#
+#   proar_rust2inq IN.rs OUT.inq
+#
+# Supported: fn (up to 6 parameters), const, let, if, while, loop, for over
+# ranges, break, continue, return, all integer types, bool, as, the wrapping_
+# add/sub/mul methods, print!, println!, panic!, assert!, assert_eq!,
+# std::process::exit.
+# Integer overflow, division by zero and oversized shifts stop the program with
+# exit code 101, the same as rustc with -C overflow-checks=on.
+# Anything else halts with the file, line, column and a hint. Nothing is written.
+# One difference: each call uses about 2 KB of stack, so recursion deeper than a
+# few thousand calls crashes where a Rust build may still run.
+#
+# Types: 0 unit, 1 i8, 2 i16, 3 i32, 4 i64, 5 u8, 6 u16, 7 u32, 8 u64,
+# 9 isize, 10 usize, 11 bool, 12 never, 100+ a type still being worked out.
+# Nodes: 1 int, 2 bool, 3 variable, 4 binary, 5 unary, 6 cast, 7 call,
+# 8 method, 9 and, 10 or, 11 if, 12 block, 13 let, 14 assign, 15 while/loop,
+# 16 for, 17 break, 18 continue, 19 return, 20 expression, 21 print, 22 text,
+# 23 exit, 24 panic, 25 assert.
+# Node flags: 1 never returns, 2 contains break/continue, 4 contains a block.
+
+# ---- small helpers ----------------------------------------------------------
+fun gs(st, i):
+   return load64(st + i * 8)
+
+fun ps(st, i, v):
+   store64(st + i * 8, v)
+   return 0
+
+fun alloc(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if p < 0:
+      err("proar_rust2inq halt! out of memory\n")
+      syscall(94, 1)
+   return p
+
+fun slen(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
+
+fun err(s):
+   syscall(64, 2, s, slen(s))
+   return 0
+
+fun errb(p, n):
+   syscall(64, 2, p, n)
+   return 0
+
+fun errn(v):
+   if v >= 10:
+      errn(v / 10)
+   d = v / 10
+   d = d * 10
+   d = v - d
+   p = "0123456789"
+   p = p + d
+   errb(p, 1)
+   return 0
+
+# ---- halting ----------------------------------------------------------------
+fun halt(st, ti, why, hint):
+   t = gs(st, 2) + ti * 56
+   line = load64(t + 24)
+   col = load64(t + 32)
+   err("proar_rust2inq halt! ")
+   err(gs(st, 11))
+   err(":")
+   errn(line)
+   err(":")
+   errn(col)
+   err(" - ")
+   err(why)
+   if load64(t) != 0:
+      err(" (at '")
+      errb(gs(st, 0) + load64(t + 8), load64(t + 16))
+      err("')")
+   err("\n")
+   src = gs(st, 0)
+   a = load64(t + 8)
+   a = a - col
+   a = a + 1
+   if a < 0:
+      a = 0
+   b = a
+   more = 1
+   cyc more == 1:
+      more = 0
+      if b < gs(st, 1):
+         if load8(src + b) != 10:
+            b = b + 1
+            more = 1
+   errn(line)
+   err(" | ")
+   errb(src + a, b - a)
+   err("\n")
+   k = line
+   cyc k > 0:
+      err(" ")
+      k = k / 10
+   err(" | ")
+   k = 1
+   cyc k < col:
+      err(" ")
+      k = k + 1
+   err("^\n")
+   err("  Hint: ")
+   err(hint)
+   err("\n  Nothing was written.\n")
+   syscall(94, 1)
+   return 0
+
+fun nope(st, why, hint):
+   halt(st, gs(st, 4), why, hint)
+   return 0
+
+# ---- lexer ------------------------------------------------------------------
+fun is_alpha(c):
+   if c >= 97:
+      if c <= 122:
+         return 1
+   if c >= 65:
+      if c <= 90:
+         return 1
+   if c == 95:
+      return 1
+   return 0
+
+fun is_digit(c):
+   if c >= 48:
+      if c <= 57:
+         return 1
+   return 0
+
+fun is_word(c):
+   if is_alpha(c) == 1:
+      return 1
+   return is_digit(c)
+
+fun push_tok(st, kind, start, len):
+   n = gs(st, 3)
+   if n >= 190000:
+      err("proar_rust2inq halt! the source file is too large; split it\n")
+      syscall(94, 1)
+   t = gs(st, 2) + n * 56
+   store64(t, kind)
+   store64(t + 8, start)
+   store64(t + 16, len)
+   store64(t + 24, gs(st, 32))
+   col = start - gs(st, 33)
+   store64(t + 32, col + 1)
+   ps(st, 3, n + 1)
+   return t
+
+# Halt at a position while still lexing.
+fun lex_halt(st, at_, why, hint):
+   push_tok(st, 4, at_, 1)
+   halt(st, gs(st, 3) - 1, why, hint)
+   return 0
+
+fun newline_at(st, i):
+   ps(st, 32, gs(st, 32) + 1)
+   ps(st, 33, i + 1)
+   return 0
+
+fun skip_block_comment(st, i):
+   src = gs(st, 0)
+   depth = 1
+   j = i + 2
+   cyc depth > 0:
+      if j >= gs(st, 1):
+         lex_halt(st, i, "comment is never closed", "add */")
+      c = load8(src + j)
+      d = load8(src + j + 1)
+      used = 0
+      if c == 47:
+         if d == 42:
+            depth = depth + 1
+            j = j + 2
+            used = 1
+      if used == 0:
+         if c == 42:
+            if d == 47:
+               depth = depth - 1
+               j = j + 2
+               used = 1
+      if used == 0:
+         if c == 10:
+            newline_at(st, j)
+         j = j + 1
+   return j
+
+fun digit_value(c):
+   if is_digit(c) == 1:
+      return c - 48
+   if c >= 97:
+      if c <= 102:
+         return c - 87
+   if c >= 65:
+      if c <= 70:
+         return c - 55
+   return 99
+
+# Signed compare of two values read as unsigned.
+fun ult(a, b):
+   m = 1 << 63
+   x = a ^ m
+   y = b ^ m
+   if x < y:
+      return 1
+   return 0
+
+fun type_of_name(p, n):
+   if n == 2:
+      if same(p, "i8", n) == 1:
+         return 1
+      if same(p, "u8", n) == 1:
+         return 5
+   if n == 3:
+      if same(p, "i16", n) == 1:
+         return 2
+      if same(p, "i32", n) == 1:
+         return 3
+      if same(p, "i64", n) == 1:
+         return 4
+      if same(p, "u16", n) == 1:
+         return 6
+      if same(p, "u32", n) == 1:
+         return 7
+      if same(p, "u64", n) == 1:
+         return 8
+   if n == 4:
+      if same(p, "bool", n) == 1:
+         return 11
+   if n == 5:
+      if same(p, "isize", n) == 1:
+         return 9
+      if same(p, "usize", n) == 1:
+         return 10
+   return 0
+
+fun same(p, s, n):
+   if slen(s) != n:
+      return 0
+   i = 0
+   cyc i < n:
+      if load8(p + i) != load8(s + i):
+         return 0
+      i = i + 1
+   return 1
+
+fun lex_number(st, i):
+   src = gs(st, 0)
+   base = 10
+   j = i
+   if load8(src + i) == 48:
+      d = load8(src + i + 1)
+      if d == 120:
+         base = 16
+      if d == 111:
+         base = 8
+      if d == 98:
+         base = 2
+      if base != 10:
+         j = i + 2
+   v = 0
+   count = 0
+   more = 1
+   cyc more == 1:
+      more = 0
+      c = load8(src + j)
+      if c == 95:
+         j = j + 1
+         more = 1
+      if c != 95:
+         d = digit_value(c)
+         if d < base:
+            over = 0
+            if base == 10:
+               if v < 0:
+                  over = 1
+               if v > 1844674407370955161:
+                  over = 1
+               if v == 1844674407370955161:
+                  if d > 5:
+                     over = 1
+            if base == 16:
+               if (v >> 60) != 0:
+                  over = 1
+            if base == 8:
+               if (v >> 61) != 0:
+                  over = 1
+            if base == 2:
+               if (v >> 63) != 0:
+                  over = 1
+            if over == 1:
+               lex_halt(st, i, "number does not fit in 64 bits", "use a smaller number")
+            v = v * base
+            v = v + d
+            count = count + 1
+            j = j + 1
+            more = 1
+   if count == 0:
+      lex_halt(st, i, "number has no digits", "write digits after the prefix")
+   if load8(src + j) == 46:
+      if is_digit(load8(src + j + 1)) == 1:
+         lex_halt(st, i, "floating point numbers are not supported", "use integers")
+   suffix = 0
+   if is_alpha(load8(src + j)) == 1:
+      k = j
+      cyc is_word(load8(src + k)) == 1:
+         k = k + 1
+      suffix = type_of_name(src + j, k - j)
+      if suffix == 0:
+         lex_halt(st, i, "unknown number suffix", "use i8..i64, u8..u64, isize or usize")
+      if suffix == 11:
+         lex_halt(st, i, "unknown number suffix", "use an integer type")
+      j = k
+   t = push_tok(st, 2, i, j - i)
+   store64(t + 40, v)
+   store64(t + 48, suffix)
+   return j
+
+fun lex_string(st, i):
+   src = gs(st, 0)
+   j = i + 1
+   open = 1
+   line = gs(st, 32)
+   start = gs(st, 33)
+   cyc open == 1:
+      if j >= gs(st, 1):
+         lex_halt(st, i, "string is never closed", "add the closing quote")
+      c = load8(src + j)
+      if c == 34:
+         open = 0
+      if c == 92:
+         e = load8(src + j + 1)
+         ok = 0
+         if e == 110:
+            ok = 1
+         if e == 116:
+            ok = 1
+         if e == 114:
+            ok = 1
+         if e == 92:
+            ok = 1
+         if e == 34:
+            ok = 1
+         if e == 39:
+            ok = 1
+         if ok == 0:
+            lex_halt(st, j, "this escape is not supported", "use \\n \\t \\r \\\\ \\\" or \\'")
+         j = j + 1
+      if c == 0:
+         lex_halt(st, j, "zero byte in a string", "remove it")
+      if c == 10:
+         newline_at(st, j)
+      j = j + 1
+   after_line = gs(st, 32)
+   after_start = gs(st, 33)
+   ps(st, 32, line)
+   ps(st, 33, start)
+   push_tok(st, 3, i, j - i)
+   ps(st, 32, after_line)
+   ps(st, 33, after_start)
+   return j
+
+fun punct_len(p):
+   three = "<<=>>=..=..."
+   k = 0
+   cyc k < 12:
+      if load8(p) == load8(three + k):
+         if load8(p + 1) == load8(three + k + 1):
+            if load8(p + 2) == load8(three + k + 2):
+               return 3
+      k = k + 3
+   two = "->::=>==!=<=>=&&||+=-=*=/=%=&=|=^=<<>>.."
+   k = 0
+   cyc k < 40:
+      if load8(p) == load8(two + k):
+         if load8(p + 1) == load8(two + k + 1):
+            return 2
+      k = k + 2
+   return 1
+
+fun lex(st):
+   src = gs(st, 0)
+   n = gs(st, 1)
+   i = 0
+   cyc i < n:
+      c = load8(src + i)
+      d = load8(src + i + 1)
+      done = 0
+      if c == 10:
+         newline_at(st, i)
+         i = i + 1
+         done = 1
+      if done == 0:
+         ws = 0
+         if c == 32:
+            ws = 1
+         if c == 9:
+            ws = 1
+         if c == 13:
+            ws = 1
+         if ws == 1:
+            i = i + 1
+            done = 1
+      if done == 0:
+         if c == 47:
+            if d == 47:
+               cyc load8(src + i) != 10 and i < n:
+                  i = i + 1
+               done = 1
+            if d == 42:
+               i = skip_block_comment(st, i)
+               done = 1
+      if done == 0:
+         if is_alpha(c) == 1:
+            j = i
+            cyc is_word(load8(src + j)) == 1:
+               j = j + 1
+            if load8(src + j) == 34:
+               lex_halt(st, i, "raw and byte strings are not supported", "use a plain string")
+            if load8(src + j) == 39:
+               lex_halt(st, i, "byte characters are not supported", "use a number")
+            push_tok(st, 1, i, j - i)
+            i = j
+            done = 1
+      if done == 0:
+         if is_digit(c) == 1:
+            i = lex_number(st, i)
+            done = 1
+      if done == 0:
+         if c == 34:
+            i = lex_string(st, i)
+            done = 1
+      if done == 0:
+         if c == 39:
+            lex_halt(st, i, "characters and lifetimes are not supported", "use a number")
+         if c >= 128:
+            lex_halt(st, i, "unexpected character", "only strings and comments may hold non-ASCII text")
+         if c == 0:
+            lex_halt(st, i, "zero byte in the source", "remove it")
+         m = punct_len(src + i)
+         push_tok(st, 4, i, m)
+         i = i + m
+   t = push_tok(st, 0, n, 0)
+   return 0
+
+# ---- token access -----------------------------------------------------------
+fun tok(st, ti):
+   return gs(st, 2) + ti * 56
+
+fun kind_at(st, k):
+   i = gs(st, 4) + k
+   if i >= gs(st, 3):
+      i = gs(st, 3) - 1
+   return load64(tok(st, i))
+
+fun is_tok(st, ti, s):
+   if ti >= gs(st, 3):
+      return 0
+   t = tok(st, ti)
+   k = load64(t)
+   if k == 1:
+      return same(gs(st, 0) + load64(t + 8), s, load64(t + 16))
+   if k == 4:
+      return same(gs(st, 0) + load64(t + 8), s, load64(t + 16))
+   return 0
+
+fun at(st, s):
+   return is_tok(st, gs(st, 4), s)
+
+fun at2(st, k, s):
+   return is_tok(st, gs(st, 4) + k, s)
+
+fun adv(st):
+   ps(st, 4, gs(st, 4) + 1)
+   return 0
+
+fun take(st, s):
+   if at(st, s) == 1:
+      adv(st)
+      return 1
+   return 0
+
+fun expect(st, s):
+   if take(st, s) == 0:
+      err("proar_rust2inq: expected '")
+      err(s)
+      err("' here:\n")
+      nope(st, "unexpected text", "check the syntax; only the supported subset converts")
+   return 0
+
+fun tok_eq(st, a, b):
+   x = tok(st, a)
+   y = tok(st, b)
+   n = load64(x + 16)
+   if n != load64(y + 16):
+      return 0
+   p = gs(st, 0) + load64(x + 8)
+   q = gs(st, 0) + load64(y + 8)
+   i = 0
+   cyc i < n:
+      if load8(p + i) != load8(q + i):
+         return 0
+      i = i + 1
+   return 1
+
+# A plain name (not a keyword) at the cursor; returns its token index.
+fun name_tok(st):
+   if kind_at(st, 0) != 1:
+      nope(st, "a name was expected here", "names start with a letter or _")
+   words = "as break const continue else enum false fn for if impl in let loop match mod move mut pub ref return self static struct super trait true type unsafe use where while async await dyn "
+   t = tok(st, gs(st, 4))
+   p = gs(st, 0) + load64(t + 8)
+   n = load64(t + 16)
+   i = 0
+   cyc load8(words + i) != 0:
+      j = i
+      cyc load8(words + j) != 32:
+         j = j + 1
+      if j - i == n:
+         k = 0
+         eq = 1
+         cyc k < n:
+            if load8(p + k) != load8(words + i + k):
+               eq = 0
+            k = k + 1
+         if eq == 1:
+            nope(st, "a keyword cannot be used here", "this Rust feature may not be supported yet")
+      i = j + 1
+   ti = gs(st, 4)
+   adv(st)
+   return ti
+
+# ---- types ------------------------------------------------------------------
+fun node(st, kind, ti):
+   n = gs(st, 6)
+   if n >= 90000:
+      halt(st, ti, "function is too large", "split it into smaller functions")
+   p = gs(st, 5) + n * 80
+   i = 0
+   cyc i < 80:
+      store64(p + i, 0)
+      i = i + 8
+   store64(p, kind)
+   store64(p + 8, ti)
+   ps(st, 6, n + 1)
+   return n
+
+fun nd(st, n):
+   return gs(st, 5) + n * 80
+
+fun nk(st, n):
+   return load64(nd(st, n))
+
+fun ntok(st, n):
+   return load64(nd(st, n) + 8)
+
+fun nty(st, n):
+   return load64(nd(st, n) + 16)
+
+fun na(st, n):
+   return load64(nd(st, n) + 24)
+
+fun nb(st, n):
+   return load64(nd(st, n) + 32)
+
+fun nc(st, n):
+   return load64(nd(st, n) + 40)
+
+fun nnext(st, n):
+   return load64(nd(st, n) + 48)
+
+fun nval(st, n):
+   return load64(nd(st, n) + 56)
+
+fun nfl(st, n):
+   return load64(nd(st, n) + 64)
+
+fun naux(st, n):
+   return load64(nd(st, n) + 72)
+
+fun set_ty(st, n, v):
+   store64(nd(st, n) + 16, v)
+   return 0
+
+fun set_a(st, n, v):
+   store64(nd(st, n) + 24, v)
+   return 0
+
+fun set_b(st, n, v):
+   store64(nd(st, n) + 32, v)
+   return 0
+
+fun set_c(st, n, v):
+   store64(nd(st, n) + 40, v)
+   return 0
+
+fun set_next(st, n, v):
+   store64(nd(st, n) + 48, v)
+   return 0
+
+fun set_val(st, n, v):
+   store64(nd(st, n) + 56, v)
+   return 0
+
+fun add_fl(st, n, v):
+   store64(nd(st, n) + 64, nfl(st, n) | v)
+   return 0
+
+fun set_aux(st, n, v):
+   store64(nd(st, n) + 72, v)
+   return 0
+
+fun newvar(st, kind):
+   n = gs(st, 10)
+   if n >= 60000:
+      nope(st, "function is too large", "split it into smaller functions")
+   p = gs(st, 9) + n * 16
+   store64(p, 0 - 1)
+   store64(p + 8, kind)
+   ps(st, 10, n + 1)
+   return 100 + n
+
+fun find(st, t):
+   cyc t >= 100:
+      up = load64(gs(st, 9) + (t - 100) * 16)
+      if up < 0:
+         return t
+      t = up
+   return t
+
+fun tyname(t):
+   if t == 0:
+      return "()"
+   if t == 1:
+      return "i8"
+   if t == 2:
+      return "i16"
+   if t == 3:
+      return "i32"
+   if t == 4:
+      return "i64"
+   if t == 5:
+      return "u8"
+   if t == 6:
+      return "u16"
+   if t == 7:
+      return "u32"
+   if t == 8:
+      return "u64"
+   if t == 9:
+      return "isize"
+   if t == 10:
+      return "usize"
+   if t == 11:
+      return "bool"
+   return "a number"
+
+fun mismatch(st, a, b, ti):
+   err("proar_rust2inq: types ")
+   err(tyname(a))
+   err(" and ")
+   err(tyname(b))
+   err(" do not match:\n")
+   halt(st, ti, "mismatched types", "make both sides the same type, or convert with 'as'")
+   return 0
+
+fun is_int_ty(t):
+   if t >= 1:
+      if t <= 10:
+         return 1
+   return 0
+
+fun unify(st, a, b, ti):
+   a = find(st, a)
+   b = find(st, b)
+   if a == b:
+      return 0
+   if a == 12:
+      return 0
+   if b == 12:
+      return 0
+   if a < 100:
+      if b < 100:
+         mismatch(st, a, b, ti)
+      t = a
+      a = b
+      b = t
+   va = gs(st, 9) + (a - 100) * 16
+   if b >= 100:
+      vb = gs(st, 9) + (b - 100) * 16
+      if load64(va + 8) == 2:
+         store64(vb + 8, 2)
+      store64(va, b)
+      return 0
+   if load64(va + 8) == 2:
+      if is_int_ty(b) == 0:
+         mismatch(st, a, b, ti)
+   store64(va, b)
+   return 0
+
+fun need_int(st, t, ti):
+   unify(st, t, newvar(st, 2), ti)
+   return 0
+
+fun parse_type(st):
+   if take(st, "(") == 1:
+      expect(st, ")")
+      return 0
+   if kind_at(st, 0) == 1:
+      t = tok(st, gs(st, 4))
+      ty = type_of_name(gs(st, 0) + load64(t + 8), load64(t + 16))
+      if ty != 0:
+         adv(st)
+         return ty
+   nope(st, "this type is not supported", "use i8..i64, u8..u64, isize, usize or bool")
+   return 0
+
+# ---- names ------------------------------------------------------------------
+fun declare(st, ti, ty, mutable):
+   id = gs(st, 19) + 1
+   if id >= 240:
+      halt(st, ti, "too many variables in one function", "split the function")
+   ps(st, 19, id)
+   l = gs(st, 30) + id * 16
+   store64(l, ty)
+   store64(l + 8, mutable)
+   n = gs(st, 13)
+   if n >= 4000:
+      halt(st, ti, "too many variables in scope", "split the function")
+   e = gs(st, 12) + n * 16
+   store64(e, ti)
+   store64(e + 8, id)
+   ps(st, 13, n + 1)
+   return id
+
+fun lookup(st, ti):
+   i = gs(st, 13) - 1
+   cyc i >= 0:
+      e = gs(st, 12) + i * 16
+      if tok_eq(st, load64(e), ti) == 1:
+         return load64(e + 8)
+      i = i - 1
+   return 0
+
+fun local_ty(st, id):
+   return load64(gs(st, 30) + id * 16)
+
+fun local_mut(st, id):
+   return load64(gs(st, 30) + id * 16 + 8)
+
+fun find_fn(st, ti):
+   i = 0
+   cyc i < gs(st, 15):
+      if tok_eq(st, load64(gs(st, 14) + i * 144), ti) == 1:
+         return i + 1
+      i = i + 1
+   return 0
+
+fun find_const(st, ti):
+   i = 0
+   cyc i < gs(st, 23):
+      if tok_eq(st, load64(gs(st, 24) + i * 32), ti) == 1:
+         return i + 1
+      i = i + 1
+   return 0
+
+# ---- expressions ------------------------------------------------------------
+# Operator number * 100 + precedence, or 0.
+fun binop(st):
+   if kind_at(st, 0) != 4:
+      return 0
+   if at(st, "+") == 1:
+      return 108
+   if at(st, "-") == 1:
+      return 208
+   if at(st, "*") == 1:
+      return 309
+   if at(st, "/") == 1:
+      return 409
+   if at(st, "%") == 1:
+      return 509
+   if at(st, "<<") == 1:
+      return 607
+   if at(st, ">>") == 1:
+      return 707
+   if at(st, "&") == 1:
+      return 806
+   if at(st, "^") == 1:
+      return 905
+   if at(st, "|") == 1:
+      return 1004
+   if at(st, "==") == 1:
+      return 1103
+   if at(st, "!=") == 1:
+      return 1203
+   if at(st, "<") == 1:
+      return 1303
+   if at(st, ">") == 1:
+      return 1403
+   if at(st, "<=") == 1:
+      return 1503
+   if at(st, ">=") == 1:
+      return 1603
+   if at(st, "&&") == 1:
+      return 1702
+   if at(st, "||") == 1:
+      return 1801
+   return 0
+
+# Type rules for "a op b"; returns the result type.
+fun type_binop(st, op, a, b, ti):
+   if op >= 17:
+      unify(st, a, 11, ti)
+      unify(st, b, 11, ti)
+      return 11
+   if op >= 11:
+      unify(st, a, b, ti)
+      return 11
+   if op == 6 or op == 7:
+      need_int(st, a, ti)
+      need_int(st, b, ti)
+      return a
+   unify(st, a, b, ti)
+   if op <= 5:
+      need_int(st, a, ti)
+   return a
+
+fun mkbin(st, op, a, b, ti):
+   k = 4
+   if op == 17:
+      k = 9
+   if op == 18:
+      k = 10
+   n = node(st, k, ti)
+   set_a(st, n, a)
+   set_b(st, n, b)
+   set_val(st, n, op)
+   set_ty(st, n, type_binop(st, op, nty(st, a), nty(st, b), ti))
+   add_fl(st, n, (nfl(st, a) | nfl(st, b)) & 6)
+   return n
+
+fun deeper(st):
+   d = gs(st, 25) + 1
+   if d > 120:
+      nope(st, "this is nested too deeply", "split the expression or block")
+   ps(st, 25, d)
+   return 0
+
+fun parse_bin(st, minp):
+   deeper(st)
+   lhs = parse_cast(st)
+   more = 1
+   cyc more == 1:
+      info = binop(st)
+      prec = info % 100
+      more = 0
+      if info != 0:
+         if prec >= minp:
+            ti = gs(st, 4)
+            adv(st)
+            rhs = parse_bin(st, prec + 1)
+            lhs = mkbin(st, info / 100, lhs, rhs, ti)
+            more = 1
+            if prec == 3:
+               if binop(st) % 100 == 3:
+                  nope(st, "comparisons cannot be chained", "add parentheses")
+   ps(st, 25, gs(st, 25) - 1)
+   return lhs
+
+fun expr(st):
+   ps(st, 26, gs(st, 26) + 1)
+   n = parse_bin(st, 1)
+   ps(st, 26, gs(st, 26) - 1)
+   return n
+
+fun parse_cast(st):
+   n = parse_prefix(st)
+   cyc at(st, "as") == 1:
+      ti = gs(st, 4)
+      adv(st)
+      ty = parse_type(st)
+      # An unsuffixed literal directly under 'as' takes the target type.
+      lit = n
+      if nk(st, lit) == 5:
+         lit = na(st, lit)
+      if nk(st, lit) == 1:
+         if naux(st, lit) == 0:
+            if is_int_ty(ty) == 1:
+               unify(st, nty(st, lit), ty, ti)
+      c = node(st, 6, ti)
+      set_a(st, c, n)
+      set_ty(st, c, ty)
+      add_fl(st, c, nfl(st, n) & 6)
+      n = c
+   return n
+
+fun parse_prefix(st):
+   ti = gs(st, 4)
+   if at(st, "-") == 1:
+      adv(st)
+      deeper(st)
+      x = parse_prefix(st)
+      ps(st, 25, gs(st, 25) - 1)
+      if nk(st, x) == 1:
+         if nval(st, x) == 0:
+            set_val(st, x, 1)
+            need_int(st, nty(st, x), ti)
+            return x
+      n = node(st, 5, ti)
+      set_a(st, n, x)
+      set_val(st, n, 1)
+      set_ty(st, n, nty(st, x))
+      need_int(st, nty(st, x), ti)
+      add_fl(st, n, nfl(st, x) & 6)
+      return n
+   if at(st, "!") == 1:
+      adv(st)
+      deeper(st)
+      x = parse_prefix(st)
+      ps(st, 25, gs(st, 25) - 1)
+      n = node(st, 5, ti)
+      set_a(st, n, x)
+      set_val(st, n, 2)
+      set_ty(st, n, nty(st, x))
+      add_fl(st, n, nfl(st, x) & 6)
+      return n
+   if at(st, "&") == 1 or at(st, "&&") == 1:
+      nope(st, "references are not supported", "pass the value itself")
+   if at(st, "*") == 1:
+      nope(st, "pointers are not supported", "use the value itself")
+   return parse_postfix(st)
+
+fun parse_postfix(st):
+   n = parse_primary(st)
+   cyc at(st, ".") == 1:
+      adv(st)
+      ti = gs(st, 4)
+      op = 0
+      if at(st, "wrapping_add") == 1:
+         op = 1
+      if at(st, "wrapping_sub") == 1:
+         op = 2
+      if at(st, "wrapping_mul") == 1:
+         op = 3
+      if op == 0:
+         nope(st, "this method is not supported", "only wrapping_add, wrapping_sub and wrapping_mul")
+      adv(st)
+      expect(st, "(")
+      b = expr(st)
+      expect(st, ")")
+      m = node(st, 8, ti)
+      set_a(st, m, n)
+      set_b(st, m, b)
+      set_val(st, m, op)
+      need_int(st, nty(st, n), ti)
+      unify(st, nty(st, n), nty(st, b), ti)
+      set_ty(st, m, nty(st, n))
+      add_fl(st, m, (nfl(st, n) | nfl(st, b)) & 6)
+      n = m
+   return n
+
+fun exit_node(st, ti):
+   expect(st, "(")
+   a = expr(st)
+   expect(st, ")")
+   unify(st, nty(st, a), 3, ti)
+   n = node(st, 23, ti)
+   set_a(st, n, a)
+   set_ty(st, n, 12)
+   add_fl(st, n, 1 | (nfl(st, a) & 6))
+   return n
+
+fun parse_call(st, ti, f):
+   e = gs(st, 14) + (f - 1) * 144
+   expect(st, "(")
+   n = node(st, 7, ti)
+   set_val(st, n, f - 1)
+   set_ty(st, n, load64(e + 16))
+   count = 0
+   last = 0
+   cyc at(st, ")") == 0:
+      if count >= load64(e + 8):
+         nope(st, "too many arguments", "check the function's parameters")
+      a = expr(st)
+      unify(st, load64(e + 32 + count * 8), nty(st, a), ntok(st, a))
+      if last == 0:
+         set_a(st, n, a)
+      if last != 0:
+         set_next(st, last, a)
+      add_fl(st, n, nfl(st, a) & 6)
+      last = a
+      count = count + 1
+      if take(st, ",") == 0:
+         if at(st, ")") == 0:
+            nope(st, "a ',' or ')' was expected", "separate arguments with commas")
+   if count != load64(e + 8):
+      nope(st, "too few arguments", "check the function's parameters")
+   expect(st, ")")
+   return n
+
+fun const_expr(st, ti, c):
+   e = gs(st, 24) + (c - 1) * 32
+   back = gs(st, 4)
+   ps(st, 4, load64(e + 16))
+   deeper(st)
+   # Names inside a constant see only other constants, not local variables.
+   keep = gs(st, 13)
+   base = gs(st, 34)
+   ps(st, 34, keep)
+   n = expr(st)
+   expect(st, ";")
+   unify(st, load64(e + 8), nty(st, n), ti)
+   ps(st, 34, base)
+   ps(st, 25, gs(st, 25) - 1)
+   ps(st, 4, back)
+   return n
+
+fun parse_primary(st):
+   ti = gs(st, 4)
+   k = kind_at(st, 0)
+   if k == 2:
+      t = tok(st, ti)
+      adv(st)
+      n = node(st, 1, ti)
+      set_aux(st, n, load64(t + 48))
+      set_c(st, n, load64(t + 40))
+      ty = load64(t + 48)
+      if ty == 0:
+         ty = newvar(st, 2)
+      set_ty(st, n, ty)
+      return n
+   if k == 3:
+      nope(st, "strings are only supported inside print!, println!, panic! and assert!", "print the text directly")
+   if at(st, "true") == 1 or at(st, "false") == 1:
+      n = node(st, 2, ti)
+      set_val(st, n, at(st, "true"))
+      set_ty(st, n, 11)
+      adv(st)
+      return n
+   if take(st, "(") == 1:
+      if at(st, ")") == 1:
+         nope(st, "the empty value () is not supported here", "remove it")
+      n = expr(st)
+      if at(st, ",") == 1:
+         nope(st, "tuples are not supported", "use separate variables")
+      expect(st, ")")
+      return n
+   if at(st, "if") == 1:
+      n = parse_if(st)
+      add_fl(st, n, 4)
+      return n
+   if at(st, "{") == 1:
+      n = parse_block(st)
+      add_fl(st, n, 4)
+      return n
+   if at(st, "std") == 1:
+      if at2(st, 1, "::") == 1:
+         adv(st)
+         adv(st)
+   if at(st, "process") == 1:
+      if at2(st, 1, "::") == 1:
+         adv(st)
+         adv(st)
+         expect(st, "exit")
+         return exit_node(st, ti)
+   if kind_at(st, 0) != 1:
+      nope(st, "an expression was expected here", "this Rust feature may not be supported yet")
+   if at2(st, 1, "!") == 1:
+      return parse_macro(st)
+   if at2(st, 1, "::") == 1:
+      nope(st, "paths with :: are not supported", "only std::process::exit")
+   nm = name_tok(st)
+   if at(st, "(") == 1:
+      f = find_fn(st, nm)
+      if f != 0:
+         return parse_call(st, nm, f)
+      if is_tok(st, nm, "exit") == 1:
+         if gs(st, 35) == 1:
+            return exit_node(st, nm)
+      halt(st, nm, "unknown function", "define it in this file with fn")
+   id = lookup(st, nm)
+   if id != 0:
+      # Inside a constant, local variables are not visible.
+      visible = 1
+      if gs(st, 34) != 0:
+         visible = 0
+      if visible == 1:
+         n = node(st, 3, nm)
+         set_val(st, n, id)
+         set_ty(st, n, local_ty(st, id))
+         return n
+   c = find_const(st, nm)
+   if c != 0:
+      return const_expr(st, nm, c)
+   halt(st, nm, "unknown name", "declare it with let before using it")
+   return 0
+
+# ---- macros -----------------------------------------------------------------
+fun chain(st, parent, last, n):
+   if last == 0:
+      set_a(st, parent, n)
+   if last != 0:
+      set_next(st, last, n)
+   add_fl(st, parent, nfl(st, n) & 6)
+   return n
+
+fun text_node(st, ti, from, to):
+   n = node(st, 22, ti)
+   set_val(st, n, from)
+   set_aux(st, n, to - from)
+   set_ty(st, n, 0)
+   return n
+
+fun parse_print(st, ti, newline):
+   p = node(st, 21, ti)
+   set_ty(st, p, 0)
+   set_val(st, p, newline)
+   if take(st, ")") == 1:
+      return p
+   if kind_at(st, 0) != 3:
+      nope(st, "a format string was expected", "write println!(\"{}\", value)")
+   f = tok(st, gs(st, 4))
+   ftok = gs(st, 4)
+   adv(st)
+   args = alloc(4096)
+   nargs = 0
+   cyc take(st, ",") == 1:
+      if at(st, ")") == 0:
+         if nargs >= 100:
+            nope(st, "too many arguments", "use several print lines")
+         store64(args + nargs * 8, expr(st))
+         nargs = nargs + 1
+   expect(st, ")")
+   src = gs(st, 0)
+   i = load64(f + 8) + 1
+   end = load64(f + 8) + load64(f + 16) - 1
+   seg = i
+   used = 0
+   last = 0
+   cyc i < end:
+      c = load8(src + i)
+      done = 0
+      if c == 92:
+         i = i + 2
+         done = 1
+      if done == 0:
+         if c == 123:
+            done = 1
+            if load8(src + i + 1) == 123:
+               last = chain(st, p, last, text_node(st, ftok, seg, i + 1))
+               i = i + 2
+               seg = i
+            else:
+               if i > seg:
+                  last = chain(st, p, last, text_node(st, ftok, seg, i))
+               j = i + 1
+               cyc is_word(load8(src + j)) == 1:
+                  j = j + 1
+               if load8(src + j) != 125:
+                  halt(st, ftok, "only {} and {name} are supported in format strings", "format the value yourself")
+               if j == i + 1:
+                  if used >= nargs:
+                     halt(st, ftok, "not enough arguments for the {} marks", "add the values after the string")
+                  last = chain(st, p, last, load64(args + used * 8))
+                  used = used + 1
+               else:
+                  if is_digit(load8(src + i + 1)) == 1:
+                     halt(st, ftok, "numbered format arguments are not supported", "use {} in order")
+                  last = chain(st, p, last, captured(st, ftok, src + i + 1, j - i - 1))
+               i = j + 1
+               seg = i
+      if done == 0:
+         if c == 125:
+            done = 1
+            if load8(src + i + 1) != 125:
+               halt(st, ftok, "a single } in a format string", "write }} to print a brace")
+            last = chain(st, p, last, text_node(st, ftok, seg, i + 1))
+            i = i + 2
+            seg = i
+      if done == 0:
+         i = i + 1
+   if end > seg:
+      last = chain(st, p, last, text_node(st, ftok, seg, end))
+   if used != nargs:
+      halt(st, ftok, "more arguments than {} marks", "add {} marks or remove arguments")
+   return p
+
+# {name} inside a format string.
+fun captured(st, ftok, p, n):
+   i = gs(st, 13) - 1
+   cyc i >= 0:
+      e = gs(st, 12) + i * 16
+      t = tok(st, load64(e))
+      if load64(t + 16) == n:
+         q = gs(st, 0) + load64(t + 8)
+         k = 0
+         eq = 1
+         cyc k < n:
+            if load8(p + k) != load8(q + k):
+               eq = 0
+            k = k + 1
+         if eq == 1:
+            v = node(st, 3, ftok)
+            set_val(st, v, load64(e + 8))
+            set_ty(st, v, local_ty(st, load64(e + 8)))
+            return v
+      i = i - 1
+   c = 0
+   cyc c < gs(st, 23):
+      t = tok(st, load64(gs(st, 24) + c * 32))
+      if load64(t + 16) == n:
+         q = gs(st, 0) + load64(t + 8)
+         k = 0
+         eq = 1
+         cyc k < n:
+            if load8(p + k) != load8(q + k):
+               eq = 0
+            k = k + 1
+         if eq == 1:
+            return const_expr(st, ftok, c + 1)
+      c = c + 1
+   halt(st, ftok, "unknown name inside the format string", "declare it, or pass it after the string with {}")
+   return 0
+
+fun parse_macro(st):
+   ti = gs(st, 4)
+   which = 0
+   if at(st, "println") == 1:
+      which = 1
+   if at(st, "print") == 1:
+      which = 2
+   if at(st, "panic") == 1:
+      which = 3
+   if at(st, "assert") == 1:
+      which = 4
+   if at(st, "assert_eq") == 1:
+      which = 5
+   if which == 0:
+      nope(st, "this macro is not supported", "only print!, println!, panic!, assert! and assert_eq!")
+   adv(st)
+   expect(st, "!")
+   expect(st, "(")
+   if which == 1:
+      return parse_print(st, ti, 1)
+   if which == 2:
+      return parse_print(st, ti, 0)
+   if which == 3:
+      if kind_at(st, 0) == 3:
+         adv(st)
+      take(st, ",")
+      expect(st, ")")
+      n = node(st, 24, ti)
+      set_ty(st, n, 12)
+      add_fl(st, n, 1)
+      return n
+   a = expr(st)
+   if which == 4:
+      unify(st, nty(st, a), 11, ti)
+   if which == 5:
+      expect(st, ",")
+      b = expr(st)
+      a = mkbin(st, 11, a, b, ti)
+   if take(st, ",") == 1:
+      if kind_at(st, 0) == 3:
+         adv(st)
+      take(st, ",")
+   expect(st, ")")
+   n = node(st, 25, ti)
+   set_a(st, n, a)
+   set_ty(st, n, 0)
+   add_fl(st, n, nfl(st, a) & 6)
+   return n
+
+# ---- statements and blocks --------------------------------------------------
+fun parse_if(st):
+   ti = gs(st, 4)
+   adv(st)
+   deeper(st)
+   if at(st, "let") == 1:
+      nope(st, "if let is not supported", "use a plain condition")
+   c = expr(st)
+   unify(st, nty(st, c), 11, ti)
+   t = parse_block(st)
+   n = node(st, 11, ti)
+   set_a(st, n, c)
+   set_b(st, n, t)
+   fl = nfl(st, t) & 2
+   if take(st, "else") == 1:
+      if at(st, "if") == 1:
+         e = parse_if(st)
+      else:
+         e = parse_block(st)
+      set_c(st, n, e)
+      unify(st, nty(st, t), nty(st, e), ti)
+      ty = nty(st, t)
+      if find(st, ty) == 12:
+         ty = nty(st, e)
+      set_ty(st, n, ty)
+      fl = fl | (nfl(st, e) & 2)
+      fl = fl | (nfl(st, t) & nfl(st, e) & 1)
+   else:
+      if find(st, nty(st, t)) != 12:
+         unify(st, nty(st, t), 0, ti)
+      set_ty(st, n, 0)
+   add_fl(st, n, fl)
+   ps(st, 25, gs(st, 25) - 1)
+   return n
+
+fun parse_block(st):
+   ti = gs(st, 4)
+   expect(st, "{")
+   deeper(st)
+   mark = gs(st, 13)
+   b = node(st, 12, ti)
+   last = 0
+   tail = 0
+   fl = 0
+   cyc tail == 0 and at(st, "}") == 0:
+      if kind_at(st, 0) == 0:
+         nope(st, "a '}' is missing", "close the block")
+      s = parse_stmt(st)
+      if s != 0:
+         # bit 16 marks the block's final value
+         if (nfl(st, s) & 16) != 0:
+            tail = s
+         else:
+            if last == 0:
+               set_a(st, b, s)
+            if last != 0:
+               set_next(st, last, s)
+            last = s
+         fl = fl | (nfl(st, s) & 3)
+   expect(st, "}")
+   set_b(st, b, tail)
+   ty = 0
+   if (fl & 1) != 0:
+      ty = 12
+   if tail != 0:
+      ty = nty(st, tail)
+   set_ty(st, b, ty)
+   add_fl(st, b, fl)
+   ps(st, 13, mark)
+   ps(st, 25, gs(st, 25) - 1)
+   return b
+
+fun loop_body(st):
+   keep_v = gs(st, 27)
+   keep_b = gs(st, 28)
+   ps(st, 27, gs(st, 26))
+   ps(st, 28, 0)
+   ps(st, 21, gs(st, 21) + 1)
+   body = parse_block(st)
+   if find(st, nty(st, body)) != 12:
+      unify(st, nty(st, body), 0, ntok(st, body))
+   ps(st, 21, gs(st, 21) - 1)
+   ps(st, 36, gs(st, 28))
+   ps(st, 27, keep_v)
+   ps(st, 28, keep_b)
+   return body
+
+fun semi(st):
+   if take(st, ";") == 0:
+      if at(st, "}") == 0:
+         nope(st, "a ';' was expected", "end the statement with ';'")
+   return 0
+
+fun parse_let(st, ti):
+   adv(st)
+   mutable = take(st, "mut")
+   blank = at(st, "_")
+   nm = name_tok(st)
+   ty = newvar(st, 1)
+   if take(st, ":") == 1:
+      ty = parse_type(st)
+   if take(st, "=") == 0:
+      nope(st, "let needs a value", "write let name = value;")
+   e = expr(st)
+   unify(st, ty, nty(st, e), nm)
+   expect(st, ";")
+   n = 0
+   if blank == 1:
+      n = node(st, 20, ti)
+      set_a(st, n, e)
+   else:
+      n = node(st, 13, ti)
+      set_a(st, n, e)
+      set_val(st, n, declare(st, nm, ty, mutable))
+   set_ty(st, n, 0)
+   add_fl(st, n, nfl(st, e) & 3)
+   return n
+
+fun parse_for(st, ti):
+   adv(st)
+   mutable = take(st, "mut")
+   nm = name_tok(st)
+   expect(st, "in")
+   s = expr(st)
+   inclusive = 0
+   if take(st, "..=") == 1:
+      inclusive = 1
+   else:
+      if take(st, "..") == 0:
+         nope(st, "only ranges like a..b or a..=b are supported", "loop over a range")
+   e = expr(st)
+   need_int(st, nty(st, s), nm)
+   unify(st, nty(st, s), nty(st, e), nm)
+   mark = gs(st, 13)
+   id = declare(st, nm, nty(st, s), mutable)
+   body = loop_body(st)
+   ps(st, 13, mark)
+   n = node(st, 16, ti)
+   set_a(st, n, s)
+   set_b(st, n, e)
+   set_c(st, n, body)
+   set_val(st, n, id)
+   set_aux(st, n, inclusive)
+   set_ty(st, n, 0)
+   return n
+
+fun assign_op(st):
+   if at2(st, 1, "=") == 1:
+      return 100
+   if at2(st, 1, "+=") == 1:
+      return 1
+   if at2(st, 1, "-=") == 1:
+      return 2
+   if at2(st, 1, "*=") == 1:
+      return 3
+   if at2(st, 1, "/=") == 1:
+      return 4
+   if at2(st, 1, "%=") == 1:
+      return 5
+   if at2(st, 1, "<<=") == 1:
+      return 6
+   if at2(st, 1, ">>=") == 1:
+      return 7
+   if at2(st, 1, "&=") == 1:
+      return 8
+   if at2(st, 1, "^=") == 1:
+      return 9
+   if at2(st, 1, "|=") == 1:
+      return 10
+   return 0
+
+fun parse_assign(st, ti, op):
+   nm = name_tok(st)
+   id = lookup(st, nm)
+   if id == 0:
+      halt(st, nm, "unknown variable", "declare it with let mut")
+   if local_mut(st, id) == 0:
+      halt(st, nm, "cannot assign twice to an immutable variable", "declare it with let mut")
+   adv(st)
+   e = expr(st)
+   semi(st)
+   if op == 100:
+      op = 0
+      unify(st, local_ty(st, id), nty(st, e), nm)
+   else:
+      type_binop(st, op, local_ty(st, id), nty(st, e), nm)
+   n = node(st, 14, ti)
+   set_a(st, n, e)
+   set_val(st, n, id)
+   set_aux(st, n, op)
+   set_ty(st, n, 0)
+   add_fl(st, n, nfl(st, e) & 3)
+   return n
+
+fun parse_jump(st, ti, kind):
+   if gs(st, 21) == 0:
+      nope(st, "break or continue outside a loop", "move it inside a loop")
+   if gs(st, 26) > gs(st, 27):
+      nope(st, "break and continue inside a value are not supported", "use a plain if statement")
+   adv(st)
+   if at(st, ";") == 0:
+      if at(st, "}") == 0:
+         nope(st, "labels and break values are not supported", "use a variable")
+   take(st, ";")
+   if kind == 17:
+      ps(st, 28, 1)
+   n = node(st, kind, ti)
+   set_ty(st, n, 12)
+   add_fl(st, n, 3)
+   return n
+
+# Returns a statement node (0 for a lone ';'). Flag 16: the block's value.
+fun parse_stmt(st):
+   ti = gs(st, 4)
+   if take(st, ";") == 1:
+      return 0
+   if at(st, "let") == 1:
+      return parse_let(st, ti)
+   if at(st, "while") == 1:
+      adv(st)
+      if at(st, "let") == 1:
+         nope(st, "while let is not supported", "use a plain condition")
+      c = expr(st)
+      unify(st, nty(st, c), 11, ti)
+      body = loop_body(st)
+      take(st, ";")
+      n = node(st, 15, ti)
+      set_a(st, n, c)
+      set_b(st, n, body)
+      set_ty(st, n, 0)
+      return n
+   if at(st, "loop") == 1:
+      adv(st)
+      body = loop_body(st)
+      broke = gs(st, 36)
+      take(st, ";")
+      n = node(st, 15, ti)
+      set_b(st, n, body)
+      set_ty(st, n, 0)
+      if broke == 0:
+         set_ty(st, n, 12)
+         add_fl(st, n, 1)
+      return n
+   if at(st, "for") == 1:
+      n = parse_for(st, ti)
+      take(st, ";")
+      return n
+   if at(st, "return") == 1:
+      adv(st)
+      e = 0
+      if at(st, ";") == 1 or at(st, "}") == 1:
+         unify(st, 0, gs(st, 20), ti)
+      else:
+         e = expr(st)
+         unify(st, nty(st, e), gs(st, 20), ti)
+      semi(st)
+      n = node(st, 19, ti)
+      set_a(st, n, e)
+      set_ty(st, n, 12)
+      add_fl(st, n, 1)
+      return n
+   if at(st, "break") == 1:
+      return parse_jump(st, ti, 17)
+   if at(st, "continue") == 1:
+      return parse_jump(st, ti, 18)
+   if at(st, "if") == 1 or at(st, "{") == 1:
+      if at(st, "if") == 1:
+         n = parse_if(st)
+      else:
+         n = parse_block(st)
+      ty = find(st, nty(st, n))
+      if at(st, "}") == 1:
+         if ty != 0 and ty != 12:
+            if (nfl(st, n) & 2) != 0:
+               halt(st, ti, "break and continue inside a value are not supported", "use a plain if statement")
+            add_fl(st, n, 16 | 4)
+         return n
+      if take(st, ";") == 0:
+         if ty != 12:
+            unify(st, nty(st, n), 0, ti)
+      return n
+   if kind_at(st, 0) == 1:
+      op = assign_op(st)
+      if op != 0:
+         return parse_assign(st, ti, op)
+   e = parse_bin(st, 1)
+   if take(st, ";") == 1:
+      n = node(st, 20, ti)
+      set_a(st, n, e)
+      set_ty(st, n, 0)
+      add_fl(st, n, nfl(st, e) & 3)
+      return n
+   if at(st, "}") == 0:
+      nope(st, "a ';' was expected", "end the statement with ';'")
+   ty = find(st, nty(st, e))
+   if ty == 0 or ty == 12:
+      n = node(st, 20, ti)
+      set_a(st, n, e)
+      set_ty(st, n, ty)
+      add_fl(st, n, nfl(st, e) & 3)
+      return n
+   add_fl(st, e, 16)
+   return e
+
+# ---- checks once every type is known ----------------------------------------
+fun width(t):
+   if t == 1 or t == 5:
+      return 8
+   if t == 2 or t == 6:
+      return 16
+   if t == 3 or t == 7:
+      return 32
+   return 64
+
+fun signed(t):
+   if t >= 1:
+      if t <= 4:
+         return 1
+   if t == 9:
+      return 1
+   return 0
+
+fun check_literal(st, n):
+   t = nty(st, n)
+   w = width(t)
+   v = nc(st, n)
+   neg = nval(st, n)
+   if signed(t) == 1:
+      top = 1 << (w - 1)
+      limit = top - 1
+      if neg == 1:
+         limit = top
+      if ult(limit, v) == 1:
+         halt(st, ntok(st, n), "number is out of range for its type", "use a wider type such as i64")
+   else:
+      if neg == 1:
+         if v != 0:
+            halt(st, ntok(st, n), "a negative number cannot be unsigned", "use a signed type such as i64")
+      if w < 64:
+         top = 1 << w
+         if ult(v, top) == 0:
+            halt(st, ntok(st, n), "number is out of range for its type", "use a wider type such as u64")
+   return 0
+
+fun check_nodes(st):
+   i = 0
+   cyc i < gs(st, 10):
+      t = find(st, 100 + i)
+      if t >= 100:
+         store64(gs(st, 9) + (t - 100) * 16, 3)
+      i = i + 1
+   i = 1
+   cyc i < gs(st, 19) + 1:
+      l = gs(st, 30) + i * 16
+      store64(l, find(st, load64(l)))
+      i = i + 1
+   n = 1
+   cyc n < gs(st, 6):
+      set_ty(st, n, find(st, nty(st, n)))
+      n = n + 1
+   n = 1
+   cyc n < gs(st, 6):
+      check_one(st, n)
+      n = n + 1
+   return 0
+
+fun check_one(st, n):
+   k = nk(st, n)
+   t = nty(st, n)
+   if k == 1:
+      if is_int_ty(t) == 0:
+         halt(st, ntok(st, n), "a number was used where another type is needed", "check the types")
+      check_literal(st, n)
+   if k == 4:
+      a = nty(st, na(st, n))
+      op = nval(st, n)
+      if a == 0:
+         halt(st, ntok(st, n), "a value of type () cannot be used with operators", "use numbers or bool")
+      if op <= 7:
+         if is_int_ty(a) == 0:
+            halt(st, ntok(st, n), "arithmetic needs integers", "check the types")
+   if k == 5:
+      if nval(st, n) == 1:
+         if signed(t) == 0:
+            halt(st, ntok(st, n), "cannot negate an unsigned value", "use a signed type")
+      else:
+         if t != 11:
+            if is_int_ty(t) == 0:
+               halt(st, ntok(st, n), "! needs a bool or an integer", "check the types")
+   if k == 6:
+      from = nty(st, na(st, n))
+      if t == 11:
+         if from != 11:
+            halt(st, ntok(st, n), "a number cannot be converted to bool with 'as'", "compare it: x != 0")
+      if is_int_ty(t) == 0:
+         if t != 11:
+            halt(st, ntok(st, n), "this cast is not supported", "cast to an integer type")
+      if is_int_ty(from) == 0:
+         if from != 11:
+            halt(st, ntok(st, n), "this value cannot be cast", "cast an integer or a bool")
+   if k == 21:
+      a = na(st, n)
+      cyc a != 0:
+         if nk(st, a) != 22:
+            at_ = nty(st, a)
+            if at_ != 11:
+               if is_int_ty(at_) == 0:
+                  halt(st, ntok(st, n), "only numbers and bools can be printed", "check the values")
+         a = nnext(st, a)
+   return 0
+
+# ---- output -----------------------------------------------------------------
+fun out_b(st, c):
+   n = gs(st, 8)
+   if n >= 3900000:
+      err("proar_rust2inq halt! the output is too large; split the source file\n")
+      syscall(94, 1)
+   store8(gs(st, 7) + n, c)
+   ps(st, 8, n + 1)
+   return 0
+
+fun o(st, s):
+   i = 0
+   cyc load8(s + i) != 0:
+      out_b(st, load8(s + i))
+      i = i + 1
+   return 0
+
+fun o_n(st, v):
+   if v >= 10:
+      o_n(st, v / 10)
+   d = v / 10
+   d = d * 10
+   out_b(st, 48 + v - d)
+   return 0
+
+fun o_ind(st):
+   i = 0
+   cyc i < gs(st, 16):
+      o(st, "   ")
+      i = i + 1
+   return 0
+
+fun line(st, s):
+   o_ind(st)
+   o(st, s)
+   o(st, "\n")
+   return 0
+
+fun indent(st):
+   ps(st, 16, gs(st, 16) + 1)
+   return 0
+
+fun dedent(st):
+   ps(st, 16, gs(st, 16) - 1)
+   return 0
+
+# An operand is value * 8 + kind: 1 temporary, 2 variable, 3 small number.
+fun o_op(st, x):
+   k = x & 7
+   v = x >> 3
+   if k == 1:
+      o(st, "t")
+      o_n(st, v)
+   if k == 2:
+      o(st, "v")
+      o_n(st, v)
+   if k == 3:
+      o_n(st, v)
+   if k == 4:
+      o(st, "0")
+   return 0
+
+fun num(v):
+   return v * 8 + 3
+
+fun newtmp(st):
+   t = gs(st, 17) + 1
+   ps(st, 17, t)
+   if t > gs(st, 18):
+      ps(st, 18, t)
+   return t * 8 + 1
+
+# "dst = a"
+fun e_set(st, d, a):
+   o_ind(st)
+   o_op(st, d)
+   o(st, " = ")
+   o_op(st, a)
+   o(st, "\n")
+   return 0
+
+# "dst = a OP b"
+fun e_op(st, d, a, sym, b):
+   o_ind(st)
+   o_op(st, d)
+   o(st, " = ")
+   o_op(st, a)
+   o(st, sym)
+   o_op(st, b)
+   o(st, "\n")
+   return 0
+
+# "if a CMP b:"
+fun e_if(st, a, sym, b):
+   o_ind(st)
+   o(st, "if ")
+   o_op(st, a)
+   o(st, sym)
+   o_op(st, b)
+   o(st, ":\n")
+   return 0
+
+fun e_head(st, d, name):
+   o_ind(st)
+   o_op(st, d)
+   o(st, " = ")
+   o(st, name)
+   o(st, "(")
+   return 0
+
+fun e_call2(st, d, name, a, b):
+   e_head(st, d, name)
+   o_op(st, a)
+   o(st, ", ")
+   o_op(st, b)
+   o(st, ")\n")
+   return 0
+
+# A full 64-bit constant.
+fun constant(st, v):
+   if v >= 0:
+      if v <= 2147483647:
+         return num(v)
+   t = newtmp(st)
+   hi = v >> 32
+   lo = v & 4294967295
+   o_ind(st)
+   o_op(st, t)
+   o(st, " = ")
+   o_n(st, hi)
+   o(st, " << 32\n")
+   o_ind(st)
+   o_op(st, t)
+   o(st, " = ")
+   o_op(st, t)
+   o(st, " | ")
+   o_n(st, lo)
+   o(st, "\n")
+   return t
+
+fun t_min(st, t):
+   w = width(t)
+   if signed(t) == 0:
+      return num(0)
+   v = 1 << (w - 1)
+   v = 0 - v
+   return constant(st, v)
+
+fun t_max(st, t):
+   w = width(t)
+   if signed(t) == 1:
+      w = w - 1
+   v = 1 << w
+   return constant(st, v - 1)
+
+# Store x into a temporary if it is a variable that may change later.
+fun keep(st, x, need):
+   if need == 0:
+      return x
+   if (x & 7) != 2:
+      return x
+   t = newtmp(st)
+   e_set(st, t, x)
+   return t
+
+fun range_check(st, d, ty, ln):
+   lo = t_min(st, ty)
+   hi = t_max(st, ty)
+   e_head(st, d, "rs_rng")
+   o_op(st, d)
+   o(st, ", ")
+   o_op(st, lo)
+   o(st, ", ")
+   o_op(st, hi)
+   o(st, ", ")
+   o_n(st, ln)
+   o(st, ")\n")
+   return 0
+
+fun checked_name(op, s):
+   if op == 1:
+      if s == 1:
+         return "rs_add_s"
+      return "rs_add_u"
+   if op == 2:
+      if s == 1:
+         return "rs_sub_s"
+      return "rs_sub_u"
+   if op == 3:
+      if s == 1:
+         return "rs_mul_s"
+      return "rs_mul_u"
+   if op == 4:
+      if s == 1:
+         return "rs_div_s"
+      return "rs_div_u"
+   return "rs_rem_u"
+
+fun call3(st, d, name, a, b, ln):
+   e_head(st, d, name)
+   o_op(st, a)
+   o(st, ", ")
+   o_op(st, b)
+   o(st, ", ")
+   o_n(st, ln)
+   o(st, ")\n")
+   return 0
+
+# Arithmetic, bit and shift operators. info is type * 1000000 + source line.
+fun arith(st, op, info, a, b):
+   ty = info / 1000000
+   ln = info % 1000000
+   s = signed(ty)
+   w = width(ty)
+   d = newtmp(st)
+   if op >= 8:
+      if op == 8:
+         e_op(st, d, a, " & ", b)
+      if op == 9:
+         e_op(st, d, a, " ^ ", b)
+      if op == 10:
+         e_op(st, d, a, " | ", b)
+      return d
+   if op >= 6:
+      if op == 6:
+         e_head(st, d, "rs_shl")
+      else:
+         e_head(st, d, "rs_shr")
+      o_op(st, a)
+      o(st, ", ")
+      o_op(st, b)
+      o(st, ", ")
+      o_n(st, w)
+      o(st, ", ")
+      o_n(st, s)
+      o(st, ", ")
+      o_n(st, ln)
+      o(st, ")\n")
+      return d
+   if op == 5:
+      if s == 1:
+         lo = t_min(st, ty)
+         e_head(st, d, "rs_rem_s")
+         o_op(st, a)
+         o(st, ", ")
+         o_op(st, b)
+         o(st, ", ")
+         o_op(st, lo)
+         o(st, ", ")
+         o_n(st, ln)
+         o(st, ")\n")
+      else:
+         call3(st, d, "rs_rem_u", a, b, ln)
+      return d
+   if w == 64:
+      call3(st, d, checked_name(op, s), a, b, ln)
+      return d
+   if op == 1:
+      e_op(st, d, a, " + ", b)
+   if op == 2:
+      e_op(st, d, a, " - ", b)
+   if op == 3:
+      e_op(st, d, a, " * ", b)
+   if op == 4:
+      e_head(st, d, "rs_dz")
+      o_op(st, b)
+      o(st, ", ")
+      o_n(st, ln)
+      o(st, ")\n")
+      e_op(st, d, a, " / ", b)
+   range_check(st, d, ty, ln)
+   return d
+
+fun compare(st, op, ty, a, b):
+   d = newtmp(st)
+   unsigned64 = 0
+   if ty == 8 or ty == 10:
+      unsigned64 = 1
+   if op <= 12 or unsigned64 == 0:
+      e_set(st, d, num(0))
+      if op == 11:
+         e_if(st, a, " == ", b)
+      if op == 12:
+         e_if(st, a, " != ", b)
+      if op == 13:
+         e_if(st, a, " < ", b)
+      if op == 14:
+         e_if(st, a, " > ", b)
+      if op == 15:
+         e_if(st, a, " <= ", b)
+      if op == 16:
+         e_if(st, a, " >= ", b)
+      indent(st)
+      e_set(st, d, num(1))
+      dedent(st)
+      return d
+   # u64 and usize compare without a sign
+   if op == 13:
+      e_call2(st, d, "rs_ult", a, b)
+   if op == 14:
+      e_call2(st, d, "rs_ult", b, a)
+   if op == 15:
+      e_call2(st, d, "rs_ult", b, a)
+      e_op(st, d, num(1), " - ", d)
+   if op == 16:
+      e_call2(st, d, "rs_ult", a, b)
+      e_op(st, d, num(1), " - ", d)
+   return d
+
+fun trunc_to(st, x, ty):
+   if width(ty) == 64:
+      return x
+   d = newtmp(st)
+   e_head(st, d, "rs_trunc")
+   o_op(st, x)
+   o(st, ", ")
+   o_n(st, width(ty))
+   o(st, ", ")
+   o_n(st, signed(ty))
+   o(st, ")\n")
+   return d
+
+fun line_of(st, n):
+   return load64(tok(st, ntok(st, n)) + 24)
+
+# ---- code for expressions ---------------------------------------------------
+fun em(st, n):
+   k = nk(st, n)
+   t = nty(st, n)
+   if k == 1:
+      v = nc(st, n)
+      if nval(st, n) == 1:
+         v = 0 - v
+      return constant(st, v)
+   if k == 2:
+      return num(nval(st, n))
+   if k == 3:
+      return nval(st, n) * 8 + 2
+   if k == 4:
+      a = na(st, n)
+      b = nb(st, n)
+      x = keep(st, em(st, a), nfl(st, b) & 4)
+      y = em(st, b)
+      op = nval(st, n)
+      if op >= 11:
+         return compare(st, op, nty(st, a), x, y)
+      return arith(st, op, t * 1000000 + line_of(st, n), x, y)
+   if k == 9 or k == 10:
+      d = newtmp(st)
+      x = em(st, na(st, n))
+      e_set(st, d, x)
+      want = 1
+      if k == 10:
+         want = 0
+      e_if(st, d, " == ", num(want))
+      indent(st)
+      y = em(st, nb(st, n))
+      e_set(st, d, y)
+      dedent(st)
+      return d
+   if k == 5:
+      x = em(st, na(st, n))
+      d = newtmp(st)
+      if nval(st, n) == 1:
+         if width(t) == 64:
+            call3(st, d, "rs_sub_s", num(0), x, line_of(st, n))
+         else:
+            e_op(st, d, num(0), " - ", x)
+            range_check(st, d, t, line_of(st, n))
+         return d
+      if t == 11:
+         e_op(st, d, num(1), " - ", x)
+         return d
+      if signed(t) == 1 or width(t) == 64:
+         e_op(st, d, num(0), " - ", num(1))
+         e_op(st, d, d, " - ", x)
+         return d
+      m = t_max(st, t)
+      e_op(st, d, x, " ^ ", m)
+      return d
+   if k == 6:
+      x = em(st, na(st, n))
+      return trunc_to(st, x, t)
+   if k == 7:
+      return em_call(st, n)
+   if k == 8:
+      a = na(st, n)
+      b = nb(st, n)
+      x = keep(st, em(st, a), nfl(st, b) & 4)
+      y = em(st, b)
+      d = newtmp(st)
+      op = nval(st, n)
+      if op == 1:
+         e_op(st, d, x, " + ", y)
+      if op == 2:
+         e_op(st, d, x, " - ", y)
+      if op == 3:
+         e_op(st, d, x, " * ", y)
+      return trunc_to(st, d, t)
+   if k == 11:
+      return em_if(st, n)
+   if k == 12:
+      return em_block(st, n)
+   if k == 23:
+      x = em(st, na(st, n))
+      o_ind(st)
+      o(st, "syscall(94, ")
+      o_op(st, x)
+      o(st, ")\n")
+      return 4
+   if k == 24:
+      o_ind(st)
+      o(st, "rs_die(9, ")
+      o_n(st, line_of(st, n))
+      o(st, ")\n")
+      return 4
+   if k == 21:
+      em_print(st, n)
+      return 4
+   if k == 25:
+      x = em(st, na(st, n))
+      e_if(st, x, " == ", num(0))
+      indent(st)
+      o_ind(st)
+      o(st, "rs_die(8, ")
+      o_n(st, line_of(st, n))
+      o(st, ")\n")
+      dedent(st)
+      return 4
+   halt(st, ntok(st, n), "internal error: unknown node", "report this with the source file")
+   return 4
+
+fun em_call(st, n):
+   args = alloc(4096)
+   count = 0
+   a = na(st, n)
+   cyc a != 0:
+      # does a later argument contain a block that could change variables?
+      later = 0
+      b = nnext(st, a)
+      cyc b != 0:
+         later = later | (nfl(st, b) & 4)
+         b = nnext(st, b)
+      store64(args + count * 8, keep(st, em(st, a), later))
+      count = count + 1
+      a = nnext(st, a)
+   e = gs(st, 14) + nval(st, n) * 144
+   d = newtmp(st)
+   o_ind(st)
+   o_op(st, d)
+   o(st, " = f_")
+   t = tok(st, load64(e))
+   out_word(st, t)
+   o(st, "(")
+   i = 0
+   cyc i < count:
+      if i > 0:
+         o(st, ", ")
+      o_op(st, load64(args + i * 8))
+      i = i + 1
+   o(st, ")\n")
+   return d
+
+fun out_word(st, t):
+   p = gs(st, 0) + load64(t + 8)
+   i = 0
+   cyc i < load64(t + 16):
+      out_b(st, load8(p + i))
+      i = i + 1
+   return 0
+
+# One print piece of literal text, escapes decoded.
+fun em_text(st, from, len, newline):
+   src = gs(st, 0)
+   i = from
+   count = 0
+   o_ind(st)
+   o(st, "rs_w(1, \"")
+   cyc i < from + len:
+      c = load8(src + i)
+      if c == 92:
+         i = i + 1
+         e = load8(src + i)
+         c = e
+         if e == 110:
+            c = 10
+         if e == 116:
+            c = 9
+         if e == 114:
+            c = 13
+      done = 0
+      if c == 10:
+         out_b(st, 92)
+         out_b(st, 110)
+         done = 1
+      if c == 34:
+         out_b(st, 92)
+         out_b(st, 34)
+         done = 1
+      if c == 92:
+         out_b(st, 92)
+         out_b(st, 92)
+         done = 1
+      if done == 0:
+         out_b(st, c)
+      count = count + 1
+      i = i + 1
+   if newline == 1:
+      out_b(st, 92)
+      out_b(st, 110)
+      count = count + 1
+   o(st, "\", ")
+   o_n(st, count)
+   o(st, ")\n")
+   return 0
+
+fun em_print(st, n):
+   vals = alloc(8192)
+   count = 0
+   a = na(st, n)
+   cyc a != 0:
+      if nk(st, a) != 22:
+         if count >= 900:
+            halt(st, ntok(st, n), "too many values in one print", "use several lines")
+         # read every value before anything is written
+         store64(vals + count * 8, keep(st, em(st, a), 1))
+         count = count + 1
+      a = nnext(st, a)
+   k = 0
+   a = na(st, n)
+   cyc a != 0:
+      if nk(st, a) == 22:
+         em_text(st, nval(st, a), naux(st, a), 0)
+      else:
+         t = nty(st, a)
+         o_ind(st)
+         if t == 11:
+            o(st, "rs_pb(")
+         else:
+            if signed(t) == 1:
+               o(st, "rs_pi(")
+            else:
+               o(st, "rs_pu1(")
+         o_op(st, load64(vals + k * 8))
+         o(st, ")\n")
+         k = k + 1
+      a = nnext(st, a)
+   if nval(st, n) == 1:
+      line(st, "rs_w(1, \"\\n\", 1)")
+   return 0
+
+# A block used as a value or as statements.
+fun em_block(st, b):
+   em_list(st, na(st, b), nb(st, b))
+   return gs(st, 37)
+
+# Statements from s on, then the tail; the tail's operand goes to st+37.
+fun em_list(st, s, tail):
+   jumped = 0
+   cyc s != 0 and jumped == 0:
+      em_stmt(st, s)
+      nx = nnext(st, s)
+      if (nfl(st, s) & 2) != 0:
+         if nx != 0 or tail != 0:
+            # skip the rest of the block after a break or continue
+            o_ind(st)
+            o(st, "if r")
+            o_n(st, gs(st, 22))
+            o(st, " == 1:\n")
+            indent(st)
+            em_list(st, nx, tail)
+            dedent(st)
+            jumped = 1
+      s = nx
+   if jumped == 0:
+      res = 4
+      if tail != 0:
+         res = em(st, tail)
+      ps(st, 37, res)
+   return 0
+
+# Indented body that is never empty.
+fun em_body(st, b, dst):
+   indent(st)
+   before = gs(st, 8)
+   r = em_block(st, b)
+   if dst != 4:
+      if (r & 7) != 4:
+         e_set(st, dst, r)
+   if gs(st, 8) == before:
+      line(st, "z = 0")
+   dedent(st)
+   return 0
+
+fun em_if(st, n):
+   t = nty(st, n)
+   d = 4
+   if t != 0 and t != 12:
+      d = newtmp(st)
+      e_set(st, d, num(0))
+   c = em(st, na(st, n))
+   e_if(st, c, " == ", num(1))
+   em_body(st, nb(st, n), d)
+   e = nc(st, n)
+   if e != 0:
+      line(st, "else:")
+      if nk(st, e) == 12:
+         em_body(st, e, d)
+      else:
+         indent(st)
+         r = em_if(st, e)
+         if d != 4:
+            if (r & 7) != 4:
+               e_set(st, d, r)
+         dedent(st)
+   return d
+
+# ---- code for statements ----------------------------------------------------
+fun flag_set(st, name, id, v):
+   o_ind(st)
+   o(st, name)
+   o_n(st, id)
+   o(st, " = ")
+   o_n(st, v)
+   o(st, "\n")
+   return 0
+
+fun flag_if(st, head, name, id, v):
+   o_ind(st)
+   o(st, head)
+   o(st, name)
+   o_n(st, id)
+   o(st, " == ")
+   o_n(st, v)
+   o(st, ":\n")
+   return 0
+
+fun em_while(st, n):
+   id = gs(st, 29) + 1
+   ps(st, 29, id)
+   old = gs(st, 22)
+   ps(st, 22, id)
+   flag_set(st, "b", id, 0)
+   flag_if(st, "cyc ", "b", id, 0)
+   indent(st)
+   flag_set(st, "r", id, 1)
+   c = na(st, n)
+   if c != 0:
+      x = em(st, c)
+      e_if(st, x, " == ", num(0))
+      indent(st)
+      flag_set(st, "b", id, 1)
+      flag_set(st, "r", id, 0)
+      dedent(st)
+   flag_if(st, "if ", "r", id, 1)
+   em_body(st, nb(st, n), 4)
+   dedent(st)
+   ps(st, 22, old)
+   return 0
+
+fun em_for(st, n):
+   id = gs(st, 29) + 1
+   ps(st, 29, id)
+   old = gs(st, 22)
+   ps(st, 22, id)
+   ty = nty(st, na(st, n))
+   inclusive = naux(st, n)
+   k = newtmp(st)
+   e_set(st, k, em(st, na(st, n)))
+   last = newtmp(st)
+   e_set(st, last, em(st, nb(st, n)))
+   finish = newtmp(st)
+   e_set(st, finish, num(0))
+   flag_set(st, "b", id, 0)
+   if inclusive == 1:
+      # empty when the start is above the end
+      c = compare(st, 14, ty, k, last)
+      e_if(st, c, " == ", num(1))
+      indent(st)
+      flag_set(st, "b", id, 1)
+      dedent(st)
+   flag_if(st, "cyc ", "b", id, 0)
+   indent(st)
+   flag_set(st, "r", id, 1)
+   v = nval(st, n) * 8 + 2
+   if inclusive == 0:
+      c = compare(st, 16, ty, k, last)
+      e_if(st, c, " == ", num(1))
+      indent(st)
+      flag_set(st, "b", id, 1)
+      flag_set(st, "r", id, 0)
+      dedent(st)
+   flag_if(st, "if ", "r", id, 1)
+   indent(st)
+   e_set(st, v, k)
+   if inclusive == 1:
+      e_if(st, k, " == ", last)
+      indent(st)
+      e_set(st, finish, num(1))
+      dedent(st)
+      line(st, "else:")
+      indent(st)
+      e_op(st, k, k, " + ", num(1))
+      dedent(st)
+   else:
+      e_op(st, k, k, " + ", num(1))
+   em_block(st, nc(st, n))
+   dedent(st)
+   if inclusive == 1:
+      e_if(st, finish, " == ", num(1))
+      indent(st)
+      flag_set(st, "b", id, 1)
+      dedent(st)
+   dedent(st)
+   ps(st, 22, old)
+   return 0
+
+fun em_stmt(st, s):
+   mark = gs(st, 17)
+   k = nk(st, s)
+   done = 0
+   if k == 13:
+      x = em(st, na(st, s))
+      if (x & 7) != 4:
+         e_set(st, nval(st, s) * 8 + 2, x)
+      done = 1
+   if k == 14:
+      v = nval(st, s) * 8 + 2
+      op = naux(st, s)
+      x = em(st, na(st, s))
+      if op != 0:
+         ty = local_ty(st, nval(st, s))
+         x = arith(st, op, ty * 1000000 + line_of(st, s), v, x)
+      e_set(st, v, x)
+      done = 1
+   if k == 15:
+      em_while(st, s)
+      done = 1
+   if k == 16:
+      em_for(st, s)
+      done = 1
+   if k == 17:
+      flag_set(st, "b", gs(st, 22), 1)
+      flag_set(st, "r", gs(st, 22), 0)
+      done = 1
+   if k == 18:
+      flag_set(st, "r", gs(st, 22), 0)
+      done = 1
+   if k == 19:
+      x = 4
+      if na(st, s) != 0:
+         x = em(st, na(st, s))
+      o_ind(st)
+      o(st, "return ")
+      o_op(st, x)
+      o(st, "\n")
+      done = 1
+   if k == 20:
+      em(st, na(st, s))
+      done = 1
+   if done == 0:
+      em(st, s)
+   ps(st, 17, mark)
+   return 0
+
+# ---- top level --------------------------------------------------------------
+fun skip_braces(st):
+   expect(st, "{")
+   depth = 1
+   cyc depth > 0:
+      if kind_at(st, 0) == 0:
+         nope(st, "a '}' is missing", "close the block")
+      if at(st, "{") == 1:
+         depth = depth + 1
+      if at(st, "}") == 1:
+         depth = depth - 1
+      adv(st)
+   return 0
+
+fun skip_attribute(st):
+   adv(st)
+   take(st, "!")
+   expect(st, "[")
+   ok = 0
+   if at(st, "allow") == 1 or at(st, "inline") == 1 or at(st, "must_use") == 1:
+      ok = 1
+   if at(st, "warn") == 1 or at(st, "deny") == 1 or at(st, "doc") == 1:
+      ok = 1
+   if ok == 0:
+      nope(st, "this attribute is not supported", "cfg and similar change what the code means")
+   depth = 1
+   cyc depth > 0:
+      if kind_at(st, 0) == 0:
+         nope(st, "a ']' is missing", "close the attribute")
+      if at(st, "[") == 1:
+         depth = depth + 1
+      if at(st, "]") == 1:
+         depth = depth - 1
+      adv(st)
+   return 0
+
+fun scan_fn(st):
+   n = gs(st, 15)
+   if n >= 500:
+      nope(st, "too many functions", "split the file")
+   e = gs(st, 14) + n * 144
+   nm = name_tok(st)
+   if find_fn(st, nm) != 0:
+      halt(st, nm, "this function is defined twice", "rename one")
+   if at(st, "<") == 1:
+      nope(st, "generic functions are not supported", "write the concrete type")
+   expect(st, "(")
+   count = 0
+   cyc at(st, ")") == 0:
+      if count >= 6:
+         nope(st, "more than 6 parameters", "Inquisition functions take at most 6")
+      mutable = take(st, "mut")
+      if at(st, "self") == 1 or at(st, "&") == 1:
+         nope(st, "methods and references are not supported", "use plain values")
+      p = name_tok(st)
+      expect(st, ":")
+      store64(e + 32 + count * 8, parse_type(st))
+      store64(e + 80 + count * 8, p * 2 + mutable)
+      count = count + 1
+      if take(st, ",") == 0:
+         if at(st, ")") == 0:
+            nope(st, "a ',' or ')' was expected", "separate parameters with commas")
+   expect(st, ")")
+   ret = 0
+   if take(st, "->") == 1:
+      if at(st, "!") == 1:
+         nope(st, "functions that never return are not supported", "remove the -> !")
+      ret = parse_type(st)
+   store64(e, nm)
+   store64(e + 8, count)
+   store64(e + 16, ret)
+   store64(e + 24, gs(st, 4))
+   ps(st, 15, n + 1)
+   skip_braces(st)
+   return 0
+
+fun scan_const(st):
+   n = gs(st, 23)
+   if n >= 500:
+      nope(st, "too many constants", "split the file")
+   e = gs(st, 24) + n * 32
+   nm = name_tok(st)
+   if find_const(st, nm) != 0:
+      halt(st, nm, "this constant is defined twice", "rename one")
+   expect(st, ":")
+   ty = parse_type(st)
+   expect(st, "=")
+   store64(e, nm)
+   store64(e + 8, ty)
+   store64(e + 16, gs(st, 4))
+   depth = 0
+   cyc at(st, ";") == 0 or depth > 0:
+      if kind_at(st, 0) == 0:
+         nope(st, "a ';' is missing", "end the constant with ';'")
+      if at(st, "{") == 1:
+         depth = depth + 1
+      if at(st, "}") == 1:
+         depth = depth - 1
+      adv(st)
+   adv(st)
+   ps(st, 23, n + 1)
+   return 0
+
+fun scan(st):
+   cyc kind_at(st, 0) != 0:
+      done = 0
+      if at(st, "#") == 1:
+         skip_attribute(st)
+         done = 1
+      if done == 0:
+         take(st, "pub")
+         if take(st, "use") == 1:
+            if take(st, "std") == 0:
+               nope(st, "only std::process can be imported", "remove the use line")
+            expect(st, "::")
+            expect(st, "process")
+            if take(st, "::") == 1:
+               expect(st, "exit")
+               ps(st, 35, 1)
+            expect(st, ";")
+            done = 1
+      if done == 0:
+         if take(st, "const") == 1:
+            scan_const(st)
+            done = 1
+      if done == 0:
+         if take(st, "fn") == 1:
+            scan_fn(st)
+            done = 1
+      if done == 0:
+         nope(st, "only functions and constants are supported here", "structs, enums, traits and modules are not supported yet")
+   return 0
+
+fun compile_fn(st, f):
+   e = gs(st, 14) + f * 144
+   ps(st, 6, 1)
+   ps(st, 10, 0)
+   ps(st, 13, 0)
+   ps(st, 17, 0)
+   ps(st, 18, 0)
+   ps(st, 19, 0)
+   ps(st, 20, load64(e + 16))
+   ps(st, 21, 0)
+   ps(st, 22, 0)
+   ps(st, 25, 0)
+   ps(st, 26, 0)
+   ps(st, 27, 0)
+   ps(st, 29, 0)
+   ps(st, 34, 0)
+   count = load64(e + 8)
+   i = 0
+   cyc i < count:
+      p = load64(e + 80 + i * 8)
+      declare(st, p / 2, load64(e + 32 + i * 8), p & 1)
+      i = i + 1
+   ps(st, 4, load64(e + 24))
+   body = parse_block(st)
+   if find(st, nty(st, body)) != 12:
+      unify(st, nty(st, body), load64(e + 16), load64(e))
+   check_nodes(st)
+   o(st, "\nfun f_")
+   out_word(st, tok(st, load64(e)))
+   o(st, "(")
+   i = 0
+   cyc i < count:
+      if i > 0:
+         o(st, ", ")
+      o(st, "v")
+      o_n(st, i + 1)
+      i = i + 1
+   o(st, "):\n")
+   ps(st, 16, 1)
+   r = em_block(st, body)
+   o_ind(st)
+   o(st, "return ")
+   o_op(st, r)
+   o(st, "\n")
+   ps(st, 16, 0)
+   used = gs(st, 19) + gs(st, 18) + gs(st, 29) * 2 + 1
+   if used > 250:
+      halt(st, load64(e), "function needs more than 250 variables", "split it into smaller functions")
+   return 0
+
+# The run-time helpers every converted program carries.
+fun prelude(st):
+   o(st, "fun rs_w(fd, s, n):\n   syscall(64, fd, s, n)\n   return 0\n\n")
+   o(st, "fun rs_ult(a, b):\n   m = 1 << 63\n   x = a ^ m\n   y = b ^ m\n   if x < y:\n      return 1\n   return 0\n\n")
+   o(st, "fun rs_udiv(a, b):\n   if b < 0:\n      c = rs_ult(a, b)\n      if c == 1:\n         return 0\n      return 1\n   h = a >> 1\n   q = h / b\n   q = q * 2\n   p = q * b\n   r = a - p\n   c = rs_ult(r, b)\n   if c == 0:\n      q = q + 1\n   return q\n\n")
+   o(st, "fun rs_pu(x, fd):\n   q = rs_udiv(x, 10)\n   if q != 0:\n      rs_pu(q, fd)\n   d = q * 10\n   d = x - d\n   p = \"0123456789\"\n   p = p + d\n   rs_w(fd, p, 1)\n   return 0\n\n")
+   o(st, "fun rs_pu1(x):\n   rs_pu(x, 1)\n   return 0\n\n")
+   o(st, "fun rs_pi(x):\n   if x < 0:\n      rs_w(1, \"-\", 1)\n      x = 0 - x\n   rs_pu(x, 1)\n   return 0\n\n")
+   o(st, "fun rs_pb(x):\n   if x == 0:\n      rs_w(1, \"false\", 5)\n   else:\n      rs_w(1, \"true\", 4)\n   return 0\n\n")
+   o(st, "fun rs_die(why, ln):\n   rs_w(2, \"the program panicked at line \", 29)\n   rs_pu(ln, 2)\n")
+   o(st, "   if why == 1:\n      rs_w(2, \": arithmetic overflow\\n\", 22)\n")
+   o(st, "   if why == 4:\n      rs_w(2, \": divide by zero\\n\", 17)\n")
+   o(st, "   if why == 5:\n      rs_w(2, \": division overflow\\n\", 20)\n")
+   o(st, "   if why == 6:\n      rs_w(2, \": shift overflow\\n\", 17)\n")
+   o(st, "   if why == 8:\n      rs_w(2, \": assertion failed\\n\", 19)\n")
+   o(st, "   if why == 9:\n      rs_w(2, \": explicit panic\\n\", 17)\n")
+   o(st, "   syscall(94, 101)\n   return 0\n\n")
+   o(st, "fun rs_rng(x, lo, hi, ln):\n   if x < lo:\n      rs_die(1, ln)\n   if x > hi:\n      rs_die(1, ln)\n   return x\n\n")
+   o(st, "fun rs_dz(b, ln):\n   if b == 0:\n      rs_die(4, ln)\n   return 0\n\n")
+   o(st, "fun rs_add_s(a, b, ln):\n   r = a + b\n   x = a ^ r\n   y = b ^ r\n   z = x & y\n   if z < 0:\n      rs_die(1, ln)\n   return r\n\n")
+   o(st, "fun rs_sub_s(a, b, ln):\n   r = a - b\n   x = a ^ b\n   y = a ^ r\n   z = x & y\n   if z < 0:\n      rs_die(1, ln)\n   return r\n\n")
+   o(st, "fun rs_mul_s(a, b, ln):\n   if a == 0:\n      return 0\n   m = 1 << 63\n   n = 0 - 1\n   if a == n:\n      if b == m:\n         rs_die(1, ln)\n      r = 0 - b\n      return r\n   if b == n:\n      if a == m:\n         rs_die(1, ln)\n      r = 0 - a\n      return r\n   r = a * b\n   q = r / a\n   if q != b:\n      rs_die(1, ln)\n   return r\n\n")
+   o(st, "fun rs_div_s(a, b, ln):\n   rs_dz(b, ln)\n   n = 0 - 1\n   if b == n:\n      m = 1 << 63\n      if a == m:\n         rs_die(5, ln)\n      r = 0 - a\n      return r\n   r = a / b\n   return r\n\n")
+   o(st, "fun rs_rem_s(a, b, lo, ln):\n   rs_dz(b, ln)\n   n = 0 - 1\n   if b == n:\n      if a == lo:\n         rs_die(5, ln)\n      return 0\n   q = a / b\n   p = q * b\n   r = a - p\n   return r\n\n")
+   o(st, "fun rs_add_u(a, b, ln):\n   r = a + b\n   c = rs_ult(r, a)\n   if c == 1:\n      rs_die(1, ln)\n   return r\n\n")
+   o(st, "fun rs_sub_u(a, b, ln):\n   c = rs_ult(a, b)\n   if c == 1:\n      rs_die(1, ln)\n   r = a - b\n   return r\n\n")
+   o(st, "fun rs_mul_u(a, b, ln):\n   if a == 0:\n      return 0\n   if b == 0:\n      return 0\n   r = a * b\n   q = rs_udiv(r, b)\n   if q != a:\n      rs_die(1, ln)\n   return r\n\n")
+   o(st, "fun rs_div_u(a, b, ln):\n   rs_dz(b, ln)\n   r = rs_udiv(a, b)\n   return r\n\n")
+   o(st, "fun rs_rem_u(a, b, ln):\n   rs_dz(b, ln)\n   q = rs_udiv(a, b)\n   p = q * b\n   r = a - p\n   return r\n\n")
+   o(st, "fun rs_trunc(x, w, s):\n   if w == 64:\n      return x\n   m = 1 << w\n   m = m - 1\n   r = x & m\n   if s == 1:\n      k = w - 1\n      h = 1 << k\n      r = r ^ h\n      r = r - h\n   return r\n\n")
+   o(st, "fun rs_shl(x, n, w, s, ln):\n   if n < 0:\n      rs_die(6, ln)\n   if n >= w:\n      rs_die(6, ln)\n   r = x << n\n   r = rs_trunc(r, w, s)\n   return r\n\n")
+   o(st, "fun rs_shr(x, n, w, s, ln):\n   if n < 0:\n      rs_die(6, ln)\n   if n >= w:\n      rs_die(6, ln)\n   if s == 1:\n      if x < 0:\n         y = 0 - 1\n         y = y - x\n         y = y >> n\n         r = 0 - 1\n         r = r - y\n         return r\n   r = x >> n\n   return r\n")
+   return 0
+
+# Rough token count: v1.3.7 miscompiles programs above 65536 tokens.
+fun count_tokens(st):
+   p = gs(st, 7)
+   n = gs(st, 8)
+   i = 0
+   total = 0
+   cyc i < n:
+      c = load8(p + i)
+      if c == 34:
+         i = i + 1
+         cyc i < n and load8(p + i) != 34:
+            if load8(p + i) == 92:
+               i = i + 1
+            i = i + 1
+         total = total + 1
+         i = i + 1
+      else:
+         if is_word(c) == 1:
+            cyc is_word(load8(p + i)) == 1:
+               i = i + 1
+            total = total + 1
+         else:
+            if c != 32:
+               total = total + 1
+            i = i + 1
+   return total
+
+fun run(st, argc):
+   if argc != 3:
+      err("usage: proar_rust2inq IN.rs OUT.inq\n")
+      return 2
+   inpath = gs(st, 11)
+   outpath = gs(st, 38)
+   fd = syscall(56, 0 - 100, inpath, 0, 0)
+   if fd < 0:
+      err("proar_rust2inq halt! cannot open ")
+      err(inpath)
+      err("\n")
+      return 1
+   src = alloc(1048576 + 16)
+   total = 0
+   more = 1
+   cyc more == 1:
+      r = syscall(63, fd, src + total, 1048576 - total)
+      more = 0
+      if r > 0:
+         total = total + r
+         more = 1
+      if r < 0:
+         err("proar_rust2inq halt! cannot read the source file\n")
+         return 1
+   if total >= 1048576:
+      err("proar_rust2inq halt! the source file is over 1 MB; split it\n")
+      return 1
+   syscall(57, fd)
+   ps(st, 0, src)
+   ps(st, 1, total)
+   ps(st, 2, alloc(190016 * 56))
+   ps(st, 5, alloc(90016 * 80))
+   ps(st, 7, alloc(4000000))
+   ps(st, 9, alloc(60016 * 16))
+   ps(st, 12, alloc(4016 * 16))
+   ps(st, 14, alloc(501 * 144))
+   ps(st, 24, alloc(501 * 32))
+   ps(st, 30, alloc(256 * 16))
+   ps(st, 32, 1)
+   ps(st, 33, 0)
+   lex(st)
+   ps(st, 4, 0)
+   scan(st)
+   main_at = 0 - 1
+   i = 0
+   cyc i < gs(st, 15):
+      e = gs(st, 14) + i * 144
+      if is_tok(st, load64(e), "main") == 1:
+         main_at = i
+         if load64(e + 8) != 0 or load64(e + 16) != 0:
+            halt(st, load64(e), "main must take nothing and return nothing", "use std::process::exit for an exit code")
+      i = i + 1
+   if main_at < 0:
+      err("proar_rust2inq halt! there is no fn main in the file\n")
+      return 1
+   o(st, "# Written by proar_rust2inq. Do not edit; change the Rust file instead.\n")
+   prelude(st)
+   i = 0
+   cyc i < gs(st, 15):
+      compile_fn(st, i)
+      i = i + 1
+   o(st, "\nf_main()\nreturn 0\n")
+   tokens = count_tokens(st)
+   if tokens > 60000:
+      err("proar_rust2inq note: large output; Inquisition v1.3.7 and older cannot compile it correctly, use a newer compiler\n")
+   fd = syscall(56, 0 - 100, outpath, 577, 420)
+   if fd < 0:
+      err("proar_rust2inq halt! cannot create the output file\n")
+      return 1
+   done = 0
+   cyc done < gs(st, 8):
+      r = syscall(64, fd, gs(st, 7) + done, gs(st, 8) - done)
+      if r <= 0:
+         err("proar_rust2inq halt! cannot write the output file\n")
+         return 1
+      done = done + r
+   syscall(57, fd)
+   return 0
+
+fun main_entry():
+   st = alloc(4096)
+   buf = alloc(65536)
+   fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
+   got = 0
+   if fd >= 0:
+      got = syscall(63, fd, buf, 65000)
+   argc = 0
+   i = 0
+   cyc i < got:
+      if argc == 1:
+         ps(st, 11, buf + i)
+      if argc == 2:
+         ps(st, 38, buf + i)
+      argc = argc + 1
+      i = i + slen(buf + i) + 1
+   code = run(st, argc)
+   syscall(94, code)
+   return 0
+
+main_entry()
+return 0
