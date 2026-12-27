@@ -1,0 +1,186 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
+# proar_bootimg: packs an Android boot image (header version 4), the form a GKI
+# kernel ships in: a header page, then the kernel. No ramdisk (a GKI device
+# keeps it in init_boot).
+#
+#   proar_bootimg pack IMAGE OUT [CMDLINE]
+#   proar_bootimg check BOOT.img
+
+fun slen(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
+
+fun same(a, b):
+   i = 0
+   cyc load8(a + i) == load8(b + i):
+      if load8(a + i) == 0:
+         return 1
+      i = i + 1
+   return 0
+
+fun err(s):
+   syscall(64, 2, s, slen(s))
+   return 0
+
+fun halt(why, detail):
+   err("proar_bootimg halt! ")
+   err(why)
+   err(detail)
+   err("\n")
+   syscall(94, 1)
+   return 0
+
+fun alloc(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if p < 0:
+      halt("out of memory", "")
+   return p
+
+fun open_read(path):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      halt("cannot open ", path)
+   return fd
+
+fun size_of_file(fd, path):
+   n = syscall(62, fd, 0, 2)
+   if n < 0:
+      halt("cannot read the size of ", path)
+   syscall(62, fd, 0, 0)
+   return n
+
+fun write_all(fd, p, n, path):
+   done = 0
+   cyc done < n:
+      r = syscall(64, fd, p + done, n - done)
+      if r <= 0:
+         halt("cannot write ", path)
+      done = done + r
+   return 0
+
+fun put32(p, v):
+   store8(p, v & 255)
+   store8(p + 1, (v >> 8) & 255)
+   store8(p + 2, (v >> 16) & 255)
+   store8(p + 3, (v >> 24) & 255)
+   return 0
+
+fun get32(p):
+   v = load8(p) | (load8(p + 1) << 8)
+   v = v | (load8(p + 2) << 16)
+   v = v | (load8(p + 3) << 24)
+   return v
+
+fun pages(n):
+   return (n + 4095) / 4096
+
+fun pack(image, out, cmdline):
+   h = alloc(4096)
+   m = "ANDROID!"
+   i = 0
+   cyc i < 8:
+      store8(h + i, load8(m + i))
+      i = i + 1
+   src = open_read(image)
+   size = size_of_file(src, image)
+   if size == 0:
+      halt("the kernel image is empty: ", image)
+   if size > 4294967295:
+      halt("the kernel image is too large: ", image)
+   put32(h + 8, size)
+   put32(h + 20, 1584)
+   put32(h + 40, 4)
+   if cmdline != 0:
+      n = slen(cmdline)
+      if n >= 1536:
+         halt("the kernel command line is longer than 1535 bytes", "")
+      i = 0
+      cyc i < n:
+         store8(h + 44 + i, load8(cmdline + i))
+         i = i + 1
+   dst = syscall(56, 0 - 100, out, 577, 420)
+   if dst < 0:
+      halt("cannot create ", out)
+   write_all(dst, h, 4096, out)
+   buf = alloc(65536)
+   total = 0
+   more = 1
+   cyc more == 1:
+      r = syscall(63, src, buf, 65536)
+      more = 0
+      if r > 0:
+         write_all(dst, buf, r, out)
+         total = total + r
+         more = 1
+      if r < 0:
+         halt("cannot read ", image)
+   if total != size:
+      halt("the kernel image changed while it was read: ", image)
+   pad = pages(size) * 4096 - size
+   if pad > 0:
+      zero = alloc(4096)
+      write_all(dst, zero, pad, out)
+   syscall(57, src)
+   syscall(57, dst)
+   return 0
+
+fun check(path):
+   fd = open_read(path)
+   size = size_of_file(fd, path)
+   h = alloc(4096)
+   got = syscall(63, fd, h, 4096)
+   syscall(57, fd)
+   if got != 4096:
+      halt("shorter than one header page: ", path)
+   m = "ANDROID!"
+   i = 0
+   cyc i < 8:
+      if load8(h + i) != load8(m + i):
+         halt("not an Android boot image: ", path)
+      i = i + 1
+   if get32(h + 40) != 4 or get32(h + 20) != 1584:
+      halt("not a version 4 header: ", path)
+   kernel = get32(h + 8)
+   want = 1 + pages(kernel) + pages(get32(h + 12)) + pages(get32(h + 1580))
+   if want * 4096 != size:
+      halt("the sizes in the header do not match the file: ", path)
+   return 0
+
+fun run(argc, argv):
+   if argc >= 4 and argc <= 5:
+      if same(load64(argv + 8), "pack") == 1:
+         cmdline = 0
+         if argc == 5:
+            cmdline = load64(argv + 32)
+         pack(load64(argv + 16), load64(argv + 24), cmdline)
+         return 0
+   if argc == 3:
+      if same(load64(argv + 8), "check") == 1:
+         check(load64(argv + 16))
+         return 0
+   err("usage: proar_bootimg pack IMAGE OUT [CMDLINE]\n       proar_bootimg check BOOT.img\n")
+   return 2
+
+fun main_entry():
+   buf = alloc(65536)
+   fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
+   got = 0
+   if fd >= 0:
+      got = syscall(63, fd, buf, 65000)
+   argv = alloc(4096)
+   argc = 0
+   i = 0
+   cyc i < got:
+      if argc < 16:
+         store64(argv + argc * 8, buf + i)
+      argc = argc + 1
+      i = i + slen(buf + i) + 1
+   code = run(argc, argv)
+   syscall(94, code)
+   return 0
+
+main_entry()
+return 0
