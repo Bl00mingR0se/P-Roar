@@ -132,3 +132,495 @@ fun zip_align4_pad(cur_off):
 fun main():
    say("PROAR_ZIP PTOOL_64 READY")
    return 0
+
+# ---- pack: every entry stored, native libraries page aligned ----
+# usage: proar_zip pack OUT.apk [-C DIR] [NAME=PATH] [@LIST] ...
+# Entries keep the order given; a folder's files are added sorted by name.
+# lib/*.so data starts on a 16 KB boundary (Android 15), all else on 4 bytes.
+# Timestamps are fixed at 1980-01-01, so the same input gives the same bytes.
+#
+# st slots: 0 out_fd, 8 out_off, 16 cd, 24 cd_len, 32 count, 40 name slots,
+# 48 crc table, 56 io buffer, 64 header buffer, 72 tmp path, 80 out path,
+# 88 out dev, 96 out ino, 104 tmp dev, 112 tmp ino, 120 stat buffer
+
+fun z_len(p):
+   n = 0
+   cyc load8(p + n) != 0:
+      n = n + 1
+   return n
+
+fun z_err(s):
+   syscall(64, 2, s, z_len(s))
+   return 0
+
+fun z_fail(st, why, detail, hint):
+   z_err("proar_zip halt! ")
+   z_err(why)
+   z_err(detail)
+   z_err("\n  Hint: ")
+   z_err(hint)
+   z_err("\n  nothing was written\n")
+   if st != 0:
+      if load64(st + 72) != 0:
+         syscall(35, 0 - 100, load64(st + 72), 0)
+   syscall(94, 1)
+   return 0
+
+fun z_alloc(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if p < 0:
+      z_fail(0, "out of memory", "", "close other programs")
+   return p
+
+fun z_crc_table(t):
+   i = 0
+   cyc i < 256:
+      c = i
+      k = 0
+      cyc k < 8:
+         if (c & 1) == 1:
+            c = (c >> 1) ^ 3988292384
+         else:
+            c = c >> 1
+         k = k + 1
+      store64(t + i * 8, c)
+      i = i + 1
+   return 0
+
+fun z_crc(t, c, buf, n):
+   i = 0
+   cyc i < n:
+      c = load64(t + ((c ^ load8(buf + i)) & 255) * 8) ^ (c >> 8)
+      i = i + 1
+   return c
+
+fun z_write(st, buf, n):
+   off = 0
+   cyc off < n:
+      w = syscall(64, load64(st), buf + off, n - off)
+      if w <= 0:
+         z_fail(st, "write failed: ", load64(st + 80), "check free space")
+      off = off + w
+   store64(st + 8, load64(st + 8) + n)
+   if load64(st + 8) > 4294967295:
+      z_fail(st, "archive is over 4 GB: ", load64(st + 80), "split the package")
+   return 0
+
+fun z_same(a, b, n):
+   i = 0
+   cyc i < n:
+      if load8(a + i) != load8(b + i):
+         return 0
+      i = i + 1
+   return 1
+
+# relative, forward slashes, no empty, "." or ".." parts
+fun z_name_ok(name, n):
+   if n == 0 or n > 65535:
+      return 0
+   if load8(name) == 47:
+      return 0
+   i = 0
+   seg = 0
+   cyc i <= n:
+      c = load8(name + i)
+      if c == 92:
+         return 0
+      if c == 47 or i == n:
+         if i == seg:
+            return 0
+         if i - seg == 1:
+            if load8(name + seg) == 46:
+               return 0
+         if i - seg == 2:
+            if load8(name + seg) == 46 and load8(name + seg + 1) == 46:
+               return 0
+         seg = i + 1
+      i = i + 1
+   return 1
+
+# the free hash slot for name, or 0 when the name is already used
+fun z_slot(st, name, n):
+   h = 5381
+   i = 0
+   cyc i < n:
+      h = (h * 33 + load8(name + i)) & 16777215
+      i = i + 1
+   i = h & 131071
+   done = 0
+   cyc done == 0:
+      slot = load64(st + 40) + i * 8
+      v = load64(slot)
+      if v == 0:
+         return slot
+      cd = load64(st + 16) + v - 1
+      if read_u16_le(cd, 28) == n:
+         if z_same(cd + 46, name, n) == 1:
+            return 0
+      i = (i + 1) & 131071
+   return 0
+
+fun z_align(name, n):
+   if n < 7:
+      return 4
+   if z_same(name, "lib/", 4) == 0:
+      return 4
+   if z_same(name + n - 3, ".so", 3) == 0:
+      return 4
+   return 16384
+
+fun z_utf8(name, n):
+   i = 0
+   cyc i < n:
+      if load8(name + i) >= 128:
+         return 2048
+      i = i + 1
+   return 0
+
+fun z_stat(st, fd):
+   sb = load64(st + 120)
+   if syscall(80, fd, sb) < 0:
+      z_fail(st, "cannot stat a file", "", "check permissions")
+   return sb
+
+fun z_add(st, name, path):
+   n = z_len(name)
+   if z_name_ok(name, n) == 0:
+      z_fail(st, "bad entry name: ", name, "use relative names with / and no . or .. parts")
+   if load64(st + 32) >= 65535:
+      z_fail(st, "more than 65535 entries at ", name, "zip64 is not supported")
+   slot = z_slot(st, name, n)
+   if slot == 0:
+      z_fail(st, "two entries are named ", name, "give each entry one source")
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      z_fail(st, "cannot open ", path, "check the path")
+   sb = z_stat(st, fd)
+   dev = load64(sb)
+   ino = load64(sb + 8)
+   if (dev == load64(st + 104) and ino == load64(st + 112)) or (dev == load64(st + 88) and ino == load64(st + 96)):
+      z_fail(st, "the archive would contain itself: ", path, "write the archive outside the packed folder")
+   lfh = load64(st + 8)
+   align = z_align(name, n)
+   extra = 0
+   if (lfh + 30 + n) % align != 0:
+      extra = 6 + (align - (lfh + 36 + n) % align) % align
+   hdr = load64(st + 64)
+   i = 0
+   cyc i < 30 + n + extra:
+      store8(hdr + i, 0)
+      i = i + 1
+   zip_write_lfh(hdr, 131072, 0, n)
+   flags = z_utf8(name, n)
+   write_u16_le(hdr, 6, flags)
+   write_u16_le(hdr, 12, 33)
+   write_u16_le(hdr, 28, extra)
+   i = 0
+   cyc i < n:
+      store8(hdr + 30 + i, load8(name + i))
+      i = i + 1
+   if extra > 0:
+      write_u16_le(hdr, 30 + n, 55605)
+      write_u16_le(hdr, 32 + n, extra - 4)
+      write_u16_le(hdr, 34 + n, align)
+   z_write(st, hdr, 30 + n + extra)
+   buf = load64(st + 56)
+   crc = 4294967295
+   size = 0
+   done = 0
+   cyc done == 0:
+      r = syscall(63, fd, buf, 65536)
+      if r < 0:
+         z_fail(st, "cannot read ", path, "give a file, or -C for a folder")
+      if r == 0:
+         done = 1
+      else:
+         crc = z_crc(load64(st + 48), crc, buf, r)
+         size = size + r
+         z_write(st, buf, r)
+   syscall(57, fd)
+   crc = crc ^ 4294967295
+   zip_set_lfh_sizes(hdr, 0, crc & 65535, crc >> 16)
+   zip_set_lfh_len(hdr, 0, size)
+   if syscall(68, load64(st), hdr + 14, 12, lfh + 14) != 12:
+      z_fail(st, "cannot update ", load64(st + 80), "write to a regular file")
+   cd = load64(st + 16)
+   c = load64(st + 24)
+   if zip_write_cdh(cd, 16777216, c, n) == 0:
+      z_fail(st, "too many names", "", "shorten the paths")
+   write_u16_le(cd, c + 8, flags)
+   write_u16_le(cd, c + 14, 33)
+   write_u16_le(cd, c + 16, crc & 65535)
+   write_u16_le(cd, c + 18, crc >> 16)
+   zip_set_cdh_span(cd, c, size, lfh)
+   i = 0
+   cyc i < n:
+      store8(cd + c + 46 + i, load8(name + i))
+      i = i + 1
+   store64(slot, c + 1)
+   store64(st + 24, c + 46 + n)
+   store64(st + 32, load64(st + 32) + 1)
+   return 0
+
+# copy s and its NUL to buf + at; returns the new end
+fun z_copy(buf, at, s):
+   i = 0
+   cyc load8(s + i) != 0:
+      store8(buf + at + i, load8(s + i))
+      i = i + 1
+   store8(buf + at + i, 0)
+   return at + i
+
+# z_copy into a 4 KB path buffer
+fun z_append(st, buf, at, s):
+   if at + z_len(s) >= 4094:
+      z_fail(st, "path too long: ", s, "move the folder higher up")
+   return z_copy(buf, at, s)
+
+# entry records are one type byte then the name
+fun z_before(a, b):
+   i = 1
+   cyc load8(a + i) == load8(b + i):
+      if load8(a + i) == 0:
+         return 0
+      i = i + 1
+   if load8(a + i) < load8(b + i):
+      return 1
+   return 0
+
+fun z_sort(list, n):
+   i = 1
+   cyc i < n:
+      v = load64(list + i * 8)
+      j = i
+      moving = 1
+      cyc moving == 1:
+         if j == 0:
+            moving = 0
+         else:
+            u = load64(list + (j - 1) * 8)
+            if z_before(v, u) == 1:
+               store64(list + j * 8, u)
+               j = j - 1
+            else:
+               moving = 0
+      store64(list + j * 8, v)
+      i = i + 1
+   return 0
+
+# mem: 0 dirent buffer, 32768 full path, 36864 entry name, 40960 list, 565248 records
+fun z_read_dir(st, dir, mem):
+   fd = syscall(56, 0 - 100, dir, 16384, 0)
+   if fd < 0:
+      z_fail(st, "cannot open folder ", dir, "check the path")
+   n = 0
+   used = 565248
+   done = 0
+   cyc done == 0:
+      r = syscall(61, fd, mem, 32768)
+      if r < 0:
+         z_fail(st, "cannot list ", dir, "check permissions")
+      if r == 0:
+         done = 1
+      p = 0
+      cyc p < r:
+         d = mem + p
+         name = d + 19
+         dots = 0
+         if load8(name) == 46:
+            if load8(name + 1) == 0:
+               dots = 1
+            else:
+               if load8(name + 1) == 46 and load8(name + 2) == 0:
+                  dots = 1
+         if dots == 0:
+            if n >= 65535 or used > 4000000:
+               z_fail(st, "too many files in ", dir, "split the folder")
+            store8(mem + used, load8(d + 18))
+            store64(mem + 40960 + n * 8, mem + used)
+            used = z_copy(mem, used + 1, name) + 1
+            n = n + 1
+         p = p + load8(d + 16) + load8(d + 17) * 256
+   syscall(57, fd)
+   return n
+
+fun z_walk(st, dir, rel, depth):
+   if depth > 32:
+      z_fail(st, "folders nest too deeply: ", dir, "check for a link loop")
+   mem = z_alloc(4194304)
+   full = mem + 32768
+   child = mem + 36864
+   at = z_append(st, full, 0, dir)
+   if at > 0:
+      if load8(full + at - 1) != 47:
+         at = z_append(st, full, at, "/")
+   base = z_append(st, child, 0, rel)
+   n = z_read_dir(st, dir, mem)
+   z_sort(mem + 40960, n)
+   i = 0
+   cyc i < n:
+      e = load64(mem + 40960 + i * 8)
+      z_append(st, full, at, e + 1)
+      end = z_append(st, child, base, e + 1)
+      type = load8(e)
+      if type == 0:
+         probe = syscall(56, 0 - 100, full, 16384, 0)
+         type = 8
+         if probe >= 0:
+            syscall(57, probe)
+            type = 4
+      if type == 4:
+         z_append(st, child, end, "/")
+         z_walk(st, full, child, depth + 1)
+      else:
+         if type != 8:
+            z_fail(st, "not a plain file: ", full, "remove links and special files")
+         z_add(st, child, full)
+      i = i + 1
+   syscall(215, mem, 4194304)
+   return 0
+
+fun z_pair(st, arg):
+   i = 0
+   cyc load8(arg + i) != 0 and load8(arg + i) != 61:
+      i = i + 1
+   if load8(arg + i) != 61:
+      z_fail(st, "expected NAME=PATH, got ", arg, "write res/x.png=build/x.png, or -C folder")
+   store8(arg + i, 0)
+   z_add(st, arg, arg + i + 1)
+   return 0
+
+fun z_list(st, path):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      z_fail(st, "cannot open list ", path, "check the path")
+   buf = z_alloc(8388608)
+   n = 0
+   done = 0
+   cyc done == 0:
+      r = syscall(63, fd, buf + n, 8388607 - n)
+      if r <= 0:
+         done = 1
+      else:
+         n = n + r
+         if n >= 8388607:
+            z_fail(st, "list is over 8 MB: ", path, "use -C for folders")
+   syscall(57, fd)
+   i = 0
+   cyc i < n:
+      s = i
+      cyc i < n and load8(buf + i) != 10:
+         i = i + 1
+      store8(buf + i, 0)
+      if i > s:
+         if load8(buf + i - 1) == 13:
+            store8(buf + i - 1, 0)
+      line = buf + s
+      if load8(line) != 0 and load8(line) != 35:
+         if load8(line) == 45 and load8(line + 1) == 67 and load8(line + 2) == 32:
+            z_walk(st, line + 3, "", 0)
+         else:
+            z_pair(st, line)
+      i = i + 1
+   return 0
+
+fun z_is(a, lit):
+   return z_same(a, lit, z_len(lit) + 1)
+
+fun z_open_out(st, out):
+   tmp = z_alloc(4096)
+   at = z_append(0, tmp, 0, out)
+   z_append(0, tmp, at, ".tmp")
+   store64(st + 80, out)
+   sb = load64(st + 120)
+   if syscall(79, 0 - 100, out, sb, 0) == 0:
+      store64(st + 88, load64(sb))
+      store64(st + 96, load64(sb + 8))
+   fd = syscall(56, 0 - 100, tmp, 577, 420)
+   if fd < 0:
+      z_fail(0, "cannot create ", tmp, "check the folder")
+   store64(st, fd)
+   store64(st + 72, tmp)
+   sb = z_stat(st, fd)
+   store64(st + 104, load64(sb))
+   store64(st + 112, load64(sb + 8))
+   return 0
+
+fun z_pack(st, argc, args):
+   i = 3
+   cyc i < argc:
+      a = load64(args + i * 8)
+      if z_is(a, "-C") == 1:
+         if i + 1 >= argc:
+            z_fail(st, "-C needs a folder", "", "write -C build/res")
+         z_walk(st, load64(args + (i + 1) * 8), "", 0)
+         i = i + 2
+      else:
+         if load8(a) == 64:
+            z_list(st, a + 1)
+         else:
+            z_pair(st, a)
+         i = i + 1
+   count = load64(st + 32)
+   if count == 0:
+      z_fail(st, "nothing to pack", "", "list NAME=PATH entries or -C folder")
+   cd_off = load64(st + 8)
+   cd_len = load64(st + 24)
+   z_write(st, load64(st + 16), cd_len)
+   hdr = load64(st + 64)
+   i = 0
+   cyc i < 22:
+      store8(hdr + i, 0)
+      i = i + 1
+   zip_write_eocd(hdr, 22, 0, count)
+   zip_set_eocd_cd(hdr, 0, cd_len, cd_off)
+   z_write(st, hdr, 22)
+   syscall(57, load64(st))
+   if syscall(38, 0 - 100, load64(st + 72), 0 - 100, load64(st + 80)) < 0:
+      z_fail(st, "cannot rename onto ", load64(st + 80), "check the folder")
+   return 0
+
+fun zip_cli():
+   cmd = z_alloc(4194304)
+   fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
+   total = 0
+   done = 0
+   cyc done == 0:
+      n = syscall(63, fd, cmd + total, 4194303 - total)
+      if n <= 0:
+         done = 1
+      else:
+         total = total + n
+   syscall(57, fd)
+   args = z_alloc(1048576)
+   argc = 0
+   i = 0
+   cyc i < total:
+      if argc >= 131072:
+         z_fail(0, "too many arguments", "", "put entries in a list file")
+      store64(args + argc * 8, cmd + i)
+      argc = argc + 1
+      cyc i < total and load8(cmd + i) != 0:
+         i = i + 1
+      i = i + 1
+   usage = 1
+   if argc >= 3:
+      if z_is(load64(args + 8), "pack") == 1:
+         usage = 0
+   if usage == 1:
+      main()
+      z_err("usage: proar_zip pack OUT.apk [-C DIR] [NAME=PATH] [@LIST] ...\n")
+      return 2
+   st = z_alloc(4096)
+   store64(st + 16, z_alloc(16777216))
+   store64(st + 40, z_alloc(1048576))
+   store64(st + 48, z_alloc(4096))
+   z_crc_table(load64(st + 48))
+   store64(st + 56, z_alloc(65536))
+   store64(st + 64, z_alloc(131072))
+   store64(st + 120, z_alloc(4096))
+   z_open_out(st, load64(args + 16))
+   z_pack(st, argc, args)
+   return 0
+
+syscall(94, zip_cli())
