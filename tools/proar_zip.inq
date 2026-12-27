@@ -134,14 +134,17 @@ fun main():
    return 0
 
 # ---- pack: every entry stored, native libraries page aligned ----
-# usage: proar_zip pack OUT.apk [-C DIR] [NAME=PATH] [@LIST] ...
+# usage: proar_zip pack OUT.apk [-C DIR] [NAME=PATH] [PREFIX/=DIR] [@LIST] ...
+#        proar_zip check FILE.apk      verify a packed APK before signing it
+#        proar_zip list DIR            print the files under DIR, sorted
 # Entries keep the order given; a folder's files are added sorted by name.
 # lib/*.so data starts on a 16 KB boundary (Android 15), all else on 4 bytes.
 # Timestamps are fixed at 1980-01-01, so the same input gives the same bytes.
 #
 # st slots: 0 out_fd, 8 out_off, 16 cd, 24 cd_len, 32 count, 40 name slots,
 # 48 crc table, 56 io buffer, 64 header buffer, 72 tmp path, 80 out path,
-# 88 out dev, 96 out ino, 104 tmp dev, 112 tmp ino, 120 stat buffer
+# 88 out dev, 96 out ino, 104 tmp dev, 112 tmp ino, 120 stat buffer,
+# 128 list mode
 
 fun z_len(p):
    n = 0
@@ -408,6 +411,11 @@ fun z_sort(list, n):
       i = i + 1
    return 0
 
+fun z_out(s):
+   syscall(64, 1, s, z_len(s))
+   syscall(64, 1, "\n", 1)
+   return 0
+
 # mem: 0 dirent buffer, 32768 full path, 36864 entry name, 40960 list, 565248 records
 fun z_read_dir(st, dir, mem):
    fd = syscall(56, 0 - 100, dir, 16384, 0)
@@ -475,7 +483,10 @@ fun z_walk(st, dir, rel, depth):
       else:
          if type != 8:
             z_fail(st, "not a plain file: ", full, "remove links and special files")
-         z_add(st, child, full)
+         if load64(st + 128) == 1:
+            z_out(full)
+         else:
+            z_add(st, child, full)
       i = i + 1
    syscall(215, mem, 4194304)
    return 0
@@ -487,7 +498,10 @@ fun z_pair(st, arg):
    if load8(arg + i) != 61:
       z_fail(st, "expected NAME=PATH, got ", arg, "write res/x.png=build/x.png, or -C folder")
    store8(arg + i, 0)
-   z_add(st, arg, arg + i + 1)
+   if i > 0 and load8(arg + i - 1) == 47:
+      z_walk(st, arg + i + 1, arg, 0)
+   else:
+      z_add(st, arg, arg + i + 1)
    return 0
 
 fun z_list(st, path):
@@ -580,6 +594,97 @@ fun z_pack(st, argc, args):
       z_fail(st, "cannot rename onto ", load64(st + 80), "check the folder")
    return 0
 
+# ---- check: what Android needs from an APK, before it is signed
+fun z_pread(st, fd, buf, n, off):
+   got = 0
+   cyc got < n:
+      r = syscall(67, fd, buf + got, n - got, off + got)
+      if r <= 0:
+         z_fail(st, "file ends early", "", "rebuild the APK")
+      got = got + r
+   return 0
+
+fun z_u32(p):
+   return load8(p) | (load8(p + 1) << 8) | (load8(p + 2) << 16) | (load8(p + 3) << 24)
+
+# one central directory entry at c: LFH, alignment, CRC, ABI
+fun z_check_entry(st, fd, c, buf):
+   n = read_u16_le(c, 28)
+   name = buf + 131072
+   i = 0
+   cyc i < n:
+      store8(name + i, load8(c + 46 + i))
+      i = i + 1
+   store8(name + n, 0)
+   if read_u16_le(c, 10) != 0 or (read_u16_le(c, 8) & 8) != 0:
+      z_fail(st, "not stored plain: ", name, "pack it with proar_zip")
+   size = z_u32(c + 24)
+   lfh = z_u32(c + 42)
+   z_pread(st, fd, buf, 30, lfh)
+   if z_u32(buf) != 67324752 or read_u16_le(buf, 26) != n:
+      z_fail(st, "local header differs for ", name, "rebuild the APK")
+   data = lfh + 30 + n + read_u16_le(buf, 28)
+   z_pread(st, fd, buf, n, lfh + 30)
+   if z_same(buf, name, n) == 0:
+      z_fail(st, "local header name differs for ", name, "rebuild the APK")
+   if data % z_align(name, n) != 0:
+      z_fail(st, "not aligned: ", name, "pack it with proar_zip")
+   if n >= 4 and z_same(name, "lib/", 4) == 1:
+      if n < 14 or z_same(name, "lib/arm64-v8a/", 14) == 0:
+         z_fail(st, "only arm64-v8a native code is allowed, found ", name, "P-Roar builds 64-bit ARM only")
+   crc = 4294967295
+   done = 0
+   first = 0
+   cyc done < size:
+      r = size - done
+      if r > 65536:
+         r = 65536
+      z_pread(st, fd, buf, r, data + done)
+      if done == 0:
+         first = z_u32(buf)
+      crc = z_crc(load64(st + 48), crc, buf, r)
+      done = done + r
+   if (crc ^ 4294967295) != z_u32(c + 16):
+      z_fail(st, "checksum mismatch in ", name, "rebuild the APK")
+   if n == 19 and z_same(name, "AndroidManifest.xml", 19) == 1:
+      if first != 524291:
+         z_fail(st, "AndroidManifest.xml is not binary XML", "", "compile it with proar_aapt")
+      return 1
+   return 0
+
+fun z_check(st, path):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      z_fail(st, "cannot open ", path, "check the path")
+   size = syscall(62, fd, 0, 2)
+   if size < 22:
+      z_fail(st, "not a ZIP file: ", path, "give an APK")
+   buf = z_alloc(262144)
+   z_pread(st, fd, buf, 22, size - 22)
+   if z_u32(buf) != 101010256:
+      z_fail(st, "not a plain ZIP (no end record at the end): ", path, "give an unsigned APK from proar_zip")
+   count = read_u16_le(buf, 10)
+   cd_len = z_u32(buf + 12)
+   cd_off = z_u32(buf + 16)
+   if cd_off + cd_len != size - 22 or cd_len > 16777216:
+      z_fail(st, "bad central directory in ", path, "rebuild the APK")
+   cd = z_alloc(16777216 + 65536)
+   z_pread(st, fd, cd, cd_len, cd_off)
+   at = 0
+   seen = 0
+   manifest = 0
+   cyc seen < count:
+      c = cd + at
+      if at + 46 > cd_len or z_u32(c) != 33639248:
+         z_fail(st, "bad central directory entry in ", path, "rebuild the APK")
+      manifest = manifest + z_check_entry(st, fd, c, buf)
+      at = at + 46 + read_u16_le(c, 28) + read_u16_le(c, 30) + read_u16_le(c, 32)
+      seen = seen + 1
+   if manifest != 1:
+      z_fail(st, "no AndroidManifest.xml in ", path, "add it at the top of the archive")
+   z_err("proar_zip: check OK\n")
+   return 0
+
 fun zip_cli():
    cmd = z_alloc(4194304)
    fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
@@ -603,13 +708,18 @@ fun zip_cli():
       cyc i < total and load8(cmd + i) != 0:
          i = i + 1
       i = i + 1
-   usage = 1
+   mode = 0
    if argc >= 3:
       if z_is(load64(args + 8), "pack") == 1:
-         usage = 0
-   if usage == 1:
+         mode = 1
+      if z_is(load64(args + 8), "check") == 1 and argc == 3:
+         mode = 2
+      if z_is(load64(args + 8), "list") == 1 and argc == 3:
+         mode = 3
+   if mode == 0:
       main()
-      z_err("usage: proar_zip pack OUT.apk [-C DIR] [NAME=PATH] [@LIST] ...\n")
+      z_err("usage: proar_zip pack OUT.apk [-C DIR] [NAME=PATH] [PREFIX/=DIR] [@LIST]\n")
+      z_err("       proar_zip check FILE.apk | list DIR\n")
       return 2
    st = z_alloc(4096)
    store64(st + 16, z_alloc(16777216))
@@ -619,6 +729,13 @@ fun zip_cli():
    store64(st + 56, z_alloc(65536))
    store64(st + 64, z_alloc(131072))
    store64(st + 120, z_alloc(4096))
+   if mode == 2:
+      z_check(st, load64(args + 16))
+      return 0
+   if mode == 3:
+      store64(st + 128, 1)
+      z_walk(st, load64(args + 16), "", 0)
+      return 0
    z_open_out(st, load64(args + 16))
    z_pack(st, argc, args)
    return 0

@@ -85,6 +85,36 @@ with tempfile.TemporaryDirectory() as t:
             fail("not reproducible")
         if os.path.exists(os.path.join(t, "out/a.apk.tmp")):
             fail("temporary file left behind")
+    # prefix form, check and list
+    r = run(["out/p.apk", "AndroidManifest.xml=AndroidManifest.xml", "lib/=tree/lib", "assets/=tree/assets/"], t)
+    with zipfile.ZipFile(os.path.join(t, "out/p.apk")) if r.returncode == 0 else open(os.devnull) as z:
+        names = z.namelist() if r.returncode == 0 else []
+    if names != ["AndroidManifest.xml", "lib/arm64-v8a/libx.so", "lib/arm64-v8a/liby.so", "assets/na\u00efve \u00fc.txt"]:
+        fail("prefix form %s %s" % (names, r.stderr))
+    r = subprocess.run(EMU + [BIN, "check", "out/p.apk"], capture_output=True, text=True, cwd=t)
+    if r.returncode or "check OK" not in r.stderr:
+        fail("check rejects a good APK " + r.stderr)
+    r = subprocess.run(EMU + [BIN, "list", "tree"], capture_output=True, text=True, cwd=t)
+    if r.returncode or r.stdout.split("\n")[:-1] != ["tree/" + n for n in tree]:
+        fail("list %r %s" % (r.stdout, r.stderr))
+    good = open(os.path.join(t, "out/p.apk"), "rb").read()
+    so = good.index(files["tree/lib/arm64-v8a/liby.so"][:64])
+    broken = {"checksum": good[:so] + b"X" + good[so + 1:], "junk": b"x" * 100}
+    run(["out/abi.apk", "AndroidManifest.xml=AndroidManifest.xml", "lib/armeabi-v7a/libx.so=extra.txt"], t)
+    broken["abi"] = open(os.path.join(t, "out/abi.apk"), "rb").read()
+    run(["out/nomf.apk", "a=extra.txt"], t)
+    broken["no manifest"] = open(os.path.join(t, "out/nomf.apk"), "rb").read()
+    run(["out/txt.apk", "AndroidManifest.xml=extra.txt"], t)
+    broken["text manifest"] = open(os.path.join(t, "out/txt.apk"), "rb").read()
+    with zipfile.ZipFile(os.path.join(t, "out/un.apk"), "w") as z:
+        z.writestr("AndroidManifest.xml", files["AndroidManifest.xml"])
+        z.writestr("lib/arm64-v8a/liba.so", b"\x7fELF" * 10)
+    broken["unaligned"] = open(os.path.join(t, "out/un.apk"), "rb").read()
+    for label, data, msg in [(k, v, m) for (k, v), m in zip(broken.items(), ["checksum mismatch", "not a plain ZIP", "only arm64-v8a", "no AndroidManifest", "not binary XML", "not aligned"])]:
+        open(os.path.join(t, "bad.apk"), "wb").write(data)
+        r = subprocess.run(EMU + [BIN, "check", "bad.apk"], capture_output=True, text=True, cwd=t)
+        if r.returncode != 1 or msg not in r.stderr:
+            fail("check %s rc %d %r" % (label, r.returncode, r.stderr[:200]))
     halts = [
         ("duplicate", ["a=extra.txt", "a=extra.txt"], "two entries are named"),
         ("missing", ["a=nope"], "cannot open"),
@@ -103,5 +133,5 @@ with tempfile.TemporaryDirectory() as t:
         left = [p for p in (out, out + ".tmp") if os.path.exists(os.path.join(t, p))]
         if r.returncode != 1 or msg not in r.stderr or left:
             fail("halt %s rc %d left %s %r" % (label, r.returncode, left, r.stderr[:200]))
-print("ZIP %s bad=%d (%d entries, %d halt cases)" % ("OK" if bad == 0 else "FAIL", bad, len(want), len(halts)))
+print("ZIP %s bad=%d (%d entries, %d halt and 6 check cases)" % ("OK" if bad == 0 else "FAIL", bad, len(want), len(halts)))
 sys.exit(1 if bad else 0)
