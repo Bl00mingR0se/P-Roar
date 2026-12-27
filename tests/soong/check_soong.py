@@ -132,6 +132,18 @@ HALTS = [
     ("path leaves folder", 'cc_binary { name: "a", srcs: ["../a.c"] }\n', "may not leave", 1),
     ("gtest", 'cc_test { name: "t", srcs: ["a.c"] }\n', "gtest", 1),
     ("output tag", 'cc_binary { name: "a", srcs: [":g{.h}"] }\n', "output tags", 1),
+    ("copy without src", 'prebuilt_etc { name: "p" }\n', "has no src", 1),
+    ("copy of a missing file", 'sh_binary { name: "p",\n src: "no.sh" }\n', "source file not found", 2),
+    ("copy of many files", 'filegroup { name: "f", srcs: ["a.c", "a.cpp"] }\nprebuilt_etc { name: "p", src: ":f" }\n',
+     "exactly one file", 2),
+    ("folder in filename", 'prebuilt_etc { name: "p", src: "a.c", filename: "d/p" }\n', "plain file name", 1),
+    ("two names", 'prebuilt_etc { name: "p", src: "a.c", filename: "q",\n filename_from_src: true }\n',
+     "cannot both be set", 1),
+    ("two folders", 'prebuilt_etc { name: "p", src: "a.c", sub_dir: "a", relative_install_path: "b" }\n',
+     "cannot both be set", 1),
+    ("same installed file", 'prebuilt_etc { name: "p", src: "a.c" }\nprebuilt_etc { name: "q", src: "a.c", filename: "p" }\n',
+     "write the same file", 2),
+    ("installable false", 'sh_binary { name: "p", src: "a.c", installable: false }\n', "not supported for this module", 1),
 ]
 for k, (what, bp, say, line) in enumerate(HALTS):
     d = project(f"halt{k}", {"Android.bp": bp, "a.c": "int main(void){return 0;}\n", "a.cpp": ""})
@@ -323,6 +335,45 @@ if COMPILE:
         write(p, {"hdrs/hdr.h": "#define HDR_VALUE 4\n"})
         r = ninja(p)
         check_program("sub_app", "28\n", ["sub/main.c", "sub/s.c", *math], sub_flags)
+
+# ---- prebuilt_etc and sh_binary: one file installed as it is ----------------
+files = {
+    "Android.bp": 'prebuilt_etc { name: "plain.conf", src: "conf/a.conf" }\n'
+                  'prebuilt_etc { name: "renamed", src: "conf/a.conf", sub_dir: "x/y", filename: "b.conf" }\n'
+                  'prebuilt_etc { name: "keepname", src: "conf/a.conf", relative_install_path: "r", filename_from_src: true }\n'
+                  'genrule { name: "made", cmd: "echo generated > $(out)", out: ["g.txt"] }\n'
+                  'prebuilt_etc { name: "from_gen", src: ":made", filename_from_src: true }\n'
+                  'sh_binary { name: "tool", src: "tool.sh" }\n'
+                  'sh_binary { name: "tool2", src: "tool.sh", sub_dir: "extra", filename: "t" }\n',
+    "conf/a.conf": "key=1\n",
+    "tool.sh": "#!/bin/sh\necho from the script\n",
+}
+p = project("copy", files)
+r = soong(p, "emit", "Android.bp", "out.ninja")
+if r.returncode:
+    fail("copy modules", r.stdout + r.stderr)
+else:
+    r = ninja(p)
+    want = {"etc/plain.conf": ("key=1\n", 0o644), "etc/x/y/b.conf": ("key=1\n", 0o644),
+            "etc/r/a.conf": ("key=1\n", 0o644), "etc/g.txt": ("generated\n", 0o644),
+            "bin/tool": (files["tool.sh"], 0o755), "bin/extra/t": (files["tool.sh"], 0o755)}
+    got = {}
+    for top, _, names in os.walk(p + "/out_soong"):
+        for n in names:
+            rel = os.path.relpath(os.path.join(top, n), p + "/out_soong")
+            if rel.split("/")[0] in ("etc", "bin"):
+                full = os.path.join(top, n)
+                got[rel] = (open(full).read(), stat.S_IMODE(os.stat(full).st_mode))
+    ran = sh([p + "/out_soong/bin/tool"], p) if "bin/tool" in got else None
+    if r.returncode or got != want or ran is None or ran.returncode or ran.stdout != "from the script\n":
+        fail("copy build", f"{got}\n{r.stdout}{r.stderr}")
+    else:
+        print("ok   prebuilt_etc and sh_binary install the files and the script runs")
+    write(p, {"conf/a.conf": "key=2\n"})
+    os.utime(p + "/conf/a.conf", (2_000_000_000, 2_000_000_000))
+    r = ninja(p)
+    if r.returncode or open(p + "/out_soong/etc/plain.conf").read() != "key=2\n":
+        fail("copy rebuild after a change", r.stdout + r.stderr)
 
 # ---- the front end: proar --aosp runs both steps --------------------------
 front = [n for n in ("proar", "proar-arm64") if os.path.isfile(os.path.join(BUILD, n))]

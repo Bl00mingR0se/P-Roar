@@ -7,7 +7,8 @@
 #
 # Anything it cannot build stops with the file, line, column and a hint, and
 # nothing is written. Builds C for cc_binary, cc_test (gtest: false),
-# cc_library(_static), cc_library_headers, genrule and filegroup, with
+# cc_library(_static), cc_library_headers, genrule, filegroup, prebuilt_etc
+# and sh_binary, with
 # defaults, variables, globs, subdirs and the arm64/android variants.
 # Static libraries link all their objects (no .a member selection).
 
@@ -1142,6 +1143,10 @@ fun is_cc_type(t):
 fun is_gen_type(t):
    return s_listed("genrule cc_genrule", t)
 
+# modules that install one file as it is
+fun is_copy_type(t):
+   return s_listed("prebuilt_etc sh_binary", t)
+
 fun is_no_output(t):
    return s_listed("package license license_kind soong_namespace", t)
 
@@ -1242,6 +1247,11 @@ fun check_props(st, m, final):
             ok = 1
       if n_eq(t, "filegroup") == 1:
          if s_listed("srcs exclude_srcs path", key) == 1:
+            ok = 1
+      if is_copy_type(t) == 1:
+         if s_listed("src sub_dir filename filename_from_src", key) == 1:
+            ok = 1
+         if n_eq(t, "prebuilt_etc") == 1 and n_eq(key, "relative_install_path") == 1:
             ok = 1
       if ok == 0:
          halt_at(st, p, "property is not supported for this module", key, "remove it, or tell P-Roar's author it is needed")
@@ -1380,6 +1390,53 @@ fun push_all(st, v, more):
       i = i + 1
    return 0
 
+# prebuilt_etc goes to out_soong/etc, sh_binary to out_soong/bin, as Soong names them
+fun resolve_copy(st, m):
+   src = want(st, m, "src", 1)
+   if src == 0:
+      halt_at(st, m, "module has no src", load64(m + 40), "name the file to install")
+   one = v_new(st)
+   v_push(st, one, src)
+   items = expand_list(st, m, one, v_new(st), 1, 0)
+   if v_len(items) != 1:
+      halt_at(st, src, "src must name exactly one file", load64(src + 8), "")
+   path = load64(v_at(items, 0))
+   named = want(st, m, "filename", 1)
+   from_src = flag(st, m, "filename_from_src", 0)
+   file = load64(m + 40)
+   if from_src == 1:
+      if named != 0:
+         halt_at(st, named, "filename and filename_from_src cannot both be set", load64(m + 40), "drop one")
+      file = path
+      i = 0
+      cyc load8(path + i) != 0:
+         if load8(path + i) == 47:
+            file = path + i + 1
+         i = i + 1
+   if named != 0:
+      file = load64(named + 8)
+   if s_has(file, 47) == 1 or load8(file) == 0:
+      halt_at(st, m, "filename must be a plain file name", file, "use sub_dir for folders")
+   sub = text_of(st, m, "sub_dir", "")
+   other = text_of(st, m, "relative_install_path", "")
+   if load8(other) != 0:
+      if load8(sub) != 0:
+         halt_at(st, m, "sub_dir and relative_install_path cannot both be set", load64(m + 40), "drop one")
+      sub = other
+   root = "out_soong/etc/"
+   if n_eq(load64(m), "sh_binary") == 1:
+      root = "out_soong/bin/"
+   if load8(sub) != 0:
+      check_rel(st, sub, m)
+      root = s_cat3(st, root, sub, "/")
+   target = s_cat(st, root, file)
+   if h_get(load64(st + 160), target) != 0:
+      halt_at(st, m, "two modules write the same file", target, "give one a different filename")
+   h_set(st, load64(st + 160), target, m)
+   v_push(st, load64(m + 88), target)
+   v_push(st, load64(m + 96), path)
+   return 0
+
 # from: the reference that led here, for the error position
 fun resolve(st, m, from):
    if load64(m + 120) == 0:
@@ -1400,7 +1457,10 @@ fun resolve(st, m, from):
    if is_gen_type(load64(m)) == 1:
       resolve_gen(st, m)
    else:
-      resolve_cc(st, m)
+      if is_copy_type(load64(m)) == 1:
+         resolve_copy(st, m)
+      else:
+         resolve_cc(st, m)
    store64(m + 56, 2)
    store64(st + 176, load64(st + 176) - 1)
    return 0
@@ -1837,6 +1897,19 @@ fun emit_gen(st, sb, m):
    sb_byte(st, sb, 10)
    return name_target(st, sb, m, load64(m + 96))
 
+fun emit_copy(st, sb, m):
+   rule = "copy"
+   if n_eq(load64(m), "sh_binary") == 1:
+      rule = "copyx"
+   line2(st, sb, s_cat3(st, "\n# ", load64(m), " "), load64(m + 40))
+   sb_str(st, sb, "build")
+   paths_after(st, sb, "", load64(m + 88))
+   sb_str(st, sb, ": ")
+   sb_str(st, sb, rule)
+   paths_after(st, sb, "", load64(m + 96))
+   sb_byte(st, sb, 10)
+   return name_target(st, sb, m, load64(m + 88))
+
 fun emit_cc(st, sb, m):
    edge = load64(m + 96)
    compiles = v_at(edge, 0)
@@ -2001,6 +2074,8 @@ fun check_all(st):
       m = v_at(mods, i)
       t = load64(m)
       known = is_cc_type(t) == 1 or is_gen_type(t) == 1 or n_eq(t, "filegroup") == 1
+      if is_copy_type(t) == 1:
+         known = 1
       if known == 0:
          if s_ends(t, "_defaults") == 0 and is_no_output(t) == 0:
             if n_eq(t, "cc_library_shared") == 1:
@@ -2016,7 +2091,7 @@ fun check_all(st):
    cyc i < v_len(mods):
       m = v_at(mods, i)
       t = load64(m)
-      if is_cc_type(t) == 1 or is_gen_type(t) == 1:
+      if is_cc_type(t) == 1 or is_gen_type(t) == 1 or is_copy_type(t) == 1:
          if load64(m + 120) == 1:
             resolve(st, m, m)
       if n_eq(t, "filegroup") == 1 and load64(m + 120) == 1:
@@ -2039,6 +2114,12 @@ fun build_text(st):
    line2(st, sb, "  rspfile = $out.rsp", "")
    line2(st, sb, "  rspfile_content = $in", "")
    line2(st, sb, "  description = LINK $out", "")
+   line2(st, sb, "rule copy", "")
+   line2(st, sb, "  command = cp -f $in $out && chmod 644 $out", "")
+   line2(st, sb, "  description = COPY $out", "")
+   line2(st, sb, "rule copyx", "")
+   line2(st, sb, "  command = cp -f $in $out && chmod 755 $out", "")
+   line2(st, sb, "  description = COPY $out", "")
    mods = load64(st + 40)
    defaults = v_new(st)
    i = 0
@@ -2048,6 +2129,8 @@ fun build_text(st):
       if load64(m + 120) == 1:
          if is_gen_type(t) == 1:
             push_all(st, defaults, emit_gen(st, sb, m))
+         if is_copy_type(t) == 1:
+            push_all(st, defaults, emit_copy(st, sb, m))
          if is_cc_type(t) == 1:
             got = emit_cc(st, sb, m)
             if n_eq(t, "cc_library_headers") == 0:
