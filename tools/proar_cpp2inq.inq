@@ -1193,25 +1193,23 @@ fun load_at(st, a, t):
    d = newtmp(st)
    o_ind(st)
    o_op(st, d)
-   if size == 1:
+   if size == 1 and signed(t) == 0:
       o(st, " = load8(")
-   if size == 2:
+   if size == 1 and signed(t) != 0:
+      o(st, " = loads8(")
+   if size == 2 and signed(t) == 0:
       o(st, " = load16(")
-   if size == 4:
+   if size == 2 and signed(t) != 0:
+      o(st, " = loads16(")
+   if size == 4 and signed(t) == 0:
       o(st, " = load32(")
+   if size == 4 and signed(t) != 0:
+      o(st, " = loads32(")
    if size == 8:
       o(st, " = load64(")
    o_op(st, a)
    o(st, ")\n")
-   # the narrow loads fill the upper bits with zero
-   if size == 8 or signed(t) == 0:
-      return d
-   h = constant(st, 1 << (size * 8 - 1))
-   u = newtmp(st)
-   e_op(st, u, d, " ^ ", h)
-   s = newtmp(st)
-   e_op(st, s, u, " - ", h)
-   return s
+   return d
 
 fun store_at(st, a, v, t):
    size = size_of(st, t)
