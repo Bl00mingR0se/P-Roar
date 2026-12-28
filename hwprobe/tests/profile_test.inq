@@ -1,0 +1,65 @@
+# hwprobe/tests/profile_test.inq
+# Returns 0 on success, non-zero test ID on first failure.
+
+fun reset_profile(p: HardwareProfile):
+   p.platform = 2
+   p.architecture = 1
+   p.logical_cpu_count = 8
+   p.online_cpu_count = 8
+   p.capacity_min = 448
+   p.capacity_max = 1024
+   p.feature_bits = 1 | 2 | 128
+   p.profile_valid = 0
+
+fun run_profile_tests -> int:
+   p: HardwareProfile = arena_new(sizeof(HardwareProfile))
+
+   # Valid asymmetric profile (Android ARM64, 8 cores)
+   reset_profile(p)
+   if profile_is_valid(p) != 1:
+      return 1
+   if profile_is_heterogeneous(p) != 1:
+      return 2
+   if profile_has_feature(p, 2) != 1:
+      return 3
+   if profile_has_feature(p, 1024) != 0:
+      return 4
+
+   # Valid homogeneous profile (unknown capacities)
+   reset_profile(p)
+   p.capacity_min = -1
+   p.capacity_max = -1
+   if profile_is_valid(p) != 1:
+      return 5
+   if profile_is_heterogeneous(p) != 0:
+      return 6
+
+   # Invalid: zero logical CPUs
+   reset_profile(p)
+   p.logical_cpu_count = 0
+   if profile_is_valid(p) != 0:
+      return 7
+
+   # Invalid: online > logical
+   reset_profile(p)
+   p.online_cpu_count = 9
+   if profile_is_valid(p) != 0:
+      return 8
+
+   # Invalid: capacity_max < capacity_min
+   reset_profile(p)
+   p.capacity_min = 1024
+   p.capacity_max = 512
+   if profile_is_valid(p) != 0:
+      return 9
+
+   # Invalid: unknown platform
+   reset_profile(p)
+   p.platform = 99
+   if profile_is_valid(p) != 0:
+      return 10
+
+   return 0
+
+rc = run_profile_tests()
+return rc
