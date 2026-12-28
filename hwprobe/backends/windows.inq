@@ -1,0 +1,74 @@
+# backends/windows.inq
+# Phoenix Windows x86-64 Hardware Discovery Backend
+
+extern "kernel32.dll" fun GetSystemInfo(info: int) -> int
+extern "kernel32.dll" fun IsProcessorFeaturePresent(feature: u32) -> i32
+
+# Exact Win64 SYSTEM_INFO layout (48 bytes)
+struct WinSystemInfo:
+   oem_id: u32
+   page_size: u32
+   min_app_addr: ptr
+   max_app_addr: ptr
+   active_proc_mask: u64
+   num_processors: u32
+   processor_type: u32
+   alloc_granularity: u32
+   processor_level: u16
+   processor_revision: u16
+
+fun platform_windows:
+   return 4
+
+fun arch_x86_64:
+   return 2
+
+fun feature_sse:
+   return 256
+
+fun feature_sse2:
+   return 512
+
+fun feature_avx:
+   return 1024
+
+fun feature_avx2:
+   return 2048
+
+fun feature_avx512:
+   return 4096
+
+fun probe_windows_x86_64(p: HardwareProfile) -> int:
+   p.platform = platform_windows()
+   p.architecture = arch_x86_64()
+   p.logical_cpu_count = 0
+   p.online_cpu_count = 0
+   p.capacity_min = -1
+   p.capacity_max = -1
+   p.feature_bits = 0
+   p.profile_valid = 0
+
+   info: WinSystemInfo = arena_new(sizeof(WinSystemInfo))
+   GetSystemInfo(info)
+
+   count = int(info.num_processors)
+   if count > 0:
+      p.logical_cpu_count = count
+      p.online_cpu_count = count
+
+   # Windows PF_* processor feature IDs
+   if int(IsProcessorFeaturePresent(6)) != 0:
+      p.feature_bits = p.feature_bits | feature_sse()
+   if int(IsProcessorFeaturePresent(10)) != 0:
+      p.feature_bits = p.feature_bits | feature_sse2()
+   if int(IsProcessorFeaturePresent(39)) != 0:
+      p.feature_bits = p.feature_bits | feature_avx()
+   if int(IsProcessorFeaturePresent(40)) != 0:
+      p.feature_bits = p.feature_bits | feature_avx2()
+   if int(IsProcessorFeaturePresent(41)) != 0:
+      p.feature_bits = p.feature_bits | feature_avx512()
+
+   if p.logical_cpu_count > 0 and p.online_cpu_count > 0 and p.online_cpu_count <= p.logical_cpu_count:
+      p.profile_valid = 1
+
+   return p.profile_valid
