@@ -1,12 +1,12 @@
 # backends/linux.inq
 # Phoenix Linux ARM64 Hardware Discovery Backend
 
-extern "libc.so" fun fopen(path: int, mode: int) -> int
-extern "libc.so" fun fgets(buf: int, size: i32, file: int) -> int
-extern "libc.so" fun fclose(file: int) -> i32
-extern "libc.so" fun atoi(s: int) -> i32
-extern "libc.so" fun snprintf(buf: int, size: int, fmt: int, ...) -> i32
-extern "libc.so" fun getauxval(kind: int) -> int
+extern "libc.so.6" fun fopen(path: int, mode: int) -> int
+extern "libc.so.6" fun fgets(buf: int, size: i32, file: int) -> int
+extern "libc.so.6" fun fclose(file: int) -> i32
+extern "libc.so.6" fun atoi(s: int) -> i32
+extern "libc.so.6" fun snprintf(buf: int, size: int, fmt: int, ...) -> i32
+extern "libc.so.6" fun getauxval(kind: int) -> int
 
 # Zero-arg constant getters (top-level variables cannot be read in functions)
 fun platform_linux:
