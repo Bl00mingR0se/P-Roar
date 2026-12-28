@@ -1,0 +1,57 @@
+name: hwprobe
+
+on:
+  push:
+    branches: [T2]
+    paths:
+      - "hwprobe/**"
+      - ".github/workflows/hwprobe.yml"
+  workflow_dispatch:
+
+jobs:
+  hwprobe-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - name: Checkout T2
+        uses: actions/checkout@v4
+
+      - name: Run hwprobe tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Point TOOLDIR at wherever your built inq_driver/inq_* binaries live
+          TOOLDIR="${PWD}/toolchain"
+
+          run_test() {
+            local name="$1"
+            local combined="/tmp/${name}.inq"
+            local workdir
+            workdir="$(mktemp -d)"
+
+            # Concatenate contract + classifier + test into one self-contained unit
+            cat hwprobe/common/hwprofile.inq \
+                hwprobe/common/hwclassify.inq \
+                "hwprobe/tests/${name}.inq" > "${combined}"
+
+            cp "${combined}" "${workdir}/in.inq"
+            for f in inq_driver inq_checker inq_lex inq_parse inq_arm64; do
+              cp "${TOOLDIR}/${f}" "${workdir}/${f}"
+              [ -f "${TOOLDIR}/${f}.real" ] && cp "${TOOLDIR}/${f}.real" "${workdir}/${f}.real"
+            done
+
+            (cd "${workdir}" && ./inq_driver > log 2>&1) || {
+              echo "=== ${name} compile failed ==="
+              cat "${workdir}/log"
+              rm -rf "${workdir}"
+              exit 1
+            }
+
+            chmod +x "${workdir}/out.elf"
+            "${workdir}/out.elf"
+            echo "${name}: OK"
+            rm -rf "${workdir}" "${combined}"
+          }
+
+          run_test classification_test
+          run_test profile_test
