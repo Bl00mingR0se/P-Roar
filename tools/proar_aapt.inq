@@ -262,8 +262,10 @@ fun main():
 # ---- binary AndroidManifest compiler ----
 # usage: proar_aapt IN.xml OUT.xml [android_public.tbl]
 # The table (attribute IDs, formats, public resources) comes from AOSP framework-res
-# and sits next to this program unless given. Anything that needs app resources
-# (res/, resources.arsc) halts: that is aapt2's job.
+# and sits next to this program unless given.
+# usage: proar_aapt --res OUTDIR [--table T] AndroidManifest.xml values.xml...
+# writes OUTDIR/AndroidManifest.xml, resources.arsc, R.java and R.txt. Only value
+# resources are handled; files under res/ and other types are still aapt2's job.
 #
 # st slots: 0 src, 8 src_len, 16 heap, 24 heap_len, 32 attrs, 40 nattr, 48 events,
 # 56 nev, 64 pool, 72 npool, 80 out, 88 out_len, 96 tbl, 104 tbl_len, 112 path,
@@ -1054,7 +1056,14 @@ fun x_reference(st, a, v):
       if load8(p) == 42:
          x_halt(st, pos, "private framework resource", "use a public one")
       if x_prefix(p, "android:") == 0:
-         x_halt(st, pos, "this needs app resources", "build with aapt2, or use a literal or @android: value")
+         if load64(st + 200) == 0:
+            x_halt(st, pos, "this needs app resources", "pass them with --res, or use a literal or @android: value")
+         q = res_lookup(st, p)
+         if q == 0:
+            x_halt(st, pos, "no such app resource", "define it in a values file")
+         store64(a + 40, 1)
+         store64(a + 48, q)
+         return 0
       p = p + 8
       if x_prefix(p, "attr/") == 1:
          q = x_table(st, "attr", p + 5)
@@ -1356,7 +1365,7 @@ fun x_start_out(st, e, uri):
       i = i + 1
    return 0
 
-fun x_write(st, out):
+fun x_write(st):
    ids = x_alloc(65536)
    attrs = load64(st + 32)
    na = load64(st + 40)
@@ -1424,7 +1433,6 @@ fun x_write(st, out):
    o_u32(st, prefix)
    o_u32(st, uri)
    aapt_set_chunk_size(load64(st + 80), 0, load64(st + 88))
-   x_save(out, load64(st + 80), load64(st + 88))
    return 0
 
 # write to OUT.tmp, then rename over OUT
@@ -1470,7 +1478,7 @@ fun x_default_table(buf):
    store8(buf + n + k, 0)
    return buf
 
-fun x_compile(path, out, table):
+fun x_state(path, table):
    st = x_alloc(4096)
    store64(st, x_alloc(1048576))
    store64(st + 112, path)
@@ -1485,11 +1493,15 @@ fun x_compile(path, out, table):
    store64(st + 64, x_alloc(65536))
    store64(st + 80, x_alloc(2097152))
    store64(st + 128, x_alloc(4096))
+   return st
+
+# the binary manifest into the output buffer
+fun x_manifest(st):
    x_parse(st)
    events = load64(st + 48)
    if x_eq(load64(events + 16), "manifest") == 0:
       x_fail("the root element is not <manifest>", "", "compile an AndroidManifest.xml")
-   x_write(st, out)
+   x_write(st)
    sdk = 0
    attrs = load64(st + 32)
    i = 0
@@ -1499,6 +1511,917 @@ fun x_compile(path, out, table):
       i = i + 1
    if sdk == 0:
       x_err("proar_aapt: warning: no targetSdkVersion; Android 14+ refuses such installs\n")
+   return 0
+
+fun x_compile(path, out, table):
+   st = x_state(path, table)
+   x_manifest(st)
+   x_save(out, load64(st + 80), load64(st + 88))
+   return 0
+
+# ---- app resources: values/*.xml to resources.arsc, R.java and R.txt ----
+# Handled: string, color, integer, bool, dimen, id (also as <item type=>), with
+# references to them from each other and from the manifest. Anything else halts.
+# entry record (80 bytes): 0 type, 8 name, 16 value type, 24 value data,
+# 32 text, 40 name as R spells it, 48 position (the key index once the table
+# is built), 56 file, 64 its bytes, 72 its length
+# st slots: 176 entries, 184 count, 192 package, 200 1 when resources are in,
+# 208 formatted flags
+
+fun res_entry(st, i):
+   return load64(st + 176) + i * 80
+
+fun res_open(st, path):
+   store64(st + 112, path)
+   store64(st, x_alloc(1048576))
+   store64(st + 8, x_read(path, load64(st), 1048575))
+   store64(st + 136, 0)
+   store64(st + 144, 1)
+   res_check_utf8(st)
+   return 0
+
+fun res_check_utf8(st):
+   src = load64(st)
+   n = load64(st + 8)
+   i = 0
+   cyc i < n:
+      c = load8(src + i)
+      more = 0
+      if c >= 128:
+         if c >= 194 and c <= 223:
+            more = 1
+         if c >= 224 and c <= 239:
+            more = 2
+         if c >= 240 and c <= 244:
+            more = 3
+         if more == 0:
+            x_halt(st, i, "the file is not valid UTF-8", "save it as UTF-8")
+      k = 1
+      cyc k <= more:
+         d = load8(src + i + k)
+         if d < 128 or d > 191:
+            x_halt(st, i, "the file is not valid UTF-8", "save it as UTF-8")
+         k = k + 1
+      if c == 0:
+         x_halt(st, i, "a NUL byte in the file", "remove it")
+      i = i + more + 1
+   return 0
+
+fun res_skip_ws(st, i):
+   cyc x_ws(x_at(st, i)) == 1:
+      i = i + 1
+   return i
+
+# past a tag at i without keeping anything; quotes may hold a >
+fun res_skip_tag(st, i):
+   start = i
+   n = load64(st + 8)
+   q = 0
+   cyc i < n:
+      c = x_at(st, i)
+      if q == 0:
+         if c == 62:
+            return i + 1
+         if c == 34 or c == 39:
+            q = c
+      else:
+         if c == q:
+            q = 0
+      i = i + 1
+   x_halt(st, start, "tag is never closed", "add >")
+   return n
+
+# "</tag>" at i
+fun res_close(st, i, tag):
+   s = i
+   name = h_start(st)
+   j = x_name(st, i + 2)
+   if x_eq(name, tag) == 0:
+      x_halt(st, s, "closing tag does not match", "close tags in the order they opened")
+   j = res_skip_ws(st, j)
+   if x_at(st, j) != 62:
+      x_halt(st, j, "> was expected", "end the closing tag")
+   return j + 1
+
+# the text inside an element, entities decoded, onto the heap; returns the
+# index of its closing tag
+fun res_content(st, i):
+   n = load64(st + 8)
+   done = 0
+   cyc done == 0:
+      if i >= n:
+         x_halt(st, i, "a closing tag is missing", "close every element")
+      c = x_at(st, i)
+      if c == 60:
+         if x_starts(st, i, "<!--") == 1:
+            i = x_after(st, i + 4, "-->", "comment is never closed")
+         else:
+            if x_starts(st, i, "<![CDATA[") == 1:
+               i = i + 9
+               cyc i < n and x_starts(st, i, "]]>") == 0:
+                  h_byte(st, x_at(st, i))
+                  i = i + 1
+               if i >= n:
+                  x_halt(st, i, "CDATA is never closed", "add ]]>")
+               i = i + 3
+            else:
+               if x_starts(st, i, "<xliff:g ") == 1 or x_starts(st, i, "<xliff:g>") == 1 or x_starts(st, i, "</xliff:g>") == 1:
+                  i = res_skip_tag(st, i)
+               else:
+                  if x_starts(st, i, "</") == 1:
+                     done = 1
+                  else:
+                     x_halt(st, i, "markup inside a value is not supported yet", "write &lt; for a literal <")
+      else:
+         if c == 38:
+            i = x_entity(st, i)
+         else:
+            h_byte(st, c)
+            i = i + 1
+   h_byte(st, 0)
+   return i
+
+fun res_name_ok(p):
+   c = load8(p)
+   if c == 0 or x_digit(c) == 1 or c == 46 or c == 45 or c == 58:
+      return 0
+   i = 0
+   cyc load8(p + i) != 0:
+      c = load8(p + i)
+      if x_namec(c) == 0 or c == 58:
+         return 0
+      i = i + 1
+   return 1
+
+fun res_keyword(p):
+   words = " abstract assert boolean break byte case catch char class const continue default do double else enum extends false final finally float for goto if implements import instanceof int interface long native new null package private protected public return short static strictfp super switch synchronized this throw throws transient true try void volatile while _ "
+   n = x_len(p)
+   i = 0
+   cyc load8(words + i) != 0:
+      if load8(words + i) == 32:
+         k = 0
+         cyc k < n and load8(words + i + 1 + k) == load8(p + k):
+            k = k + 1
+         if k == n and load8(words + i + 1 + n) == 32:
+            return 1
+      i = i + 1
+   return 0
+
+# R spells . and - as _
+fun res_spelled(st, name):
+   out = h_start(st)
+   i = 0
+   cyc load8(name + i) != 0:
+      c = load8(name + i)
+      if c == 46 or c == 45:
+         c = 95
+      h_byte(st, c)
+      i = i + 1
+   h_byte(st, 0)
+   return out
+
+fun res_type_ok(t):
+   if x_eq(t, "string") == 1 or x_eq(t, "color") == 1 or x_eq(t, "integer") == 1:
+      return 1
+   if x_eq(t, "bool") == 1 or x_eq(t, "dimen") == 1 or x_eq(t, "id") == 1:
+      return 1
+   return 0
+
+fun res_add(st, pos, type, name, text, formatted):
+   if res_type_ok(type) == 0:
+      x_halt(st, pos, "this resource type is not supported yet", "string, color, integer, bool, dimen and id are")
+   if res_name_ok(name) == 0:
+      x_halt(st, pos, "not a resource name", "start with a letter or _; then letters, digits, _ . -")
+   spelled = res_spelled(st, name)
+   if res_keyword(spelled) == 1:
+      x_halt(st, pos, "a Java keyword cannot be a resource name", "rename it")
+   n = load64(st + 184)
+   i = 0
+   cyc i < n:
+      e = res_entry(st, i)
+      if x_eq(load64(e), type) == 1 and x_eq(load64(e + 40), spelled) == 1:
+         x_halt(st, pos, "resource is defined twice", "names that differ only in . - _ count as the same")
+      i = i + 1
+   if n >= 8192:
+      x_halt(st, pos, "too many resources", "split the app")
+   e = res_entry(st, n)
+   store64(e, type)
+   store64(e + 8, name)
+   store64(e + 32, text)
+   store64(e + 40, spelled)
+   store64(e + 48, pos)
+   store64(e + 56, load64(st + 112))
+   store64(e + 64, load64(st))
+   store64(e + 72, load64(st + 8))
+   store8(load64(st + 208) + n, formatted)
+   store64(st + 184, n + 1)
+   return 0
+
+# one element of <resources> at i; returns the index after it
+fun res_item(st, i):
+   pos = i
+   tag = h_start(st)
+   j = x_name(st, i + 1)
+   name = 0
+   type = 0
+   formatted = 1
+   empty = 0
+   done = 0
+   cyc done == 0:
+      m = res_skip_ws(st, j)
+      c = x_at(st, m)
+      if c == 62:
+         j = m + 1
+         done = 1
+      else:
+         if c == 47 and x_at(st, m + 1) == 62:
+            j = m + 2
+            empty = 1
+            done = 1
+         else:
+            if m == j:
+               x_halt(st, m, "a space was expected", "separate the attributes")
+            key = h_start(st)
+            k = res_skip_ws(st, x_name(st, m))
+            if x_at(st, k) != 61:
+               x_halt(st, k, "= was expected", "write name=\"value\"")
+            k = res_skip_ws(st, k + 1)
+            value = h_start(st)
+            j = x_value(st, k)
+            if x_eq(key, "name") == 1:
+               name = value
+            if x_eq(key, "type") == 1:
+               type = value
+            if x_eq(key, "formatted") == 1 and x_eq(value, "false") == 1:
+               formatted = 0
+            if x_eq(key, "product") == 1:
+               x_halt(st, m, "product variants are not supported", "keep one value")
+            if x_eq(key, "format") == 1:
+               x_halt(st, m, "the format attribute is not supported", "remove it")
+   if name == 0:
+      x_halt(st, pos, "a resource without a name", "add name=")
+   if x_eq(tag, "item") == 1:
+      if type == 0:
+         x_halt(st, pos, "<item> without a type", "add type=")
+   else:
+      type = tag
+   text = h_start(st)
+   if empty == 1:
+      h_byte(st, 0)
+   else:
+      j = res_content(st, j)
+      j = res_close(st, j, tag)
+   res_add(st, pos, type, name, text, formatted)
+   return j
+
+fun res_values(st, path):
+   res_open(st, path)
+   i = 0
+   if x_at(st, 0) == 239 and x_at(st, 1) == 187 and x_at(st, 2) == 191:
+      i = 3
+   i = x_misc(st, i)
+   if x_starts(st, i, "<resources>") == 0 and (x_starts(st, i, "<resources") == 0 or x_ws(x_at(st, i + 10)) == 0):
+      x_halt(st, i, "the root element is not <resources>", "a values file starts with <resources>")
+   i = res_skip_tag(st, i)
+   empty = 0
+   if x_at(st, i - 2) == 47:
+      empty = 1
+   done = empty
+   cyc done == 0:
+      i = x_misc(st, i)
+      if i >= load64(st + 8):
+         x_halt(st, i, "</resources> is missing", "close it")
+      if x_at(st, i) != 60:
+         x_halt(st, i, "plain text is not allowed here", "put it inside an element")
+      if x_starts(st, i, "</") == 1:
+         i = res_close(st, i, "resources")
+         done = 1
+      else:
+         i = res_item(st, i)
+   i = x_misc(st, i)
+   if i < load64(st + 8):
+      x_halt(st, i, "content after the root element", "keep one <resources>")
+   return 0
+
+# by type, then name, in byte order: the order that gives the IDs
+fun res_compare(a, b):
+   i = 0
+   cyc 1 == 1:
+      x = load8(a + i)
+      y = load8(b + i)
+      if x != y:
+         if x < y:
+            return 0 - 1
+         return 1
+      if x == 0:
+         return 0
+      i = i + 1
+   return 0
+
+fun res_sort(st):
+   n = load64(st + 184)
+   tmp = x_alloc(4096)
+   formatted = load64(st + 208)
+   i = 1
+   cyc i < n:
+      k = 0
+      cyc k < 10:
+         store64(tmp + k * 8, load64(res_entry(st, i) + k * 8))
+         k = k + 1
+      f = load8(formatted + i)
+      j = i - 1
+      move = 1
+      cyc move == 1:
+         if j < 0:
+            move = 0
+         else:
+            e = res_entry(st, j)
+            c = res_compare(load64(e), load64(tmp))
+            if c == 0:
+               c = res_compare(load64(e + 8), load64(tmp + 8))
+            if c <= 0:
+               move = 0
+            else:
+               k = 0
+               cyc k < 10:
+                  store64(res_entry(st, j + 1) + k * 8, load64(e + k * 8))
+                  k = k + 1
+               store8(formatted + j + 1, load8(formatted + j))
+               j = j - 1
+      k = 0
+      cyc k < 10:
+         store64(res_entry(st, j + 1) + k * 8, load64(tmp + k * 8))
+         k = k + 1
+      store8(formatted + j + 1, f)
+      i = i + 1
+   return 0
+
+# the ID of entry i; types count from 1 in sorted order
+fun res_id(st, i):
+   type = 1
+   first = 0
+   k = 1
+   cyc k <= i:
+      if x_eq(load64(res_entry(st, k)), load64(res_entry(st, k - 1))) == 0:
+         type = type + 1
+         first = k
+      k = k + 1
+   return 2130706432 + type * 65536 + i - first
+
+# the ID of "type/name", or 0
+fun res_lookup(st, ref):
+   n = load64(st + 184)
+   i = 0
+   cyc i < n:
+      e = res_entry(st, i)
+      t = load64(e)
+      k = 0
+      cyc load8(t + k) != 0 and load8(t + k) == load8(ref + k):
+         k = k + 1
+      if load8(t + k) == 0 and load8(ref + k) == 47:
+         if x_eq(load64(e + 8), ref + k + 1) == 1:
+            return res_id(st, i)
+      i = i + 1
+   return 0
+
+# text without the white space around it
+fun res_trim(st, s):
+   cyc x_ws(load8(s)) == 1:
+      s = s + 1
+   n = x_len(s)
+   cyc n > 0 and x_ws(load8(s + n - 1)) == 1:
+      n = n - 1
+   out = h_start(st)
+   i = 0
+   cyc i < n:
+      h_byte(st, load8(s + i))
+      i = i + 1
+   h_byte(st, 0)
+   return out
+
+# aapt2's reading of a string: white space collapses to one space outside
+# "quotes", the ends are trimmed, and \ escapes are taken literally
+fun res_string(st, pos, v):
+   out = h_start(st)
+   quoted = 0
+   started = 0
+   pending = 0
+   loose = 0
+   i = 0
+   cyc load8(v + i) != 0:
+      c = load8(v + i)
+      emit = 0
+      if c == 34:
+         quoted = 1 - quoted
+         # white space before the first quote goes; after it, space counts
+         if started == 1 and pending == 1:
+            h_byte(st, 32)
+         pending = 0
+         started = 1
+         loose = 0
+      else:
+         if x_ws(c) == 1 and quoted == 0:
+            pending = 1
+         else:
+            emit = 1
+      if emit == 1:
+         if c == 39 and quoted == 0:
+            x_halt(st, pos, "unescaped apostrophe in a string", "write \\' or put the string in quotes")
+         if pending == 1 and started == 1:
+            h_byte(st, 32)
+         pending = 0
+         started = 1
+         loose = 0
+         if c == 92:
+            i = i + 1
+            d = load8(v + i)
+            if d == 0:
+               x_halt(st, pos, "a \\ at the end of a string", "write \\\\")
+            if d == 110:
+               h_byte(st, 10)
+            else:
+               if d == 116:
+                  h_byte(st, 9)
+               else:
+                  if d == 117:
+                     u = 0
+                     k = 0
+                     cyc k < 4:
+                        h = x_hexval(load8(v + i + 1))
+                        if h < 0:
+                           x_halt(st, pos, "bad \\u escape", "write four hex digits")
+                        u = u * 16 + h
+                        i = i + 1
+                        k = k + 1
+                     if u == 0:
+                        x_halt(st, pos, "\\u0000 is not allowed", "remove it")
+                     if u >= 55296 and u <= 57343:
+                        x_halt(st, pos, "\\u surrogates are not supported", "type the character itself")
+                     h_utf8(st, u)
+                  else:
+                     h_byte(st, d)
+                     loose = x_ws(d)
+         else:
+            h_byte(st, c)
+      i = i + 1
+   # like aapt2, a string ending in "\ " loses that space
+   if loose == 1:
+      store64(st + 24, load64(st + 24) - 1)
+   h_byte(st, 0)
+   return out
+
+# more than one %s without a position is an error, as in aapt2
+fun res_check_format(st, pos, s):
+   count = 0
+   unnumbered = 0
+   i = 0
+   cyc load8(s + i) != 0:
+      if load8(s + i) == 37 and load8(s + i + 1) != 0:
+         i = i + 1
+         if load8(s + i) != 37:
+            count = count + 1
+            k = i
+            cyc x_digit(load8(s + k)) == 1:
+               k = k + 1
+            if k == i or load8(s + k) != 36:
+               unnumbered = 1
+      i = i + 1
+   if count > 1 and unnumbered == 1:
+      x_halt(st, pos, "several substitutions without positions", "write %1$s %2$s, or add formatted=\"false\"")
+   return 0
+
+# "1.5dp" as Android's packed number: unit, radix and a 24 bit mantissa
+fun res_dimen(st, a, s):
+   n = x_len(s)
+   unit = 0 - 1
+   cut = 2
+   if n > 3 and x_eq(s + n - 3, "dip") == 1:
+      unit = 1
+      cut = 3
+   else:
+      if n > 2:
+         u = s + n - 2
+         if x_eq(u, "px") == 1:
+            unit = 0
+         if x_eq(u, "dp") == 1:
+            unit = 1
+         if x_eq(u, "sp") == 1:
+            unit = 2
+         if x_eq(u, "pt") == 1:
+            unit = 3
+         if x_eq(u, "in") == 1:
+            unit = 4
+         if x_eq(u, "mm") == 1:
+            unit = 5
+   if unit < 0:
+      return 0
+   if x_float(st, a, s, n - cut) == 0:
+      return 0
+   # the float's parts, then round(value * 2^23) as C does it in float
+   f = load64(a + 48)
+   neg = f >> 31
+   f = f & 2147483647
+   bits = 0
+   if f != 0:
+      m = (f & 8388607) + 8388608
+      e = (f >> 23) - 150 + 23
+      if e >= 0:
+         if e > 23:
+            return 0
+         bits = m << e
+         if e == 0 and bits % 2 == 1:
+            bits = bits + 1
+      else:
+         sh = 0 - e
+         if sh < 30:
+            sum = m + (1 << (sh - 1))
+            drop = 0
+            cyc (sum >> drop) >= 16777216:
+               drop = drop + 1
+            if drop > 0:
+               half = 1 << (drop - 1)
+               low = sum & ((1 << drop) - 1)
+               q = sum >> drop
+               if low > half or (low == half and q % 2 == 1):
+                  q = q + 1
+               sum = q << drop
+            bits = sum >> sh
+   radix = 0
+   shift = 23
+   if (bits & 8388607) != 0:
+      if (bits >> 23) == 0:
+         radix = 3
+         shift = 0
+      else:
+         if (bits >> 31) == 0:
+            radix = 2
+            shift = 8
+         else:
+            if (bits >> 39) == 0:
+               radix = 1
+               shift = 16
+   mant = (bits >> shift) & 16777215
+   if neg == 1:
+      mant = (16777216 - mant) & 16777215
+   store64(a + 40, 5)
+   store64(a + 48, mant * 256 + radix * 16 + unit)
+   return 1
+
+# 1 when s reads as a reference and has been stored in the record
+fun res_reference(st, a, s):
+   c = load8(s)
+   if c != 64 and c != 63:
+      return 0
+   if load8(s + 1) == 0:
+      return 0
+   if x_eq(s, "@null") == 1 or x_eq(s, "@empty") == 1 or x_prefix(s + 1, "android:") == 1:
+      x_reference(st, a, s)
+      return 1
+   if c == 63:
+      x_halt(st, load64(a + 24), "app theme attributes are not supported yet", "write \\? for a literal ?")
+   if load8(s + 1) == 43:
+      x_halt(st, load64(a + 24), "@+id/ is not supported in values", "declare <item type=\"id\"/>")
+   slash = 0
+   i = 1
+   cyc load8(s + i) != 0:
+      if x_ws(load8(s + i)) == 1:
+         return 0
+      if load8(s + i) == 47 and slash == 0:
+         slash = i
+      i = i + 1
+   if slash < 2 or load8(s + slash + 1) == 0:
+      return 0
+   x_reference(st, a, s)
+   return 1
+
+fun res_eval(st):
+   n = load64(st + 184)
+   a = x_alloc(4096)
+   i = 0
+   cyc i < n:
+      e = res_entry(st, i)
+      # errors point into the file the entry came from
+      store64(st + 112, load64(e + 56))
+      store64(st, load64(e + 64))
+      store64(st + 8, load64(e + 72))
+      store64(st + 136, 0)
+      store64(st + 144, 1)
+      pos = load64(e + 48)
+      store64(a + 24, pos)
+      type = load64(e)
+      raw = load64(e + 32)
+      s = res_trim(st, raw)
+      if x_eq(type, "id") == 1:
+         if load8(s) != 0:
+            x_halt(st, pos, "an id takes no value", "leave it empty")
+         store64(a + 40, 18)
+         store64(a + 48, 0)
+      else:
+         if res_reference(st, a, s) == 0:
+            done = 0
+            if x_eq(type, "string") == 1:
+               text = res_string(st, pos, raw)
+               if load8(load64(st + 208) + i) == 1:
+                  res_check_format(st, pos, text)
+               store64(a + 40, 3)
+               store64(a + 48, 0)
+               store64(e + 32, text)
+               done = 1
+            if x_eq(type, "color") == 1:
+               done = x_color(a, s, x_len(s))
+            if x_eq(type, "integer") == 1:
+               done = x_int(a, s, x_len(s))
+            if x_eq(type, "dimen") == 1:
+               done = res_dimen(st, a, s)
+            if x_eq(type, "bool") == 1:
+               yes = x_eq(s, "true") | x_eq(s, "TRUE") | x_eq(s, "True")
+               no = x_eq(s, "false") | x_eq(s, "FALSE") | x_eq(s, "False")
+               if (yes | no) == 1:
+                  store64(a + 40, 18)
+                  store64(a + 48, yes * 4294967295)
+                  done = 1
+            if done == 0:
+               x_halt(st, pos, "not a valid value for this type", "check the spelling and the range")
+      store64(e + 16, load64(a + 40))
+      store64(e + 24, load64(a + 48))
+      i = i + 1
+   return 0
+
+fun res_pool(st, names, count):
+   store64(st + 64, names)
+   store64(st + 72, count)
+   x_pool_chunk(st)
+   return 0
+
+# resources.arsc into the output buffer
+fun res_table(st):
+   n = load64(st + 184)
+   values = x_alloc(65536)
+   types = x_alloc(65536)
+   keys = x_alloc(65536)
+   # value strings, each once
+   store64(st + 64, values)
+   store64(st + 72, 0)
+   store64(st + 120, 0)
+   i = 0
+   cyc i < n:
+      e = res_entry(st, i)
+      if load64(e + 16) == 3:
+         store64(e + 24, x_intern(st, load64(e + 32)))
+      i = i + 1
+   nvalues = load64(st + 72)
+   ntypes = 0
+   i = 0
+   cyc i < n:
+      t = load64(res_entry(st, i))
+      if ntypes == 0 or x_eq(t, load64(types + (ntypes - 1) * 8)) == 0:
+         store64(types + ntypes * 8, t)
+         ntypes = ntypes + 1
+      i = i + 1
+   store64(st + 72, 0)
+   store64(st + 64, keys)
+   i = 0
+   cyc i < n:
+      e = res_entry(st, i)
+      store64(e + 48, x_intern(st, load64(e + 8)))
+      i = i + 1
+   nkeys = load64(st + 72)
+   store64(st + 88, 0)
+   o_chunk(st, 2, 12, 0)
+   o_u32(st, 1)
+   res_pool(st, values, nvalues)
+   package = load64(st + 88)
+   o_chunk(st, 512, 288, 0)
+   o_u32(st, 127)
+   name = load64(st + 192)
+   len = x_len(name)
+   i = 0
+   cyc i < 128:
+      c = 0
+      if i < len:
+         c = load8(name + i)
+      o_u16(st, c)
+      i = i + 1
+   o_u32(st, 288)
+   o_u32(st, ntypes)
+   key_slot = load64(st + 88)
+   o_u32(st, 0)
+   o_u32(st, nkeys)
+   o_u32(st, 0)
+   res_pool(st, types, ntypes)
+   write_u32_le(load64(st + 80), key_slot, load64(st + 88) - package)
+   res_pool(st, keys, nkeys)
+   first = 0
+   t = 1
+   cyc t <= ntypes:
+      last = first
+      more = 1
+      cyc more == 1:
+         if last >= n:
+            more = 0
+         else:
+            if x_eq(load64(res_entry(st, last)), load64(types + (t - 1) * 8)) == 0:
+               more = 0
+            else:
+               last = last + 1
+      count = last - first
+      o_chunk(st, 514, 16, 16 + 4 * count)
+      o_u16(st, t)
+      o_u16(st, 0)
+      o_u32(st, count)
+      i = 0
+      cyc i < count:
+         o_u32(st, 0)
+         i = i + 1
+      o_chunk(st, 513, 84, 84 + 20 * count)
+      o_u16(st, t)
+      o_u16(st, 0)
+      o_u32(st, count)
+      o_u32(st, 84 + 4 * count)
+      o_u32(st, 64)
+      i = 0
+      cyc i < 30:
+         o_u16(st, 0)
+         i = i + 1
+      i = 0
+      cyc i < count:
+         o_u32(st, i * 16)
+         i = i + 1
+      i = first
+      cyc i < last:
+         e = res_entry(st, i)
+         o_u16(st, 8)
+         o_u16(st, 0)
+         o_u32(st, load64(e + 48))
+         o_u16(st, 8)
+         o_u16(st, load64(e + 16) * 256)
+         o_u32(st, load64(e + 24))
+         i = i + 1
+      first = last
+      t = t + 1
+   aapt_set_chunk_size(load64(st + 80), package, load64(st + 88) - package)
+   aapt_set_chunk_size(load64(st + 80), 0, load64(st + 88))
+   return 0
+
+fun res_put(b, p):
+   n = load64(b + 8)
+   i = 0
+   cyc load8(p + i) != 0:
+      if n >= 1048000:
+         x_fail("too many resources for R", "", "split the app")
+      store8(load64(b) + n, load8(p + i))
+      n = n + 1
+      i = i + 1
+   store64(b + 8, n)
+   return 0
+
+fun res_put_id(b, id):
+   digits = "0123456789abcdef"
+   t = x_alloc(4096)
+   store8(t, 48)
+   store8(t + 1, 120)
+   i = 0
+   cyc i < 8:
+      store8(t + 2 + i, load8(digits + ((id >> (28 - 4 * i)) & 15)))
+      i = i + 1
+   res_put(b, t)
+   syscall(215, t, 4096)
+   return 0
+
+fun res_buffer():
+   b = x_alloc(4096)
+   store64(b, x_alloc(1048576))
+   store64(b + 8, 0)
+   return b
+
+# R.java and R.txt
+fun res_symbols(st, java, txt):
+   n = load64(st + 184)
+   res_put(java, "/* made by proar_aapt; do not edit */\npackage ")
+   res_put(java, load64(st + 192))
+   res_put(java, ";\n\npublic final class R {\n")
+   i = 0
+   cyc i < n:
+      e = res_entry(st, i)
+      type = load64(e)
+      opens = 1
+      if i > 0:
+         if x_eq(type, load64(res_entry(st, i - 1))) == 1:
+            opens = 0
+      closes = 1
+      if i + 1 < n:
+         if x_eq(type, load64(res_entry(st, i + 1))) == 1:
+            closes = 0
+      if opens == 1:
+         res_put(java, "  public static final class ")
+         res_put(java, type)
+         res_put(java, " {\n")
+      id = res_id(st, i)
+      res_put(java, "    public static final int ")
+      res_put(java, load64(e + 40))
+      res_put(java, " = ")
+      res_put_id(java, id)
+      res_put(java, ";\n")
+      if closes == 1:
+         res_put(java, "  }\n")
+      res_put(txt, "int ")
+      res_put(txt, type)
+      res_put(txt, " ")
+      res_put(txt, load64(e + 40))
+      res_put(txt, " ")
+      res_put_id(txt, id)
+      res_put(txt, "\n")
+      i = i + 1
+   res_put(java, "}\n")
+   return 0
+
+# the manifest's package, which R.java and the table are named for
+fun res_package(st):
+   events = load64(st + 48)
+   first = load64(events + 24)
+   i = 0
+   name = 0
+   cyc i < load64(events + 32):
+      a = load64(st + 32) + (first + i) * 80
+      if load64(a) == 0 and x_eq(load64(a + 8), "package") == 1:
+         name = load64(a + 16)
+      i = i + 1
+   if name == 0:
+      x_fail("<manifest> has no package", "", "add package=")
+   start = 1
+   dots = 0
+   i = 0
+   cyc load8(name + i) != 0:
+      c = load8(name + i)
+      letter = 0
+      if ((c | 32) >= 97 and (c | 32) <= 122) or c == 95:
+         letter = 1
+      if start == 1:
+         if letter == 0:
+            x_fail("not a package name: ", name, "use a name like org.example.app")
+         start = 0
+      else:
+         if c == 46:
+            start = 1
+            dots = dots + 1
+         else:
+            if letter == 0 and x_digit(c) == 0:
+               x_fail("not a package name: ", name, "use a name like org.example.app")
+      i = i + 1
+   if start == 1 or dots == 0 or i > 127:
+      x_fail("not a package name: ", name, "use a name like org.example.app")
+   return name
+
+fun res_path(dir, name):
+   out = x_alloc(4096)
+   n = x_len(dir)
+   if n > 3800:
+      x_fail("output path too long", "", "use a shorter path")
+   k = 0
+   cyc k < n:
+      store8(out + k, load8(dir + k))
+      k = k + 1
+   store8(out + n, 47)
+   k = 0
+   cyc load8(name + k) != 0:
+      store8(out + n + 1 + k, load8(name + k))
+      k = k + 1
+   store8(out + n + 1 + k, 0)
+   return out
+
+# --res OUTDIR: everything is built before anything is written
+fun res_compile(dir, table, manifest, args, first, argc):
+   st = x_state(manifest, table)
+   store64(st + 176, x_alloc(655360))
+   store64(st + 208, x_alloc(8192))
+   store64(st + 200, 1)
+   manifest_src = load64(st)
+   manifest_len = load64(st + 8)
+   i = first
+   cyc i < argc:
+      res_values(st, load64(args + i * 8))
+      i = i + 1
+   res_sort(st)
+   res_eval(st)
+   store64(st + 112, manifest)
+   store64(st, manifest_src)
+   store64(st + 8, manifest_len)
+   store64(st + 136, 0)
+   store64(st + 144, 1)
+   x_manifest(st)
+   store64(st + 192, res_package(st))
+   binary = load64(st + 80)
+   binary_len = load64(st + 88)
+   store64(st + 80, x_alloc(2097152))
+   res_table(st)
+   java = res_buffer()
+   txt = res_buffer()
+   res_symbols(st, java, txt)
+   syscall(34, 0 - 100, dir, 493)
+   x_save(res_path(dir, "AndroidManifest.xml"), binary, binary_len)
+   x_save(res_path(dir, "resources.arsc"), load64(st + 80), load64(st + 88))
+   x_save(res_path(dir, "R.java"), load64(java), load64(java + 8))
+   x_save(res_path(dir, "R.txt"), load64(txt), load64(txt + 8))
    return 0
 
 fun aapt_cli():
@@ -1513,19 +2436,34 @@ fun aapt_cli():
       else:
          total = total + n
    syscall(57, fd)
-   args = x_alloc(4096)
+   if total >= 65535:
+      x_err("proar_aapt halt! command line too long\n")
+      return 2
+   args = x_alloc(65536)
    argc = 0
    i = 0
    cyc i < total:
-      if argc < 8:
+      if argc < 8000:
          store64(args + argc * 8, cmd + i)
          argc = argc + 1
       cyc i < total and load8(cmd + i) != 0:
          i = i + 1
       i = i + 1
+   if argc >= 5 and x_eq(load64(args + 8), "--res") == 1:
+      first = 3
+      table = 0
+      if x_eq(load64(args + 24), "--table") == 1 and argc >= 7:
+         table = load64(args + 32)
+         first = 5
+      else:
+         table = x_default_table(x_alloc(4096))
+      if argc - first >= 2:
+         res_compile(load64(args + 16), table, load64(args + first * 8), args, first + 1, argc)
+         return 0
    if argc != 3 and argc != 4:
       main()
       x_err("usage: proar_aapt IN.xml OUT.xml [android_public.tbl]\n")
+      x_err("       proar_aapt --res OUTDIR [--table android_public.tbl] AndroidManifest.xml values.xml...\n")
       return 2
    if argc == 4:
       table = load64(args + 24)

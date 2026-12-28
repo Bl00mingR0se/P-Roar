@@ -65,6 +65,7 @@ jobs:
           chmod +x out/proar_aapt-arm64
           python3 tests/check_precedence.py tools/proar_aapt.inq
           python3 tests/aapt/check_aapt.py out/proar_aapt-arm64
+          python3 tests/aapt/check_res.py out/proar_aapt-arm64
 
       - name: Set up Java 21
         uses: actions/setup-java@v4
