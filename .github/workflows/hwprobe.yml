@@ -67,6 +67,8 @@ jobs:
           EOF
           "$INQ" --emit-arm64 "${probe}" "${bin}"
           chmod +x "${bin}"
+          readelf -l -d "${bin}" | grep -E "interpreter|NEEDED" || true
+          ldd "${bin}" || true
           "${bin}"
           echo "live_linux_arm64: OK"
 
@@ -136,7 +138,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Requires macOS ARM64 toolchain binaries published to the release
           gh release download v2.0.0-preview -R Bl00mingR0se/Inquisition-language -p 'inq-mac-arm64-*' || {
             echo "BLOCKED: no inq-mac-arm64-* binaries published in v2.0.0-preview yet"
             exit 1
@@ -166,19 +167,18 @@ jobs:
       - name: Checkout T2
         uses: actions/checkout@v4
 
-      - name: Run live Windows x86-64 CPU probe
+      - name: Run live Windows x86_64 CPU probe
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Requires Windows PE64 toolchain binaries published to the release
-          gh release download v2.0.0-preview -R Bl00mingR0se/Inquisition-language -p 'inq-win64-*' || {
-            echo "BLOCKED: no inq-win64-* binaries published in v2.0.0-preview yet"
+          gh release download v2.0.0-preview -R Bl00mingR0se/Inquisition-language -p 'inq-win-x86_64-*' || {
+            echo "BLOCKED: no inq-win-x86_64-* binaries published in v2.0.0-preview yet"
             exit 1
           }
-          probe="$RUNNER_TEMP/live_windows.inq"
-          bin="$RUNNER_TEMP/live_windows.exe"
+          probe="live_windows.inq"
+          bin="live_windows.exe"
           cat hwprobe/common/hwprofile.inq \
               hwprobe/common/hwclassify.inq \
               hwprobe/backends/windows.inq > "${probe}"
@@ -191,5 +191,6 @@ jobs:
              return 1
           return 0
           EOF
-          ./inq-win64-driver.exe "${probe}" "${bin}"
-          "${bin}"
+          ./inq-win-x86_64-driver.exe "${probe}" "${bin}"
+          "./${bin}"
+          echo "live_windows_x86_64: OK"
