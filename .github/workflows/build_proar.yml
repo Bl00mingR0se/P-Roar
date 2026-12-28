@@ -652,6 +652,7 @@ jobs:
           while read -r _ path sum; do
             version=$(basename "$path" .jar)
             version=${version#kotlin-stdlib-}
+            echo "checking version $version, jar $path, sha256 $sum"
             # Maven Central has no .jar.sha256 here; the publisher's .module file lists the jar's SHA-256
             published=$(curl -fsSL "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/$version/kotlin-stdlib-$version.module" | python3 -I -c 'import json,sys; w="kotlin-stdlib-"+sys.argv[1]+".jar"; h={f["sha256"] for v in json.load(sys.stdin)["variants"] for f in v.get("files",[]) if f["url"]==w}; assert len(h)==1; print(h.pop())' "$version")
             test "$published" = "$sum"
