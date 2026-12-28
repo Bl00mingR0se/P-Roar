@@ -592,6 +592,16 @@ fun named_value(st, name):
       return unknown(st)
    return v
 
+# 1 for a build.gradle, 0 for a Kotlin script
+fun groovy_file(st):
+   name = load64(st + 40)
+   if name == 0:
+      return 0
+   n = slen(name)
+   if n < 7:
+      return 0
+   return same(name + n - 7, ".gradle") != 0
+
 # the text of a string token with its ${...} and $name filled in
 fun filled(st, t):
    text = load64(t + 8)
@@ -635,10 +645,21 @@ fun filled(st, t):
                j = i + 1
                cyc is_word(load8(text + j)) != 0:
                   j = j + 1
+               # Groovy takes "$a.b.c" as a property path; Kotlin stops at "$a"
+               dotted_path = 0
+               if (j > i + 1) & (groovy_file(st) == 1):
+                  cyc (load8(text + j) == 46) and (is_word(load8(text + j + 1)) != 0):
+                     dotted_path = 1
+                     j = j + 2
+                     cyc is_word(load8(text + j)) != 0:
+                        j = j + 1
                if j == i + 1:
                   part = value(st, 1, "$")
                else:
-                  part = named_value(st, dup_n(st, text + i + 1, j - i - 1))
+                  if dotted_path == 1:
+                     part = eval_string(st, dup_n(st, text + i + 1, j - i - 1))
+                  else:
+                     part = named_value(st, dup_n(st, text + i + 1, j - i - 1))
                i = j
             if load64(part) == 0:
                return unknown(st)
