@@ -653,10 +653,23 @@ jobs:
             version=$(basename "$path" .jar)
             version=${version#kotlin-stdlib-}
             echo "checking version $version, jar $path, sha256 $sum"
-            # Maven Central has no .jar.sha256 here; the publisher's .module file lists the jar's SHA-256
-            published=$(curl -fsSL "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/$version/kotlin-stdlib-$version.module" | python3 -I -c 'import json,sys; w="kotlin-stdlib-"+sys.argv[1]+".jar"; h={f["sha256"] for v in json.load(sys.stdin)["variants"] for f in v.get("files",[]) if f["url"]==w}; assert len(h)==1; print(h.pop())' "$version")
-            test "$published" = "$sum"
-            echo "kotlin-stdlib $version matches the published SHA-256"
+            base="https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/$version/kotlin-stdlib-$version"
+            # the file on disk must be the one Gradle's export names
+            test "$(sha256sum "$path" | cut -d' ' -f1)" = "$sum"
+            # every version publishes .jar.sha1; no .jar.sha256 exists
+            published=$(curl -fsSL "$base.jar.sha1" | cut -d' ' -f1)
+            test "$published" = "$(sha1sum "$path" | cut -d' ' -f1)"
+            echo "kotlin-stdlib $version matches the published SHA-1"
+            # newer versions also list a SHA-256 in the .module file; 1.7.10 has none
+            code=$(curl -sSL -o stdlib.module -w '%{http_code}' "$base.module")
+            if [ "$code" = 200 ]; then
+              published=$(python3 -I -c 'import json,sys; w="kotlin-stdlib-"+sys.argv[1]+".jar"; h={f["sha256"] for v in json.load(open("stdlib.module"))["variants"] for f in v.get("files",[]) if f["url"]==w}; assert len(h)==1; print(h.pop())' "$version")
+              test "$published" = "$sum"
+              echo "kotlin-stdlib $version matches the published SHA-256"
+            else
+              test "$code" = 404
+              echo "kotlin-stdlib $version publishes no .module, so SHA-1 is its strongest published checksum"
+            fi
           done < stdlib.txt
 
       - uses: actions/upload-artifact@v4
