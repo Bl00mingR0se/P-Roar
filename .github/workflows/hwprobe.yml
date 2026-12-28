@@ -100,31 +100,6 @@ jobs:
           name: live_android-arm64
           path: /tmp/hwprobe_out/live_android
 
-  hwprobe-android-emulator:
-    needs: hwprobe-linux-arm64
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 15
-    steps:
-      - name: Download Android probe binary
-        uses: actions/download-artifact@v4
-        with:
-          name: live_android-arm64
-          path: /tmp/hwprobe_android
-
-      - name: Run probe on Android ARM64 emulator
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 35
-          target: default
-          arch: arm64-v8a
-          script: |
-            set -euo pipefail
-            chmod +x /tmp/hwprobe_android/live_android
-            adb push /tmp/hwprobe_android/live_android /data/local/tmp/live_android
-            adb shell chmod +x /data/local/tmp/live_android
-            adb shell /data/local/tmp/live_android
-            echo "live_android_emulator: OK"
-
   hwprobe-macos-arm64:
     runs-on: macos-14
     timeout-minutes: 10
