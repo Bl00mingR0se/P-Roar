@@ -34,7 +34,7 @@ jobs:
               (cd seed && ./inq_driver --emit-arm64 "$root/inql/selfhost/$m.inq" "$t/$m")
               chmod +x "$t/$m"
             done
-            printf '#!/bin/sh\nset -e\nS="$(realpath "$1")"; O="$(pwd)/$2"\ncd %s && ./inq_driver --emit-arm64 "$S" "$O"\nchmod +x "$O"\n' "$t" > "$t/inqc.sh"
+            printf '#!/bin/sh\nset -e\nS="$(realpath "$1")"; O="$(realpath -m "$2")"\ncd %s && ./inq_driver --emit-arm64 "$S" "$O"\nchmod +x "$O"\n' "$t" > "$t/inqc.sh"
             chmod +x "$t/inqc.sh"
             "$t/inqc.sh" tools/proar_cpp2inq.inq "$t/cpp2inq"
             python3 tests/cpp/bench_cpp.py "$t/cpp2inq" "$t/inqc.sh" --runs 7 --md "$t/bench.md"
