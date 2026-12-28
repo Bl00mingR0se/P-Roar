@@ -1,0 +1,90 @@
+# backends/macos.inq
+# Phoenix macOS ARM64 (Apple Silicon) Hardware Discovery Backend
+
+extern "libSystem.B.dylib" fun sysctlbyname(name: int, oldp: int, oldlenp: int, newp: int, newlen: int) -> i32
+
+struct SysctlIntBox:
+   val: i32
+   pad: i32
+   size: int
+
+fun platform_macos:
+   return 3
+
+fun arch_arm64:
+   return 1
+
+fun feature_fp:
+   return 1
+
+fun feature_neon:
+   return 2
+
+fun feature_aes:
+   return 8
+
+fun feature_sha1:
+   return 16
+
+fun feature_sha2:
+   return 32
+
+fun feature_crc32:
+   return 64
+
+fun feature_atomics:
+   return 128
+
+fun read_sysctl_i32(name: int, box: SysctlIntBox) -> int:
+   box.val = 0
+   box.size = 4
+   rc = int(sysctlbyname(name, box, box + 8, 0, 0))
+   if rc != 0:
+      return -1
+   return int(box.val)
+
+fun probe_macos_arm64(p: HardwareProfile) -> int:
+   p.platform = platform_macos()
+   p.architecture = arch_arm64()
+   p.logical_cpu_count = 0
+   p.online_cpu_count = 0
+   p.capacity_min = -1
+   p.capacity_max = -1
+   p.feature_bits = 0
+   p.profile_valid = 0
+
+   box: SysctlIntBox = arena_new(sizeof(SysctlIntBox))
+
+   logical = read_sysctl_i32("hw.logicalcpu", box)
+   online = read_sysctl_i32("hw.activecpu", box)
+   if logical > 0:
+      p.logical_cpu_count = logical
+   if online > 0:
+      p.online_cpu_count = online
+
+   # Apple Silicon reports P-cores as perflevel0 and E-cores as perflevel1
+   p_cores = read_sysctl_i32("hw.perflevel0.logicalcpu", box)
+   e_cores = read_sysctl_i32("hw.perflevel1.logicalcpu", box)
+   if p_cores > 0 and e_cores > 0:
+      p.capacity_min = 1
+      p.capacity_max = 2
+
+   if read_sysctl_i32("hw.optional.floatingpoint", box) == 1:
+      p.feature_bits = p.feature_bits | feature_fp()
+   if read_sysctl_i32("hw.optional.neon", box) == 1:
+      p.feature_bits = p.feature_bits | feature_neon()
+   if read_sysctl_i32("hw.optional.arm.FEAT_AES", box) == 1:
+      p.feature_bits = p.feature_bits | feature_aes()
+   if read_sysctl_i32("hw.optional.arm.FEAT_SHA1", box) == 1:
+      p.feature_bits = p.feature_bits | feature_sha1()
+   if read_sysctl_i32("hw.optional.arm.FEAT_SHA256", box) == 1:
+      p.feature_bits = p.feature_bits | feature_sha2()
+   if read_sysctl_i32("hw.optional.armv8_crc32", box) == 1:
+      p.feature_bits = p.feature_bits | feature_crc32()
+   if read_sysctl_i32("hw.optional.armv8_1_atomics", box) == 1:
+      p.feature_bits = p.feature_bits | feature_atomics()
+
+   if p.logical_cpu_count > 0 and p.online_cpu_count > 0 and p.online_cpu_count <= p.logical_cpu_count:
+      p.profile_valid = 1
+
+   return p.profile_valid
