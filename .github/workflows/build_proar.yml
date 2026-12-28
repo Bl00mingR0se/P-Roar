@@ -626,6 +626,14 @@ jobs:
           git config --global user.email ci@p-roar.invalid
           ./buildsystem/compile.sh --init -vlc4
 
+      # as the app's own build.yml does: its rebuilt libvlc, checked against the SHA-256 pinned
+      # in the script, goes where Gradle reads it first. A failed check stops the job here.
+      - name: Use EVLC's rebuilt libvlc
+        working-directory: evlc
+        run: |
+          set -euo pipefail
+          python3 -I .github/scripts/use-rebuilt-libvlc.py --report "$RUNNER_TEMP/libvlc-rebuilt.txt"
+
       - name: What Gradle itself reports, with the libraries it fetched
         working-directory: evlc
         run: |
