@@ -1,0 +1,1076 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
+# tools/proar_merge.inq - P-Roar AndroidManifest.xml Library Merger
+# Target: 64-bit ARM64 Linux (zero libc, zero GC).
+#
+# Usage:
+#   proar_merge --main app.xml [--lib lib1.xml ...] --out merged.xml
+#               [--app-id com.example.app] [--placeholder KEY=VAL ...]
+#
+# Implements core Android Manifest Merger rules:
+#   - ${applicationId} and custom ${KEY} placeholder substitution
+#   - Relative android:name (".Foo") expansion using source manifest package
+#   - <uses-sdk> minSdkVersion conflict check + tools:overrideLibrary
+#   - <uses-permission>, <uses-permission-sdk-23>, <uses-feature>, <uses-library> dedup
+#   - <application> attribute merging with conflict detection + tools:replace
+#   - Elements merge at every depth: by android:name, or by shape for intent filters
+#   - tools:node="remove" | "replace" | "merge" and tools:* attribute stripping
+#
+# Anything unsupported or conflicting halts with exit code 1 and no output file.
+# NOTE: In Inquisition, & and | evaluate BOTH sides; use nested ifs for guards.
+
+# ---- low-level helpers ----
+fun m_len(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
+
+fun m_eq(a, b):
+   i = 0
+   cyc 1 == 1:
+      ca = load8(a + i)
+      cb = load8(b + i)
+      if ca != cb:
+         return 0
+      if ca == 0:
+         return 1
+      i = i + 1
+   return 0
+
+fun m_prefix(s, pre):
+   i = 0
+   cyc 1 == 1:
+      cp = load8(pre + i)
+      if cp == 0:
+         return 1
+      if load8(s + i) != cp:
+         return 0
+      i = i + 1
+   return 0
+
+fun m_contains_tok(csv, tok):
+   if csv == 0:
+      return 0
+   tlen = m_len(tok)
+   i = 0
+   cyc load8(csv + i) != 0:
+      cyc load8(csv + i) == 32 or load8(csv + i) == 44:
+         i = i + 1
+      if load8(csv + i) == 0:
+         return 0
+      s = i
+      cyc load8(csv + i) != 0 and load8(csv + i) != 44 and load8(csv + i) != 32:
+         i = i + 1
+      if i - s == tlen:
+         ok = 1
+         j = 0
+         cyc j < tlen:
+            if load8(csv + s + j) != load8(tok + j):
+               ok = 0
+            j = j + 1
+         if ok == 1:
+            return 1
+   return 0
+
+fun m_copy(dst, src):
+   i = 0
+   cyc 1 == 1:
+      c = load8(src + i)
+      store8(dst + i, c)
+      if c == 0:
+         return i
+      i = i + 1
+   return 0
+
+fun m_alloc(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if p <= 0:
+      syscall(64, 2, "proar_merge halt! out of memory\n", 32)
+      syscall(94, 1)
+   return p
+
+fun m_err(s):
+   syscall(64, 2, s, m_len(s))
+   return 0
+
+fun m_err_num(v):
+   buf = m_alloc(64)
+   if v < 0:
+      m_err("-")
+      v = 0 - v
+   if v == 0:
+      m_err("0")
+      return 0
+   i = 0
+   cyc v > 0:
+      q = v / 10
+      store8(buf + i, 48 + (v - q * 10))
+      v = q
+      i = i + 1
+   cyc i > 0:
+      i = i - 1
+      syscall(64, 2, buf + i, 1)
+   return 0
+
+fun m_fail(msg, detail):
+   m_err("proar_merge halt! ")
+   m_err(msg)
+   if detail != 0:
+      if load8(detail) != 0:
+         m_err(": ")
+         m_err(detail)
+   m_err("\n")
+   syscall(94, 1)
+   return 0
+
+fun m_fail_line(path, line, msg, detail):
+   m_err("proar_merge halt! ")
+   if path != 0:
+      m_err(path)
+      m_err(":")
+      m_err_num(line)
+      m_err(": ")
+   m_err(msg)
+   if detail != 0:
+      if load8(detail) != 0:
+         m_err(": ")
+         m_err(detail)
+   m_err("\n")
+   syscall(94, 1)
+   return 0
+
+fun m_read(path, buf, cap):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      m_fail("cannot open manifest", path)
+   total = 0
+   done = 0
+   cyc done == 0:
+      if total >= cap:
+         syscall(57, fd)
+         m_fail("manifest too large", path)
+      n = syscall(63, fd, buf + total, cap - total)
+      if n < 0:
+         syscall(57, fd)
+         m_fail("read failed", path)
+      if n == 0:
+         done = 1
+      else:
+         total = total + n
+   syscall(57, fd)
+   store8(buf + total, 0)
+   return total
+
+fun m_save_atomic(path, buf, n):
+   tmp = m_alloc(4096)
+   plen = m_copy(tmp, path)
+   m_copy(tmp + plen, ".tmp")
+   fd = syscall(56, 0 - 100, tmp, 577, 420)
+   if fd < 0:
+      m_fail("cannot create output file", tmp)
+   off = 0
+   cyc off < n:
+      w = syscall(64, fd, buf + off, n - off)
+      if w <= 0:
+         syscall(57, fd)
+         m_fail("write failed", tmp)
+      off = off + w
+   syscall(57, fd)
+   if syscall(38, 0 - 100, tmp, 0 - 100, path) < 0:
+      m_fail("cannot rename output file", path)
+   return 0
+
+fun m_ws(c):
+   if c == 32 or c == 9 or c == 10 or c == 13:
+      return 1
+   return 0
+
+fun m_namec(c):
+   if c >= 97 and c <= 122:
+      return 1
+   if c >= 65 and c <= 90:
+      return 1
+   if c >= 48 and c <= 57:
+      return 1
+   if c == 95 or c == 45 or c == 46 or c == 58:
+      return 1
+   return 0
+
+fun m_parse_int(s):
+   if s == 0:
+      return 0
+   if load8(s) == 0:
+      return 0
+   v = 0
+   i = 0
+   cyc load8(s + i) != 0:
+      c = load8(s + i)
+      if c < 48 or c > 57:
+         return 0 - 1
+      v = v * 10 + (c - 48)
+      i = i + 1
+   return v
+
+# ---- state (256 bytes) ----
+# 0   heap
+# 8   heap_len
+# 16  heap_cap
+# 24  ph_keys (u64 array)
+# 32  ph_vals (u64 array)
+# 40  ph_n
+# 48  main_path
+# 56  out_path
+# 64  app_id
+# 72  lib_paths (u64 array)
+# 80  nlibs
+# 88  override_libs (csv string from main <uses-sdk tools:overrideLibrary="..."/>)
+
+# ---- DOM node (64 bytes) ----
+# 0   tag (cstr)
+# 8   attrs_ptr (attr array, 24 bytes each: 0 name, 8 val, 16 origin [0=main, >0=lib_idx])
+# 16  nattrs
+# 24  attrs_cap
+# 32  children_ptr (u64 node ptr array)
+# 40  nchildren
+# 48  children_cap
+# 56  pkg (source manifest package cstr)
+
+fun m_new_state():
+   st = m_alloc(256)
+   store64(st + 0, m_alloc(4194304))
+   store64(st + 8, 0)
+   store64(st + 16, 4194304)
+   store64(st + 24, m_alloc(8 * 128))
+   store64(st + 32, m_alloc(8 * 128))
+   store64(st + 40, 0)
+   store64(st + 72, m_alloc(8 * 128))
+   store64(st + 80, 0)
+   store64(st + 88, 0)
+   return st
+
+fun m_dup(st, s, slen):
+   hp = load64(st + 0)
+   hl = load64(st + 8)
+   cap = load64(st + 16)
+   if hl + slen + 1 > cap:
+      m_fail("string heap exhausted", 0)
+   dst = hp + hl
+   i = 0
+   cyc i < slen:
+      store8(dst + i, load8(s + i))
+      i = i + 1
+   store8(dst + slen, 0)
+   store64(st + 8, hl + slen + 1)
+   return dst
+
+fun m_dup_c(st, s):
+   return m_dup(st, s, m_len(s))
+
+fun m_new_node(tag, pkg):
+   nd = m_alloc(64)
+   store64(nd + 0, tag)
+   store64(nd + 8, m_alloc(24 * 64))
+   store64(nd + 16, 0)
+   store64(nd + 24, 64)
+   store64(nd + 32, m_alloc(8 * 4096))
+   store64(nd + 40, 0)
+   store64(nd + 48, 4096)
+   store64(nd + 56, pkg)
+   return nd
+
+fun m_node_get_attr(nd, name):
+   ap = load64(nd + 8)
+   n = load64(nd + 16)
+   i = 0
+   cyc i < n:
+      if m_eq(load64(ap + i * 24 + 0), name) == 1:
+         return load64(ap + i * 24 + 8)
+      i = i + 1
+   return 0
+
+fun m_node_get_attr_origin(nd, name):
+   ap = load64(nd + 8)
+   n = load64(nd + 16)
+   i = 0
+   cyc i < n:
+      if m_eq(load64(ap + i * 24 + 0), name) == 1:
+         return load64(ap + i * 24 + 16)
+      i = i + 1
+   return 0 - 1
+
+fun m_node_set_attr(nd, name, val, origin):
+   ap = load64(nd + 8)
+   n = load64(nd + 16)
+   i = 0
+   cyc i < n:
+      if m_eq(load64(ap + i * 24 + 0), name) == 1:
+         store64(ap + i * 24 + 8, val)
+         store64(ap + i * 24 + 16, origin)
+         return 0
+      i = i + 1
+   if n >= load64(nd + 24):
+      m_fail("too many attributes on element", load64(nd + 0))
+   store64(ap + n * 24 + 0, name)
+   store64(ap + n * 24 + 8, val)
+   store64(ap + n * 24 + 16, origin)
+   store64(nd + 16, n + 1)
+   return 0
+
+fun m_node_add_child(nd, ch):
+   cp = load64(nd + 32)
+   n = load64(nd + 40)
+   if n >= load64(nd + 48):
+      m_fail("too many children on element", load64(nd + 0))
+   store64(cp + n * 8, ch)
+   store64(nd + 40, n + 1)
+   return 0
+
+# ---- placeholder substitution: ${KEY} ----
+fun m_find_ph(st, key):
+   ks = load64(st + 24)
+   vs = load64(st + 32)
+   n = load64(st + 40)
+   i = 0
+   cyc i < n:
+      if m_eq(load64(ks + i * 8), key) == 1:
+         return load64(vs + i * 8)
+      i = i + 1
+   return 0
+
+fun m_subst_placeholders(st, path, line, s):
+   # fast check for "${"
+   has = 0
+   i = 0
+   cyc load8(s + i) != 0:
+      if load8(s + i) == 36:
+         if load8(s + i + 1) == 123:
+            has = 1
+      i = i + 1
+   if has == 0:
+      return s
+   need = 1
+   i = 0
+   cyc load8(s + i) != 0:
+      need = need + 1
+      if load8(s + i) == 36 and load8(s + i + 1) == 123:
+         j = i + 2
+         cyc load8(s + j) != 0 and load8(s + j) != 125:
+            j = j + 1
+         val = m_find_ph(st, m_dup(st, s + i + 2, j - (i + 2)))
+         if val != 0:
+            need = need + m_len(val)
+      i = i + 1
+   if need > 1000000:
+      m_fail_line(path, line, "value is too long after placeholders", 0)
+   tmp = m_alloc(need + 8)
+   o = 0
+   i = 0
+   cyc load8(s + i) != 0:
+      if load8(s + i) == 36:
+         if load8(s + i + 1) == 123:
+            j = i + 2
+            cyc load8(s + j) != 0 and load8(s + j) != 125:
+               j = j + 1
+            if load8(s + j) != 125:
+               m_fail_line(path, line, "unterminated placeholder", s)
+            key = m_dup(st, s + i + 2, j - (i + 2))
+            val = m_find_ph(st, key)
+            if val == 0:
+               m_fail_line(path, line, "unknown manifest placeholder", key)
+            o = o + m_copy(tmp + o, val)
+            i = j + 1
+         else:
+            store8(tmp + o, load8(s + i))
+            o = o + 1
+            i = i + 1
+      else:
+         store8(tmp + o, load8(s + i))
+         o = o + 1
+         i = i + 1
+   store8(tmp + o, 0)
+   return m_dup(st, tmp, o)
+
+# ---- normalize relative class name (".Foo" -> "<pkg>.Foo") ----
+fun m_is_component_tag(tag):
+   if m_eq(tag, "application") == 1:
+      return 1
+   if m_eq(tag, "activity") == 1:
+      return 1
+   if m_eq(tag, "activity-alias") == 1:
+      return 1
+   if m_eq(tag, "service") == 1:
+      return 1
+   if m_eq(tag, "receiver") == 1:
+      return 1
+   if m_eq(tag, "provider") == 1:
+      return 1
+   return 0
+
+fun m_expand_name(st, pkg, val):
+   if pkg == 0:
+      return val
+   if load8(pkg) == 0:
+      return val
+   if load8(val) == 0 or load8(val) == 64:
+      return val
+   if load8(val) != 46:
+      i = 0
+      cyc load8(val + i) != 0:
+         if load8(val + i) == 46:
+            return val
+         i = i + 1
+   if m_len(pkg) + m_len(val) > 4000:
+      m_fail("class name too long", val)
+   tmp = m_alloc(4096)
+   o = m_copy(tmp, pkg)
+   if load8(val) != 46:
+      o = o + m_copy(tmp + o, ".")
+   o = o + m_copy(tmp + o, val)
+   return m_dup(st, tmp, o)
+
+# ---- XML parser producing DOM root (<manifest>) ----
+fun m_parse_manifest(st, path, origin):
+   buf = m_alloc(1048576)
+   n = m_read(path, buf, 1048575)
+   stack = m_alloc(8 * 64)
+   sp = 0
+   root = 0
+   i = 0
+   line = 1
+   if n >= 3:
+      if load8(buf) == 239:
+         if load8(buf + 1) == 187 and load8(buf + 2) == 191:
+            i = 3
+   cyc i < n:
+      cyc i < n and m_ws(load8(buf + i)) == 1:
+         if load8(buf + i) == 10:
+            line = line + 1
+         i = i + 1
+      if i < n:
+         if load8(buf + i) != 60:
+            m_fail_line(path, line, "unexpected text in manifest", 0)
+         handled = 0
+         if m_prefix(buf + i, "<!--") == 1:
+            i = i + 4
+            closed = 0
+            cyc i < n and closed == 0:
+               if load8(buf + i) == 10:
+                  line = line + 1
+               if m_prefix(buf + i, "-->") == 1:
+                  i = i + 3
+                  closed = 1
+               else:
+                  i = i + 1
+            if closed == 0:
+               m_fail_line(path, line, "comment is never closed", 0)
+            handled = 1
+         if handled == 0:
+            if m_prefix(buf + i, "<?") == 1:
+               i = i + 2
+               closed = 0
+               cyc i < n and closed == 0:
+                  if load8(buf + i) == 10:
+                     line = line + 1
+                  if m_prefix(buf + i, "?>") == 1:
+                     i = i + 2
+                     closed = 1
+                  else:
+                     i = i + 1
+               if closed == 0:
+                  m_fail_line(path, line, "<? is never closed", 0)
+               handled = 1
+         if handled == 0:
+            if load8(buf + i + 1) == 47:
+               i = i + 2
+               ts = i
+               cyc i < n and m_namec(load8(buf + i)) == 1:
+                  i = i + 1
+               tname = m_dup(st, buf + ts, i - ts)
+               cyc i < n and m_ws(load8(buf + i)) == 1:
+                  if load8(buf + i) == 10:
+                     line = line + 1
+                  i = i + 1
+               if i >= n or load8(buf + i) != 62:
+                  m_fail_line(path, line, "malformed closing tag", tname)
+               i = i + 1
+               if sp <= 0:
+                  m_fail_line(path, line, "unexpected closing tag", tname)
+               sp = sp - 1
+               top = load64(stack + sp * 8)
+               if m_eq(load64(top + 0), tname) == 0:
+                  m_fail_line(path, line, "mismatched closing tag", tname)
+               handled = 1
+         if handled == 0:
+            i = i + 1
+            ts = i
+            cyc i < n and m_namec(load8(buf + i)) == 1:
+               i = i + 1
+            tag = m_dup(st, buf + ts, i - ts)
+            if i == ts:
+               m_fail_line(path, line, "DOCTYPE, CDATA and stray < are not supported", 0)
+            nd = m_new_node(tag, 0)
+            self_close = 0
+            adone = 0
+            cyc adone == 0:
+               cyc i < n and m_ws(load8(buf + i)) == 1:
+                  if load8(buf + i) == 10:
+                     line = line + 1
+                  i = i + 1
+               if i >= n:
+                  m_fail_line(path, line, "unclosed tag", tag)
+               ch = load8(buf + i)
+               if ch == 62:
+                  i = i + 1
+                  adone = 1
+               else:
+                  if ch == 47:
+                     if load8(buf + i + 1) != 62:
+                        m_fail_line(path, line, "expected />", tag)
+                     i = i + 2
+                     self_close = 1
+                     adone = 1
+                  else:
+                     ks = i
+                     cyc i < n and m_namec(load8(buf + i)) == 1:
+                        i = i + 1
+                     kstr = m_dup(st, buf + ks, i - ks)
+                     if i == ks:
+                        m_fail_line(path, line, "expected an attribute name", tag)
+                     cyc i < n and m_ws(load8(buf + i)) == 1:
+                        if load8(buf + i) == 10:
+                           line = line + 1
+                        i = i + 1
+                     if i >= n or load8(buf + i) != 61:
+                        m_fail_line(path, line, "expected = after attribute", kstr)
+                     i = i + 1
+                     cyc i < n and m_ws(load8(buf + i)) == 1:
+                        if load8(buf + i) == 10:
+                           line = line + 1
+                        i = i + 1
+                     q = load8(buf + i)
+                     if q != 34 and q != 39:
+                        m_fail_line(path, line, "expected quoted attribute", kstr)
+                     i = i + 1
+                     vs = i
+                     cyc i < n and load8(buf + i) != q:
+                        if load8(buf + i) == 10:
+                           line = line + 1
+                        i = i + 1
+                     if i >= n:
+                        m_fail_line(path, line, "unterminated quote", kstr)
+                     vstr = m_dup(st, buf + vs, i - vs)
+                     i = i + 1
+                     if m_node_get_attr(nd, kstr) != 0:
+                        m_fail_line(path, line, "attribute given twice", kstr)
+                     m_node_set_attr(nd, kstr, vstr, origin)
+            if sp == 0:
+               if root != 0:
+                  m_fail_line(path, line, "content after the root element", tag)
+               if m_eq(tag, "manifest") == 0:
+                  m_fail_line(path, line, "root element is not <manifest>", tag)
+               root = nd
+            else:
+               parent = load64(stack + (sp - 1) * 8)
+               m_node_add_child(parent, nd)
+            if self_close == 0:
+               if sp >= 60:
+                  m_fail_line(path, line, "elements nest too deeply", tag)
+               store64(stack + sp * 8, nd)
+               sp = sp + 1
+   if root == 0:
+      m_fail_line(path, line, "empty manifest", 0)
+   if sp != 0:
+      m_fail_line(path, line, "unclosed XML element", 0)
+   return root
+
+# only the markers this merger really applies
+fun m_check_tools(name, val):
+   if m_eq(name, "tools:node") == 1:
+      if m_eq(val, "remove") == 0 and m_eq(val, "replace") == 0 and m_eq(val, "merge") == 0:
+         m_fail("this tools:node value is not supported yet", val)
+   if m_eq(name, "tools:remove") == 1 or m_eq(name, "tools:selector") == 1 or m_eq(name, "tools:strict") == 1:
+      m_fail("this tools: marker is not supported yet", name)
+   return 0
+
+# ---- normalize names & placeholders recursively ----
+fun m_normalize_node(st, path, nd, pkg):
+   store64(nd + 56, pkg)
+   tag = load64(nd + 0)
+   ap = load64(nd + 8)
+   na = load64(nd + 16)
+   i = 0
+   cyc i < na:
+      aname = load64(ap + i * 24 + 0)
+      aval = load64(ap + i * 24 + 8)
+      aval = m_subst_placeholders(st, path, 0, aval)
+      if m_is_component_tag(tag) == 1:
+         classy = m_eq(aname, "android:name") | m_eq(aname, "android:targetActivity") | m_eq(aname, "android:parentActivityName")
+         classy = classy | m_eq(aname, "android:backupAgent") | m_eq(aname, "android:manageSpaceActivity")
+         if classy == 1:
+            aval = m_expand_name(st, pkg, aval)
+      if m_prefix(aname, "tools:") == 1:
+         m_check_tools(aname, aval)
+      store64(ap + i * 24 + 8, aval)
+      i = i + 1
+   cp = load64(nd + 32)
+   nc = load64(nd + 40)
+   i = 0
+   cyc i < nc:
+      m_normalize_node(st, path, load64(cp + i * 8), pkg)
+      i = i + 1
+   return 0
+
+# ---- which child of dst is the same element as src ----
+fun m_first_child(parent, tag):
+   cp = load64(parent + 32)
+   i = 0
+   cyc i < load64(parent + 40):
+      ch = load64(cp + i * 8)
+      if m_eq(load64(ch + 0), tag) == 1:
+         return ch
+      i = i + 1
+   return 0
+
+# 1 when every attribute of a (tools: aside) is on b with the same value
+fun m_attrs_within(a, b):
+   ap = load64(a + 8)
+   i = 0
+   cyc i < load64(a + 16):
+      name = load64(ap + i * 24)
+      if m_prefix(name, "tools:") == 0:
+         v = m_node_get_attr(b, name)
+         if v == 0:
+            return 0
+         if m_eq(v, load64(ap + i * 24 + 8)) == 0:
+            return 0
+      i = i + 1
+   return 1
+
+fun m_children_within(a, b):
+   cp = load64(a + 32)
+   i = 0
+   cyc i < load64(a + 40):
+      x = load64(cp + i * 8)
+      found = 0
+      bp = load64(b + 32)
+      k = 0
+      cyc k < load64(b + 40) and found == 0:
+         found = m_same_shape(x, load64(bp + k * 8))
+         k = k + 1
+      if found == 0:
+         return 0
+      i = i + 1
+   return 1
+
+fun m_same_shape(a, b):
+   if m_eq(load64(a + 0), load64(b + 0)) == 0:
+      return 0
+   if m_attrs_within(a, b) == 0 or m_attrs_within(b, a) == 0:
+      return 0
+   if m_children_within(a, b) == 0:
+      return 0
+   return m_children_within(b, a)
+
+# the attribute that names an element of this tag, 0 when none does
+fun m_key(node):
+   if m_node_get_attr(node, "android:name") != 0:
+      return "android:name"
+   tag = load64(node + 0)
+   if m_eq(tag, "uses-feature") == 1:
+      return "android:glEsVersion"
+   if m_eq(tag, "provider") == 1:
+      return "android:authorities"
+   return 0
+
+fun m_singleton(tag):
+   if m_eq(tag, "application") == 1 or m_eq(tag, "queries") == 1:
+      return 1
+   if m_eq(tag, "uses-sdk") == 1 or m_eq(tag, "supports-screens") == 1:
+      return 1
+   return 0
+
+fun m_find_match(dst, src):
+   tag = load64(src + 0)
+   if m_singleton(tag) == 1:
+      return m_first_child(dst, tag)
+   key = m_key(src)
+   structural = 0
+   if m_eq(tag, "intent-filter") == 1 or m_eq(tag, "intent") == 1 or m_eq(tag, "data") == 1:
+      structural = 1
+   if key == 0:
+      structural = 1
+   cp = load64(dst + 32)
+   i = 0
+   cyc i < load64(dst + 40):
+      ch = load64(cp + i * 8)
+      if m_eq(load64(ch + 0), tag) == 1:
+         if structural == 1:
+            if m_same_shape(src, ch) == 1:
+               return ch
+         else:
+            v = m_node_get_attr(ch, key)
+            w = m_node_get_attr(src, key)
+            if v != 0 and w != 0:
+               if m_eq(v, w) == 1:
+                  return ch
+      i = i + 1
+   return 0
+
+# ---- remove child pointer by index ----
+fun m_remove_child_at(parent, idx):
+   cp = load64(parent + 32)
+   nc = load64(parent + 40)
+   i = idx
+   cyc i + 1 < nc:
+      store64(cp + i * 8, load64(cp + (i + 1) * 8))
+      i = i + 1
+   store64(parent + 40, nc - 1)
+   return 0
+
+# ---- merge attributes of src into dst (dst wins if main or tools:replace) ----
+fun m_merge_attrs(dst, src):
+   trep = m_node_get_attr(dst, "tools:replace")
+   ap = load64(src + 8)
+   na = load64(src + 16)
+   i = 0
+   cyc i < na:
+      aname = load64(ap + i * 24 + 0)
+      aval = load64(ap + i * 24 + 8)
+      aorg = load64(ap + i * 24 + 16)
+      do_skip = 0
+      if m_prefix(aname, "tools:") == 1:
+         do_skip = 1
+      if m_prefix(aname, "xmlns:") == 1:
+         do_skip = 1
+      if do_skip == 0:
+         cur = m_node_get_attr(dst, aname)
+         if cur == 0:
+            m_node_set_attr(dst, aname, aval, aorg)
+         else:
+            if m_eq(cur, aval) == 0:
+               keep = 0
+               if trep != 0:
+                  keep = m_contains_tok(trep, aname)
+               if keep == 0:
+                  if m_node_get_attr_origin(dst, aname) == 0:
+                     m_fail("conflicting attribute without tools:replace", aname)
+                  else:
+                     m_fail("conflicting attribute between libraries", aname)
+      i = i + 1
+   return 0
+
+# ---- merge the children of src into dst, at every depth ----
+# required="true" (the default) in any manifest wins for features and libraries
+fun m_merge_required(dst, src):
+   tag = load64(dst + 0)
+   if m_eq(tag, "uses-feature") == 0 and m_eq(tag, "uses-library") == 0:
+      return 0
+   trep = m_node_get_attr(dst, "tools:replace")
+   if trep != 0:
+      if m_contains_tok(trep, "android:required") == 1:
+         return 0
+   a = m_node_get_attr(dst, "android:required")
+   b = m_node_get_attr(src, "android:required")
+   yes = 0
+   if a == 0 or b == 0:
+      yes = 1
+   if a != 0:
+      yes = yes | m_eq(a, "true")
+   if b != 0:
+      yes = yes | m_eq(b, "true")
+   if yes == 1:
+      if a != 0:
+         m_node_set_attr(dst, "android:required", "true", 0)
+      if b != 0:
+         m_node_set_attr(src, "android:required", "true", 0)
+   else:
+      if a != 0 and b == 0:
+         m_node_set_attr(src, "android:required", a, 0)
+   return 0
+
+fun m_remove_marked(dst, src):
+   key = m_key(src)
+   if key == 0:
+      m_fail("tools:node=remove needs an android:name", load64(src + 0))
+   found = m_find_match(dst, src)
+   cp = load64(dst + 32)
+   i = 0
+   cyc i < load64(dst + 40):
+      if load64(cp + i * 8) == found:
+         m_remove_child_at(dst, i)
+      else:
+         i = i + 1
+   return 0
+
+fun m_merge_element(dst, src):
+   m_merge_attrs(dst, src)
+   cp = load64(src + 32)
+   i = 0
+   cyc i < load64(src + 40):
+      m_merge_child(dst, load64(cp + i * 8))
+      i = i + 1
+   return 0
+
+fun m_merge_child(dst, ch):
+   mine = m_node_get_attr(ch, "tools:node")
+   if mine != 0:
+      if m_eq(mine, "remove") == 1:
+         m_remove_marked(dst, ch)
+         return 0
+   existing = m_find_match(dst, ch)
+   if existing == 0:
+      m_node_add_child(dst, ch)
+      return 0
+   marker = m_node_get_attr(existing, "tools:node")
+   if marker != 0:
+      if m_eq(marker, "remove") == 1 or m_eq(marker, "replace") == 1:
+         return 0
+   m_merge_required(existing, ch)
+   m_merge_element(existing, ch)
+   return 0
+
+# ---- merge a library manifest into main manifest ----
+fun m_merge_lib(st, main_root, lib_root):
+   lib_pkg = m_node_get_attr(lib_root, "package")
+   # Check <uses-sdk> minSdkVersion
+   m_sdk = m_first_child(main_root, "uses-sdk")
+   l_sdk = m_first_child(lib_root, "uses-sdk")
+   if l_sdk != 0:
+      l_min_s = m_node_get_attr(l_sdk, "android:minSdkVersion")
+      if l_min_s != 0:
+         l_min = m_parse_int(l_min_s)
+         m_min = 0
+         if m_sdk != 0:
+            m_min_s = m_node_get_attr(m_sdk, "android:minSdkVersion")
+            if m_min_s != 0:
+               m_min = m_parse_int(m_min_s)
+         if m_min < l_min:
+            ov = load64(st + 88)
+            allowed = 0
+            if ov != 0 and lib_pkg != 0:
+               if m_contains_tok(ov, lib_pkg) == 1:
+                  allowed = 1
+            if allowed == 0:
+               m_fail("library requires higher minSdkVersion", lib_pkg)
+   # namespaces the library's elements may use
+   ap = load64(lib_root + 8)
+   i = 0
+   cyc i < load64(lib_root + 16):
+      name = load64(ap + i * 24)
+      if m_prefix(name, "xmlns:") == 1 and m_eq(name, "xmlns:tools") == 0:
+         if m_node_get_attr(main_root, name) == 0:
+            m_node_set_attr(main_root, name, load64(ap + i * 24 + 8), 1)
+      i = i + 1
+   cp = load64(lib_root + 32)
+   i = 0
+   cyc i < load64(lib_root + 40):
+      ch = load64(cp + i * 8)
+      if m_eq(load64(ch + 0), "uses-sdk") == 0:
+         m_merge_child(main_root, ch)
+      i = i + 1
+   return 0
+
+# ---- prune nodes marked tools:node="remove" ----
+fun m_prune_removed(nd):
+   cp = load64(nd + 32)
+   i = 0
+   cyc i < load64(nd + 40):
+      ch = load64(cp + i * 8)
+      tnode = m_node_get_attr(ch, "tools:node")
+      removed = 0
+      if tnode != 0:
+         if m_eq(tnode, "remove") == 1:
+            m_remove_child_at(nd, i)
+            removed = 1
+      if removed == 0:
+         m_prune_removed(ch)
+         i = i + 1
+   return 0
+
+# ---- XML serializer (strips tools:* and xmlns:tools) ----
+fun m_append(buf, pos, s):
+   i = 0
+   cyc load8(s + i) != 0:
+      if pos + i >= 2097000:
+         m_fail("merged manifest is too large", 0)
+      store8(buf + pos + i, load8(s + i))
+      i = i + 1
+   return pos + i
+
+fun m_append_value(buf, pos, s):
+   i = 0
+   cyc load8(s + i) != 0:
+      if load8(s + i) == 34:
+         pos = m_append(buf, pos, "&quot;")
+      else:
+         if pos >= 2097000:
+            m_fail("merged manifest is too large", 0)
+         store8(buf + pos, load8(s + i))
+         pos = pos + 1
+      i = i + 1
+   return pos
+
+fun m_emit_node(buf, pos, nd, depth):
+   i = 0
+   cyc i < depth:
+      pos = m_append(buf, pos, "    ")
+      i = i + 1
+   pos = m_append(buf, pos, "<")
+   tag = load64(nd + 0)
+   pos = m_append(buf, pos, tag)
+   ap = load64(nd + 8)
+   na = load64(nd + 16)
+   i = 0
+   cyc i < na:
+      aname = load64(ap + i * 24 + 0)
+      aval = load64(ap + i * 24 + 8)
+      drop = 0
+      if m_prefix(aname, "tools:") == 1:
+         drop = 1
+      if m_eq(aname, "xmlns:tools") == 1:
+         drop = 1
+      if drop == 0:
+         pos = m_append(buf, pos, " ")
+         pos = m_append(buf, pos, aname)
+         pos = m_append(buf, pos, "=\"")
+         pos = m_append_value(buf, pos, aval)
+         pos = m_append(buf, pos, "\"")
+      i = i + 1
+   nc = load64(nd + 40)
+   if nc == 0:
+      pos = m_append(buf, pos, " />\n")
+      return pos
+   pos = m_append(buf, pos, ">\n")
+   cp = load64(nd + 32)
+   i = 0
+   cyc i < nc:
+      pos = m_emit_node(buf, pos, load64(cp + i * 8), depth + 1)
+      i = i + 1
+   i = 0
+   cyc i < depth:
+      pos = m_append(buf, pos, "    ")
+      i = i + 1
+   pos = m_append(buf, pos, "</")
+   pos = m_append(buf, pos, tag)
+   pos = m_append(buf, pos, ">\n")
+   return pos
+
+# ---- CLI ----
+fun m_cli():
+   cmd = m_alloc(65536)
+   fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
+   if fd < 0:
+      m_fail("cannot read cmdline", 0)
+   total = 0
+   done = 0
+   cyc done == 0:
+      n = syscall(63, fd, cmd + total, 65535 - total)
+      if n <= 0:
+         done = 1
+      else:
+         total = total + n
+   syscall(57, fd)
+   args = m_alloc(8 * 256)
+   argc = 0
+   i = 0
+   cyc i < total:
+      if argc < 256:
+         store64(args + argc * 8, cmd + i)
+         argc = argc + 1
+      cyc i < total and load8(cmd + i) != 0:
+         i = i + 1
+      i = i + 1
+   st = m_new_state()
+   libs = load64(st + 72)
+   i = 1
+   cyc i < argc:
+      a = load64(args + i * 8)
+      matched = 0
+      if m_eq(a, "--main") == 1:
+         if i + 1 >= argc:
+            m_fail("missing value for --main", 0)
+         store64(st + 48, load64(args + (i + 1) * 8))
+         i = i + 2
+         matched = 1
+      if matched == 0:
+         if m_eq(a, "--lib") == 1:
+            if i + 1 >= argc:
+               m_fail("missing value for --lib", 0)
+            nl = load64(st + 80)
+            store64(libs + nl * 8, load64(args + (i + 1) * 8))
+            store64(st + 80, nl + 1)
+            i = i + 2
+            matched = 1
+      if matched == 0:
+         if m_eq(a, "--out") == 1:
+            if i + 1 >= argc:
+               m_fail("missing value for --out", 0)
+            store64(st + 56, load64(args + (i + 1) * 8))
+            i = i + 2
+            matched = 1
+      if matched == 0:
+         if m_eq(a, "--app-id") == 1:
+            if i + 1 >= argc:
+               m_fail("missing value for --app-id", 0)
+            store64(st + 64, load64(args + (i + 1) * 8))
+            i = i + 2
+            matched = 1
+      if matched == 0:
+         if m_eq(a, "--placeholder") == 1:
+            if i + 1 >= argc:
+               m_fail("missing value for --placeholder", 0)
+            kv = load64(args + (i + 1) * 8)
+            eq = 0
+            cyc load8(kv + eq) != 0 and load8(kv + eq) != 61:
+               eq = eq + 1
+            if load8(kv + eq) != 61:
+               m_fail("placeholder must be KEY=VAL", kv)
+            pn = load64(st + 40)
+            store64(load64(st + 24) + pn * 8, m_dup(st, kv, eq))
+            store64(load64(st + 32) + pn * 8, kv + eq + 1)
+            store64(st + 40, pn + 1)
+            i = i + 2
+            matched = 1
+      if matched == 0:
+         m_fail("unknown argument", a)
+   main_path = load64(st + 48)
+   out_path = load64(st + 56)
+   if main_path == 0:
+      m_fail("missing required --main", 0)
+   if out_path == 0:
+      m_fail("missing required --out", 0)
+   main_root = m_parse_manifest(st, main_path, 0)
+   main_pkg = m_node_get_attr(main_root, "package")
+   app_id = load64(st + 64)
+   if app_id == 0:
+      app_id = main_pkg
+   if app_id != 0:
+      pn = load64(st + 40)
+      store64(load64(st + 24) + pn * 8, "applicationId")
+      store64(load64(st + 32) + pn * 8, app_id)
+      store64(st + 40, pn + 1)
+   # capture tools:overrideLibrary from main <uses-sdk>
+   m_sdk = m_first_child(main_root, "uses-sdk")
+   if m_sdk != 0:
+      ov = m_node_get_attr(m_sdk, "tools:overrideLibrary")
+      if ov != 0:
+         store64(st + 88, ov)
+   m_normalize_node(st, main_path, main_root, main_pkg)
+   nl = load64(st + 80)
+   i = 0
+   cyc i < nl:
+      lpath = load64(libs + i * 8)
+      lroot = m_parse_manifest(st, lpath, i + 1)
+      lpkg = m_node_get_attr(lroot, "package")
+      m_normalize_node(st, lpath, lroot, lpkg)
+      m_merge_lib(st, main_root, lroot)
+      i = i + 1
+   m_prune_removed(main_root)
+   obuf = m_alloc(2097152)
+   pos = m_append(obuf, 0, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
+   pos = m_emit_node(obuf, pos, main_root, 0)
+   m_save_atomic(out_path, obuf, pos)
+   return 0
+
+syscall(94, m_cli())

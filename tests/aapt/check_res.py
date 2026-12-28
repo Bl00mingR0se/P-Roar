@@ -26,7 +26,7 @@ NS = ' xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2" xmlns:tools="http://s
 STRINGS = [
     "plain", "a  b\n\t c", "  lead and trail  ", '"  quoted  "  x  ', "it\\'s", '"it\'s"', "q&quot;  x  &quot;",
     'say \\"hi\\"', "a\\nb\\tc", "\\u00e9\\u4e2d", "\\@x \\?y \\# z", "bad\\qesc", "&#32;&#32;x&#32;&#32;y",
-    "  \\n  ", "\\ x \\ ", "\\ ", "a \\ ", "a\\  b", "a \\  b", "x\\ ", "x \\  ", "\\   x", "a \\u0020", "a \" \" ", ' " "', "a\\\\ ", "a \\\" ", '<![CDATA[ a  <b>  "c  d" \\n &amp; ]]>', '<xliff:g id="n">%1$s</xliff:g> files',
+    "  \\n  ", "\\ x \\ ", "\\ ", "a \\ ", "a\\  b", "a \\  b", "x\\ ", "t\\\t", "t \\\t ", "n\\\n", "\\\t", "m\\\tm", "x \\  ", "\\   x", "a \\u0020", "a \" \" ", ' " "', "a\\\\ ", "a \\\" ", '<![CDATA[ a  <b>  "c  d" \\n &amp; ]]>', '<xliff:g id="n">%1$s</xliff:g> files',
     '"unclosed', "\\u0020\\u0020z", "emoji \U0001F600 and \u00e9\u4e2d", "%1$s %2$s", "100%% %d",
     "a <!-- c --> b", "?", "@", "@foo", "mail a@b.com", "x\u00a0\u00a0y", 'a""b', '""', "", '"" b', 'a "" ',
     ' "" ', "a &lt;b&gt; &amp; \\&apos;c", "%", "50%% off %s", "really?! yes", "x" * 127, "y" * 128, "z" * 300,
