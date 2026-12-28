@@ -2038,14 +2038,834 @@ fun d8_jar(self, envp):
          cl_halt("wrong SHA-256, delete it and run again: ", jar)
    return jar
 
-# proar_dex ARGS...: D8's own arguments. P-Roar's DEX writer is not written yet;
-# D8 stands in for it, and says so on every run.
+# =====================================================================
+# .class reader, first stage (proar_dex --own). Takes .class files whose
+# methods are static with int parameters and an int or void result, plus
+# javac's plain default constructor, and translates their bytecode to
+# Dalvik. Everything else halts, and nothing is written before all of the
+# input has been translated.
+#
+# Registers: v0 and v1 are scratch, then the JVM locals that are not
+# parameters, then the operand stack, then the parameters (where Dalvik
+# wants them).
+# =====================================================================
+
+# a: 0 next free, 8 end
+fun jr_alloc(a, n):
+   p = load64(a)
+   need = (n + 7) & (0 - 8)
+   if (n < 0) or (need > load64(a + 8) - p):
+      cl_halt("the input is too large for the reader", "")
+   store64(a, p + need)
+   i = 0
+   cyc i < need:
+      store64(p + i, 0)
+      i = i + 8
+   return p
+
+# k (one class file): 0 data, 8 length, 16 position, 24 constant offsets,
+# 32 constant count, 40 path, 48 internal name, 56 descriptor, 64 arena,
+# 72 class id in the writer
+fun jr_bad(k, why):
+   cl_say("proar_dex halt! ")
+   cl_say(load64(k + 40))
+   cl_say(": ")
+   cl_say(why)
+   cl_say("\n")
+   syscall(94, 1)
+   return 0
+
+fun jr_at1(k, at):
+   if (at < 0) or (at >= load64(k + 8)):
+      jr_bad(k, "the class file is cut off")
+   return load8(load64(k) + at)
+
+fun jr_at2(k, at):
+   return (jr_at1(k, at) << 8) | jr_at1(k, at + 1)
+
+fun jr_at4(k, at):
+   return (jr_at2(k, at) << 16) | jr_at2(k, at + 2)
+
+fun jr_u1(k):
+   v = jr_at1(k, load64(k + 16))
+   store64(k + 16, load64(k + 16) + 1)
+   return v
+
+fun jr_u2(k):
+   v = jr_at2(k, load64(k + 16))
+   store64(k + 16, load64(k + 16) + 2)
+   return v
+
+fun jr_u4(k):
+   v = jr_at4(k, load64(k + 16))
+   store64(k + 16, load64(k + 16) + 4)
+   return v
+
+fun jr_skip(k, n):
+   if n > load64(k + 8) - load64(k + 16):
+      jr_bad(k, "the class file is cut off")
+   store64(k + 16, load64(k + 16) + n)
+   return 0
+
+# offset of constant idx, which must carry the given tag
+fun jr_const(k, idx, tag):
+   if (idx <= 0) or (idx >= load64(k + 32)):
+      jr_bad(k, "a constant index is out of range")
+   at = load64(load64(k + 24) + idx * 8)
+   if (at == 0) or (jr_at1(k, at) != tag):
+      jr_bad(k, "a constant is of the wrong kind")
+   return at
+
+# the constant pool text idx as a string; plain ASCII only at this stage
+fun jr_text(k, idx):
+   at = jr_const(k, idx, 1)
+   n = jr_at2(k, at + 1)
+   s = jr_alloc(load64(k + 64), n + 1)
+   i = 0
+   cyc i < n:
+      c = jr_at1(k, at + 3 + i)
+      if (c <= 32) or (c >= 127):
+         jr_bad(k, "a name that is not plain ASCII is not handled")
+      store8(s + i, c)
+      i = i + 1
+   return s
+
+fun jr_eq(a, b):
+   i = 0
+   cyc load8(a + i) == load8(b + i):
+      if load8(a + i) == 0:
+         return 1
+      i = i + 1
+   return 0
+
+# letters, digits, _ and $; with slash, also single / between parts
+fun jr_name_ok(s, slash):
+   n = 0
+   i = 0
+   cyc load8(s + i) != 0:
+      c = load8(s + i)
+      if (c == 47) and (slash == 1):
+         if n == 0:
+            return 0
+         n = 0
+      else:
+         ok = ((c >= 65) and (c <= 90)) or ((c >= 97) and (c <= 122)) or ((c >= 48) and (c <= 57)) or (c == 95) or (c == 36)
+         if not ok:
+            return 0
+         n = n + 1
+      i = i + 1
+   return n > 0
+
+fun jr_class_name(k, idx):
+   at = jr_const(k, idx, 7)
+   s = jr_text(k, jr_at2(k, at + 1))
+   if jr_name_ok(s, 1) == 0:
+      jr_bad(k, "a class name is not handled")
+   return s
+
+# parameter count of (I...)I or (I...)V, plus 1000 for an int result
+fun jr_desc(k, d):
+   if load8(d) != 40:
+      jr_bad(k, "a method descriptor is malformed")
+   n = 0
+   cyc load8(d + 1 + n) == 73:
+      n = n + 1
+   if load8(d + 1 + n) != 41:
+      jr_bad(k, "only int parameters are handled")
+   r = load8(d + 2 + n)
+   if ((r != 73) and (r != 86)) or (load8(d + 3 + n) != 0):
+      jr_bad(k, "only an int or void result is handled")
+   if n > 100:
+      jr_bad(k, "more than 100 parameters are not handled")
+   if r == 73:
+      return n + 1000
+   return n
+
+# read the header and constant pool; position is left at the access flags
+fun jr_open(k):
+   store64(k + 16, 0)
+   if jr_u4(k) != 3405691582:
+      jr_bad(k, "not a class file")
+   jr_u2(k)
+   major = jr_u2(k)
+   if (major < 45) or (major > 65):
+      jr_bad(k, "class file versions above 65 (Java 21) are not handled")
+   count = jr_u2(k)
+   table = jr_alloc(load64(k + 64), count * 8)
+   store64(k + 24, table)
+   store64(k + 32, count)
+   i = 1
+   cyc i < count:
+      store64(table + i * 8, load64(k + 16))
+      tag = jr_u1(k)
+      size = 0 - 1
+      if tag == 1:
+         size = jr_u2(k)
+      if (tag == 3) or (tag == 4) or ((tag >= 9) and (tag <= 12)) or (tag == 17) or (tag == 18):
+         size = 4
+      if (tag == 5) or (tag == 6):
+         size = 8
+         i = i + 1
+      if (tag == 7) or (tag == 8) or (tag == 16) or (tag == 19) or (tag == 20):
+         size = 2
+      if tag == 15:
+         size = 3
+      if size < 0:
+         jr_bad(k, "a constant of an unknown kind")
+      jr_skip(k, size)
+      i = i + 1
+   return 0
+
+# attributes that change nothing in the code; annotations would be lost
+fun jr_attr_skip(k):
+   name = jr_text(k, jr_u2(k))
+   if jr_eq(name, "RuntimeVisibleAnnotations") or jr_eq(name, "RuntimeVisibleParameterAnnotations"):
+      jr_bad(k, "runtime annotations are not handled")
+   jr_skip(k, jr_u4(k))
+   return name
+
+# method record (80 bytes): 0 class k, 8 name, 16 descriptor, 24 jr_desc,
+# 32 flags, 40 code offset, 48 code length, 56 max stack, 64 max locals,
+# 72 1 for the default constructor
+fun jr_method(k, m):
+   flags = jr_u2(k)
+   name = jr_text(k, jr_u2(k))
+   desc = jr_text(k, jr_u2(k))
+   store64(m, k)
+   store64(m + 8, name)
+   store64(m + 16, desc)
+   store64(m + 32, flags)
+   attrs = jr_u2(k)
+   i = 0
+   cyc i < attrs:
+      at = load64(k + 16)
+      an = jr_text(k, jr_u2(k))
+      if jr_eq(an, "Code"):
+         total = jr_u4(k)
+         end = load64(k + 16) + total
+         if load64(m + 40) != 0:
+            jr_bad(k, "a method has two code blocks")
+         store64(m + 56, jr_u2(k))
+         store64(m + 64, jr_u2(k))
+         len = jr_u4(k)
+         if (len < 1) or (len > 65535):
+            jr_bad(k, "a method's code length is not valid")
+         store64(m + 40, load64(k + 16))
+         store64(m + 48, len)
+         jr_skip(k, len)
+         if jr_u2(k) != 0:
+            jr_bad(k, "exception handlers are not handled")
+         inner = jr_u2(k)
+         j = 0
+         cyc j < inner:
+            jr_attr_skip(k)
+            j = j + 1
+         if load64(k + 16) != end:
+            jr_bad(k, "a code block's length is wrong")
+      else:
+         store64(k + 16, at)
+         jr_attr_skip(k)
+      i = i + 1
+   if jr_eq(name, "<init>"):
+      store64(m + 72, 1)
+   else:
+      if jr_name_ok(name, 0) == 0:
+         jr_bad(k, "static initializers and unusual method names are not handled")
+      if (flags & 8) == 0:
+         jr_bad(k, "only static methods are handled")
+   # synchronized, native, abstract
+   if (flags & 1312) != 0:
+      jr_bad(k, "synchronized, native and abstract methods are not handled")
+   if load64(m + 40) == 0:
+      jr_bad(k, "a method has no code")
+   d = jr_desc(k, desc)
+   store64(m + 24, d)
+   return 0
+
+# ---- translation. t: 0 method, 8 output, 16 unit count, 24 new position of
+# each instruction, 32 stack depth at each instruction, 40 start marks,
+# 48 writer, 56 all methods, 64 method count, 72 most outgoing arguments,
+# 80 1 on the last pass
+fun jr_len(op):
+   if (op == 16) or (op == 18) or (op == 21) or (op == 54):
+      return 2
+   if (op == 17) or (op == 19) or (op == 132) or ((op >= 153) and (op <= 167)) or (op == 184):
+      return 3
+   if op == 200:
+      return 5
+   if (op == 0) or ((op >= 2) and (op <= 8)) or ((op >= 26) and (op <= 29)) or ((op >= 59) and (op <= 62)):
+      return 1
+   if (op == 87) or (op == 89) or (op == 95) or (op == 96) or (op == 100) or (op == 104) or (op == 108) or (op == 112) or (op == 116):
+      return 1
+   if (op == 120) or (op == 122) or (op == 124) or (op == 126) or (op == 128) or (op == 130) or ((op >= 145) and (op <= 147)):
+      return 1
+   if (op == 172) or (op == 177):
+      return 1
+   return 0
+
+fun jr_s16(v):
+   if v >= 32768:
+      return v - 65536
+   return v
+
+fun jr_byte(t, pc):
+   m = load64(t)
+   return jr_at1(load64(m), load64(m + 40) + pc)
+
+# branch target of the instruction at pc, checked
+fun jr_target(t, pc):
+   m = load64(t)
+   k = load64(m)
+   if jr_byte(t, pc) == 200:
+      off = jr_at4(k, load64(m + 40) + pc + 1)
+      if off >= 2147483648:
+         off = off - 4294967296
+   else:
+      off = jr_s16(jr_at2(k, load64(m + 40) + pc + 1))
+   to = pc + off
+   if (to < 0) or (to >= load64(m + 48)):
+      jr_bad(k, "a branch leaves its method")
+   if load8(load64(t + 40) + to) == 0:
+      jr_bad(k, "a branch lands inside an instruction")
+   return to
+
+# the method record a call at pc names
+fun jr_callee(t, pc):
+   m = load64(t)
+   k = load64(m)
+   idx = jr_at2(k, load64(m + 40) + pc + 1)
+   ref = jr_const(k, idx, 10)
+   cls = jr_class_name(k, jr_at2(k, ref + 1))
+   nat = jr_const(k, jr_at2(k, ref + 3), 12)
+   name = jr_text(k, jr_at2(k, nat + 1))
+   desc = jr_text(k, jr_at2(k, nat + 3))
+   i = 0
+   cyc i < load64(t + 64):
+      c = load64(t + 56) + i * 80
+      if (load64(c + 72) == 0) and jr_eq(load64(load64(c) + 48), cls) and jr_eq(load64(c + 8), name) and jr_eq(load64(c + 16), desc):
+         return c
+      i = i + 1
+   jr_bad(k, "a call goes to a method that is not among the input classes")
+   return 0
+
+# values taken from the stack, and values left after, as pops * 1000 + pushes
+fun jr_effect(t, pc):
+   op = jr_opcode(t, pc)
+   if ((op >= 2) and (op <= 8)) or ((op >= 16) and (op <= 19)) or (op == 21) or ((op >= 26) and (op <= 29)):
+      return 1
+   if (op == 54) or ((op >= 59) and (op <= 62)) or (op == 87) or ((op >= 153) and (op <= 158)) or (op == 172):
+      return 1000
+   if op == 89:
+      return 1002
+   if op == 95:
+      return 2002
+   if (op >= 159) and (op <= 164):
+      return 2000
+   if (op == 116) or ((op >= 145) and (op <= 147)):
+      return 1001
+   if (op >= 96) and (op <= 130):
+      return 2001
+   if op == 184:
+      d = load64(jr_callee(t, pc) + 24)
+      if d >= 1000:
+         return (d - 1000) * 1000 + 1
+      return d * 1000
+   return 0
+
+# record depth d at pc; 1 when that is new
+fun jr_reach(t, pc, d):
+   m = load64(t)
+   if pc >= load64(m + 48):
+      jr_bad(load64(m), "the code runs off the end of its method")
+   slot = load64(t + 32) + pc * 8
+   had = load64(slot)
+   if had == 0:
+      store64(slot, d + 1)
+      return 1
+   if had != d + 1:
+      jr_bad(load64(m), "the stack depth differs between paths")
+   return 0
+
+# length of the instruction at pc; wide (196) depends on the one it widens
+fun jr_length(t, pc):
+   op = jr_byte(t, pc)
+   if op != 196:
+      return jr_len(op)
+   if pc + 1 >= load64(load64(t) + 48):
+      return 0
+   sub = jr_byte(t, pc + 1)
+   if sub == 132:
+      return 6
+   if (sub == 21) or (sub == 54):
+      return 4
+   return 0
+
+# the opcode that decides what the instruction at pc does
+fun jr_opcode(t, pc):
+   op = jr_byte(t, pc)
+   if op == 196:
+      return jr_byte(t, pc + 1)
+   return op
+
+fun jr_bad_op(k, op, name):
+   text = jr_alloc(load64(k + 64), 4)
+   store8(text, 48 + op / 100)
+   store8(text + 1, 48 + (op / 10 - (op / 100) * 10))
+   store8(text + 2, 48 + (op - (op / 10) * 10))
+   cl_say("proar_dex: in method ")
+   cl_say(name)
+   cl_say(", JVM opcode ")
+   cl_say(text)
+   cl_say("\n")
+   return jr_bad(k, "an instruction that is not handled")
+
+fun jr_flow(t):
+   m = load64(t)
+   k = load64(m)
+   len = load64(m + 48)
+   pc = 0
+   cyc pc < len:
+      n = jr_length(t, pc)
+      if (n == 0) or (pc + n > len):
+         jr_bad_op(k, jr_byte(t, pc), load64(m + 8))
+      store8(load64(t + 40) + pc, 1)
+      pc = pc + n
+   jr_reach(t, 0, 0)
+   again = 1
+   cyc again == 1:
+      again = 0
+      pc = 0
+      cyc pc < len:
+         op = jr_opcode(t, pc)
+         have = load64(load64(t + 32) + pc * 8)
+         if have != 0:
+            e = jr_effect(t, pc)
+            d = have - 1 - e / 1000
+            if d < 0:
+               jr_bad(k, "the stack runs empty")
+            d = d + (e - (e / 1000) * 1000)
+            if d > load64(m + 56):
+               jr_bad(k, "the stack grows past its stated size")
+            ret = load64(m + 24) >= 1000
+            if ((op == 172) and (not ret)) or ((op == 177) and ret):
+               jr_bad(k, "a return does not match the method's result")
+            if ((op >= 153) and (op <= 167)) or (op == 200):
+               again = again | jr_reach(t, jr_target(t, pc), d)
+            if (op != 167) and (op != 200) and (op != 172) and (op != 177):
+               again = again | jr_reach(t, pc + jr_length(t, pc), d)
+         pc = pc + jr_length(t, pc)
+   return 0
+
+fun jr_unit(t, v):
+   p = load64(t + 8) + load64(t + 16) * 2
+   store8(p, v & 255)
+   store8(p + 1, (v >> 8) & 255)
+   store64(t + 16, load64(t + 16) + 1)
+   return 0
+
+fun jr_move(t, dst, src):
+   jr_unit(t, 2 | (dst << 8))
+   return jr_unit(t, src)
+
+fun jr_const16(t, dst, v):
+   jr_unit(t, 19 | (dst << 8))
+   return jr_unit(t, v & 65535)
+
+fun jr_binop(t, op, dst, a, b):
+   jr_unit(t, op | (dst << 8))
+   return jr_unit(t, a | (b << 8))
+
+# register of JVM local i
+fun jr_local(t, i):
+   m = load64(t)
+   n = load64(m + 24)
+   if n >= 1000:
+      n = n - 1000
+   if i >= load64(m + 64):
+      jr_bad(load64(m), "a local variable index is out of range")
+   if i < n:
+      return 2 + load64(m + 64) - n + load64(m + 56) + i
+   return 2 + i - n
+
+# register of operand stack slot d
+fun jr_stack(t, d):
+   m = load64(t)
+   n = load64(m + 24)
+   if n >= 1000:
+      n = n - 1000
+   return 2 + load64(m + 64) - n + d
+
+fun jr_arith(op):
+   if op == 96:
+      return 144
+   if op == 100:
+      return 145
+   if op == 104:
+      return 146
+   if op == 108:
+      return 147
+   if op == 112:
+      return 148
+   if op == 126:
+      return 149
+   if op == 128:
+      return 150
+   if op == 130:
+      return 151
+   if op == 120:
+      return 152
+   if op == 122:
+      return 153
+   return 154
+
+fun jr_proto_params(a, n):
+   p = jr_alloc(a, n * 8 + 8)
+   i = 0
+   cyc i < n:
+      store64(p + i * 8, "I")
+      i = i + 1
+   return p
+
+fun jr_handle(t, c):
+   d = load64(c + 24)
+   ret = "V"
+   if d >= 1000:
+      ret = "I"
+      d = d - 1000
+   k = load64(c)
+   return dex_w_add_method(load64(t + 48), load64(k + 56), load64(c + 8), ret, jr_proto_params(load64(k + 64), d), d)
+
+# emit the instruction at pc, whose stack depth is d
+fun jr_one(t, pc, d):
+   m = load64(t)
+   k = load64(m)
+   op = jr_opcode(t, pc)
+   wide = jr_byte(t, pc) == 196
+   here = load64(t + 16)
+   if (op >= 2) and (op <= 8):
+      return jr_const16(t, jr_stack(t, d), op - 3)
+   if op == 16:
+      v = jr_byte(t, pc + 1)
+      if v >= 128:
+         v = v - 256
+      return jr_const16(t, jr_stack(t, d), v)
+   if op == 17:
+      return jr_const16(t, jr_stack(t, d), jr_at2(k, load64(m + 40) + pc + 1))
+   if (op == 18) or (op == 19):
+      idx = jr_byte(t, pc + 1)
+      if op == 19:
+         idx = (idx << 8) | jr_byte(t, pc + 2)
+      v = jr_at4(k, jr_const(k, idx, 3) + 1)
+      jr_unit(t, 20 | (jr_stack(t, d) << 8))
+      jr_unit(t, v & 65535)
+      return jr_unit(t, (v >> 16) & 65535)
+   if (op == 21) or ((op >= 26) and (op <= 29)):
+      if op == 21:
+         if wide:
+            i = jr_at2(k, load64(m + 40) + pc + 2)
+         else:
+            i = jr_byte(t, pc + 1)
+      else:
+         i = op - 26
+      return jr_move(t, jr_stack(t, d), jr_local(t, i))
+   if (op == 54) or ((op >= 59) and (op <= 62)):
+      if op == 54:
+         if wide:
+            i = jr_at2(k, load64(m + 40) + pc + 2)
+         else:
+            i = jr_byte(t, pc + 1)
+      else:
+         i = op - 59
+      return jr_move(t, jr_local(t, i), jr_stack(t, d - 1))
+   if op == 89:
+      return jr_move(t, jr_stack(t, d), jr_stack(t, d - 1))
+   if op == 95:
+      jr_move(t, 0, jr_stack(t, d - 1))
+      jr_move(t, jr_stack(t, d - 1), jr_stack(t, d - 2))
+      return jr_move(t, jr_stack(t, d - 2), 0)
+   if op == 116:
+      jr_const16(t, 1, 0)
+      return jr_binop(t, 145, jr_stack(t, d - 1), 1, jr_stack(t, d - 1))
+   if (op >= 145) and (op <= 147):
+      jr_move(t, 0, jr_stack(t, d - 1))
+      jr_unit(t, (op - 145 + 141) | (1 << 8))
+      return jr_move(t, jr_stack(t, d - 1), 1)
+   if (op >= 96) and (op <= 130):
+      return jr_binop(t, jr_arith(op), jr_stack(t, d - 2), jr_stack(t, d - 2), jr_stack(t, d - 1))
+   if op == 132:
+      if wide:
+         v = jr_s16(jr_at2(k, load64(m + 40) + pc + 4))
+         r = jr_local(t, jr_at2(k, load64(m + 40) + pc + 2))
+      else:
+         v = jr_byte(t, pc + 2)
+         if v >= 128:
+            v = v - 256
+         r = jr_local(t, jr_byte(t, pc + 1))
+      jr_const16(t, 0, v)
+      return jr_binop(t, 144, r, r, 0)
+   if ((op >= 153) and (op <= 167)) or (op == 200):
+      if (op >= 159) and (op <= 164):
+         jr_move(t, 0, jr_stack(t, d - 2))
+         jr_move(t, 1, jr_stack(t, d - 1))
+         here = load64(t + 16)
+      off = load64(load64(t + 24) + jr_target(t, pc) * 8) - here
+      if (op == 167) or (op == 200):
+         jr_unit(t, 42)
+         jr_unit(t, off & 65535)
+         return jr_unit(t, (off >> 16) & 65535)
+      # the first pass only measures: positions are not all known yet
+      if (load64(t + 80) == 1) and ((off < 0 - 32768) or (off > 32767) or (off == 0)):
+         jr_bad(k, "a conditional branch is too far for Dalvik")
+      if op <= 158:
+         jr_unit(t, (op - 153 + 56) | (jr_stack(t, d - 1) << 8))
+      else:
+         jr_unit(t, (op - 159 + 50) | (1 << 12))
+      return jr_unit(t, off & 65535)
+   if op == 172:
+      return jr_unit(t, 15 | (jr_stack(t, d - 1) << 8))
+   if op == 177:
+      return jr_unit(t, 14)
+   if op == 184:
+      c = jr_callee(t, pc)
+      n = load64(c + 24)
+      has = 0
+      if n >= 1000:
+         has = 1
+         n = n - 1000
+      if n > load64(t + 72):
+         store64(t + 72, n)
+      jr_unit(t, 119 | (n << 8))
+      jr_unit(t, jr_handle(t, c))
+      jr_unit(t, jr_stack(t, d - n))
+      if has == 1:
+         jr_unit(t, 10 | (jr_stack(t, d - n) << 8))
+      return 0
+   # nop and pop need no code
+   return 0
+
+fun jr_emit(t, last):
+   store64(t + 16, 0)
+   store64(t + 80, last)
+   len = load64(load64(t) + 48)
+   pc = 0
+   cyc pc < len:
+      store64(load64(t + 24) + pc * 8, load64(t + 16))
+      have = load64(load64(t + 32) + pc * 8)
+      if have != 0:
+         jr_one(t, pc, have - 1)
+      pc = pc + jr_length(t, pc)
+   return 0
+
+# javac's default constructor: this.<java/lang/Object.<init>>(); return
+fun jr_constructor(w, m, cid):
+   k = load64(m)
+   c = load64(m + 40)
+   ok = (load64(m + 48) == 5) and jr_eq(load64(m + 16), "()V") and (load64(m + 64) == 1)
+   if ok:
+      ok = (jr_at1(k, c) == 42) and (jr_at1(k, c + 1) == 183) and (jr_at1(k, c + 4) == 177)
+   if ok:
+      ref = jr_const(k, jr_at2(k, c + 2), 10)
+      nat = jr_const(k, jr_at2(k, ref + 3), 12)
+      ok = jr_eq(jr_class_name(k, jr_at2(k, ref + 1)), "java/lang/Object") and jr_eq(jr_text(k, jr_at2(k, nat + 1)), "<init>") and jr_eq(jr_text(k, jr_at2(k, nat + 3)), "()V")
+   if not ok:
+      jr_bad(k, "only the plain default constructor is handled")
+   par = jr_proto_params(load64(k + 64), 0)
+   sup = dex_w_add_method(w, "Ljava/lang/Object;", "<init>", "V", par, 0)
+   code = jr_alloc(load64(k + 64), 8)
+   store8(code, 112)
+   store8(code + 1, 16)
+   store8(code + 2, sup & 255)
+   store8(code + 3, sup >> 8)
+   store8(code + 6, 14)
+   dex_w_add_class_method(w, cid, "<init>", "V", par, 0, load64(m + 32) & 7, 1, 1, 1, code, 8)
+   return 0
+
+fun jr_translate(w, m, cid, all, count):
+   if load64(m + 72) == 1:
+      return jr_constructor(w, m, cid)
+   k = load64(m)
+   a = load64(k + 64)
+   len = load64(m + 48)
+   n = load64(m + 24)
+   ret = "V"
+   if n >= 1000:
+      ret = "I"
+      n = n - 1000
+   regs = 2 + load64(m + 64) + load64(m + 56)
+   if (load64(m + 64) < n) or (regs > 255):
+      jr_bad(k, "a method needs more registers than are handled")
+   t = jr_alloc(a, 88)
+   store64(t, m)
+   store64(t + 8, jr_alloc(a, len * 16 + 64))
+   store64(t + 24, jr_alloc(a, len * 8))
+   store64(t + 32, jr_alloc(a, len * 8))
+   store64(t + 40, jr_alloc(a, len))
+   store64(t + 48, w)
+   store64(t + 56, all)
+   store64(t + 64, count)
+   jr_flow(t)
+   jr_emit(t, 0)
+   jr_emit(t, 1)
+   dex_w_add_class_method(w, cid, load64(m + 8), ret, jr_proto_params(a, n), n, load64(m + 32) & 4191, regs, n, load64(t + 72), load64(t + 8), load64(t + 16) * 2)
+   return 0
+
+fun jr_read_file(a, path):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      cl_halt("cannot read ", path)
+   data = jr_alloc(a, 1048576)
+   n = 0
+   r = 1
+   cyc r > 0:
+      r = syscall(63, fd, data + n, 1048576 - n)
+      if r > 0:
+         n = n + r
+   syscall(57, fd)
+   if r < 0:
+      cl_halt("cannot read ", path)
+   if n >= 1048576:
+      cl_halt("a class file of 1 MB or more is not handled: ", path)
+   # give back what the file did not use
+   store64(a, data + ((n + 7) & (0 - 8)))
+   k = jr_alloc(a, 80)
+   store64(k, data)
+   store64(k + 8, n)
+   store64(k + 40, path)
+   store64(k + 64, a)
+   return k
+
+# read one class up to the end; its methods go into the list at all
+fun jr_read_class(w, k, all, count):
+   jr_open(k)
+   flags = jr_u2(k)
+   name = jr_class_name(k, jr_u2(k))
+   store64(k + 48, name)
+   n = cl_len(name)
+   desc = jr_alloc(load64(k + 64), n + 3)
+   store8(desc, 76)
+   i = 0
+   cyc i < n:
+      store8(desc + 1 + i, load8(name + i))
+      i = i + 1
+   store8(desc + 1 + n, 59)
+   store64(k + 56, desc)
+   sup = jr_u2(k)
+   # interface, annotation, enum, module
+   if (flags & 58880) != 0:
+      jr_bad(k, "interfaces, enums, annotations and modules are not handled")
+   if jr_eq(jr_class_name(k, sup), "java/lang/Object") == 0:
+      jr_bad(k, "only a class that extends java.lang.Object is handled")
+   if jr_u2(k) != 0:
+      jr_bad(k, "a class that implements interfaces is not handled")
+   if jr_u2(k) != 0:
+      jr_bad(k, "fields are not handled")
+   methods = jr_u2(k)
+   i = 0
+   cyc i < methods:
+      if count >= 4096:
+         jr_bad(k, "more than 4096 methods are not handled")
+      jr_method(k, all + count * 80)
+      j = count - i
+      cyc j < count:
+         c = all + j * 80
+         if jr_eq(load64(c + 8), load64(all + count * 80 + 8)) and jr_eq(load64(c + 16), load64(all + count * 80 + 16)):
+            jr_bad(k, "a method is declared twice")
+         j = j + 1
+      count = count + 1
+      i = i + 1
+   attrs = jr_u2(k)
+   i = 0
+   cyc i < attrs:
+      jr_attr_skip(k)
+      i = i + 1
+   if load64(k + 16) != load64(k + 8):
+      jr_bad(k, "there are bytes after the class")
+   cid = dex_w_add_class(w, desc, flags & 17, "Ljava/lang/Object;")
+   if cid < 0:
+      cl_halt("cannot add a class: ", dex_w_error(w))
+   store64(k + 72, cid)
+   return count
+
+# proar_dex --own --output FOLDER FILE.class...
+fun jr_main(argv):
+   out = 0
+   files = cl_map(65536)
+   nf = 0
+   i = 2
+   cyc load64(argv + i * 8) != 0:
+      s = load64(argv + i * 8)
+      if jr_eq(s, "--output"):
+         if (out != 0) or (load64(argv + i * 8 + 8) == 0):
+            cl_halt("give --output once, with a folder", "")
+         i = i + 1
+         out = load64(argv + i * 8)
+      else:
+         n = cl_len(s)
+         if (n < 7) or (jr_eq(s + n - 6, ".class") == 0):
+            cl_halt("--own takes .class files and --output FOLDER, not ", s)
+         if nf >= 1000:
+            cl_halt("more than 1000 class files are not handled", "")
+         store64(files + nf * 8, s)
+         nf = nf + 1
+      i = i + 1
+   if (out == 0) or (nf == 0):
+      cl_halt("usage: proar_dex --own --output FOLDER FILE.class...", "")
+   a = cl_map(16)
+   space = cl_map(134217728)
+   store64(a, space)
+   store64(a + 8, space + 134217728)
+   arena = cl_map(67108864)
+   w = dex_w_new(arena, arena + 67108864)
+   all = jr_alloc(a, 4096 * 80)
+   ks = jr_alloc(a, nf * 8)
+   cids = jr_alloc(a, nf * 8)
+   count = 0
+   i = 0
+   cyc i < nf:
+      k = jr_read_file(a, load64(files + i * 8))
+      store64(ks + i * 8, k)
+      count = jr_read_class(w, k, all, count)
+      store64(cids + i * 8, load64(k + 72))
+      i = i + 1
+   i = 0
+   cyc i < count:
+      m = all + i * 80
+      j = 0
+      cyc load64(ks + j * 8) != load64(m):
+         j = j + 1
+      jr_translate(w, m, load64(cids + j * 8), all, count)
+      if dex_w_error(w) != 0:
+         cl_halt("the DEX writer refused the class: ", dex_w_error(w))
+      i = i + 1
+   buf = cl_map(16777216)
+   size = dex_w_finish(w, buf, 16777216)
+   if size == 0:
+      cl_halt("cannot write the DEX file: ", dex_w_error(w))
+   path = cl_join(out, "/classes.dex")
+   fd = syscall(56, 0 - 100, path, 577, 420)
+   if fd < 0:
+      cl_halt("cannot create ", path)
+   done = 0
+   cyc done < size:
+      r = syscall(64, fd, buf + done, size - done)
+      if r <= 0:
+         cl_halt("cannot write ", path)
+      done = done + r
+   syscall(57, fd)
+   cl_say("proar_dex: translated by P-Roar's own reader (first stage: static int methods)\n")
+   return 0
+
+# proar_dex ARGS...: D8's own arguments. P-Roar's own translator covers only a
+# first stage and is asked for with --own; without it D8 stands in, and says so
+# on every run.
 fun main():
    argv = cl_strings("/proc/self/cmdline")
    envp = cl_strings("/proc/self/environ")
    if load64(argv + 8) == 0:
       cl_say("usage: proar_dex [D8 options] CLASSES.jar|FILE.class... --output FOLDER\n")
       return 2
+   if jr_eq(load64(argv + 8), "--own"):
+      return jr_main(argv)
    java = cl_jdk(envp, "java")
    jar = d8_jar(load64(argv), envp)
    av = cl_map(131072)

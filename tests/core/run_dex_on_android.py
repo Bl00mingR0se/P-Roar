@@ -20,7 +20,7 @@ def adb(*args):
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
-    files = sorted(glob.glob(os.path.join(sys.argv[1], "*.dex")))
+    files = sorted(p for p in glob.glob(os.path.join(sys.argv[1], "*.dex")) if not p.endswith(".driver.dex"))
     if not files:
         sys.exit("DEX ON ANDROID FAIL: no .dex files to run")
     bad = 0
@@ -33,7 +33,14 @@ def main():
         push = adb("push", path, remote)
         if push.returncode:
             sys.exit(f"DEX ON ANDROID FAIL: cannot copy {name}: {push.stderr}")
-        r = adb("shell", f"dalvikvm -Xverify:all -cp {remote} {main_class}")
+        cp = remote
+        if os.path.exists(stem + ".driver.dex"):
+            driver = f"/data/local/tmp/{name}.driver.dex"
+            push = adb("push", stem + ".driver.dex", driver)
+            if push.returncode:
+                sys.exit(f"DEX ON ANDROID FAIL: cannot copy the driver of {name}: {push.stderr}")
+            cp = f"{remote}:{driver}"
+        r = adb("shell", f"dalvikvm -Xverify:all -cp {cp} {main_class}")
         got = r.stdout.replace("\r\n", "\n")
         if r.returncode or got != expected:
             bad += 1
