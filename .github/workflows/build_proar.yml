@@ -640,6 +640,7 @@ jobs:
           chmod +x proar-arm64/proar_gradle-arm64
           status=0
           ./proar-arm64/proar_gradle-arm64 read evlc -o "$RUNNER_TEMP/ours" -P forceVlc4=true || status=$?
+          echo "lines proar_gradle could not resolve:"; grep -H '^unresolved' "$RUNNER_TEMP/ours"/*.pgm || true
           python3 -I tests/gradle/compare.py "$RUNNER_TEMP/ours" "$RUNNER_TEMP/gradle"
           test "$status" = 0
 
