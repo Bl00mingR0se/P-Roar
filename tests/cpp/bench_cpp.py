@@ -43,8 +43,11 @@ def measure(cmd, cwd, out=None):
     return p.returncode, seconds, usage.ru_maxrss
 
 
+SUITE = os.environ.get("BENCH_DIR", "bench")
+
+
 def bench(name, work):
-    src = os.path.join(HERE, "bench", name + ".cpp")
+    src = os.path.join(HERE, SUITE, name + ".cpp")
     shutil.copy(src, os.path.join(work, name + ".cpp"))
     builds = {
         "inq": [EMU + [CONV, name + ".cpp", name + ".inq"], INQC + [name + ".inq", name + ".inqbin"]],
@@ -80,7 +83,7 @@ def bench(name, work):
 
 
 def main():
-    names = sorted(f[:-4] for f in os.listdir(os.path.join(HERE, "bench")) if f.endswith(".cpp"))
+    names = sorted(f[:-4] for f in os.listdir(os.path.join(HERE, SUITE)) if f.endswith(".cpp"))
     work = tempfile.mkdtemp(prefix="cppbench-")
     lines = ["| program | run s: inq / O0 / O2 | inq vs O0 | inq vs O2 | peak RSS KB: inq / O0 / O2 |"
              " size bytes: inq / O0 / O2 | build s: inq / O0 / O2 |", "|---|---|---|---|---|---|---|"]

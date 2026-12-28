@@ -37,6 +37,21 @@ jobs:
             printf '#!/bin/sh\nset -e\nS="$(realpath "$1")"; O="$(realpath -m "$2")"\ncd %s && ./inq_driver --emit-arm64 "$S" "$O"\nchmod +x "$O"\n' "$t" > "$t/inqc.sh"
             chmod +x "$t/inqc.sh"
             "$t/inqc.sh" tools/proar_cpp2inq.inq "$t/cpp2inq"
-            python3 tests/cpp/bench_cpp.py "$t/cpp2inq" "$t/inqc.sh" --runs 7 --md "$t/bench.md"
-            echo "### $ref ($(git -C inql rev-parse --short HEAD))" >> "$GITHUB_STEP_SUMMARY"; cat "$t/bench.md" >> "$GITHUB_STEP_SUMMARY"
+            for suite in bench heavy; do
+              for cxx in clang++ g++; do
+                echo "=== $ref $suite against $cxx"
+                BENCH_DIR=$suite taskset -c 2 python3 tests/cpp/bench_cpp.py "$t/cpp2inq" "$t/inqc.sh" --cxx "$cxx" --runs 7 --md "$t/$suite-$cxx.md"
+                echo "### $ref ($(git -C inql rev-parse --short HEAD)) $suite against $cxx" >> "$GITHUB_STEP_SUMMARY"; cat "$t/$suite-$cxx.md" >> "$GITHUB_STEP_SUMMARY"
+              done
+            done
+            # build speed: this compiler building its own largest parts, best of 5
+            for m in inq_arm64 inq_parse inq_checker; do
+              best=999999; rss=0
+              for n in 1 2 3 4 5; do
+                (cd "$t" && taskset -c 2 /usr/bin/time -f '%e %M' -o time.txt ./inq_driver --emit-arm64 "$root/inql/selfhost/$m.inq" "$t/self.$m" >/dev/null)
+                read -r sec kb < "$t/time.txt"
+                best=$(echo "$best $sec" | awk '{print ($2<$1)?$2:$1}'); rss=$kb
+              done
+              echo "SELFBUILD $ref $m seconds=$best peak_kb=$rss bytes=$(stat -c%s "$t/self.$m")"
+            done
           done
