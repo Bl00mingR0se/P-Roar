@@ -1,0 +1,33 @@
+# Gradle (tools/proar_gradle.inq)
+
+The `evlc-gradle` CI job compares proar_gradle's dependency list with Gradle's
+own. It was red: 256 lines agree and 606 are missing from ours
+(`../data/gradle-missing-deps.txt`, from a run of 9d0a578). Plugins add them;
+no build file names them. Unit-test and instrumented-test classpaths account for 401.
+
+Acceptance: `python3 -I tests/gradle/compare.py OURS GRADLE` prints `0 differ`.
+Don't fill `ADDED_BY_PLUGINS` to silence lines. Teach proar_gradle the rule:
+which plugin, under which condition, adds which artifact and version.
+
+## Where the rules are (paths inside your evlc-ref.zip)
+
+| Artifact or configuration | Source file |
+|---|---|
+| lint-gradle, androidLintTool | gradle-9.4.1/.../internal/lint/AndroidLintInputs.kt |
+| kapt, annotation-processing-gradle | kotlin-gradle-plugin-2.2.10/.../internal/kapt/Kapt3KotlinGradleSubplugin.kt |
+| kotlinCompilerPluginClasspath* | kotlin-gradle-plugin-2.2.10/.../plugin/AbstractKotlinPlugin.kt |
+| parcelize | kotlin-gradle-plugin-2.2.10/.../targets/android/internal/ParcelizeSubplugin.kt |
+| build-tools-impl | kotlin-gradle-plugin-2.2.10/.../internal/KotlinDependenciesManagement.kt |
+| kspPluginClasspath*, symbol-processing | symbol-processing-gradle-plugin-2.3.6/.../KspSubplugin.kt |
+| hilt-compiler, hiltAnnotationProcessor* | hilt-android-gradle-plugin-2.55/.../HiltGradlePlugin.kt |
+
+Not found in the filtered sources: the databinding runtime libraries, the
+unified test platform, and the serialization compiler plugin. The Compose and
+serialization Gradle plugins were not downloaded.
+
+## Task 2: the checksum step
+
+It asks Maven Central for `kotlin-stdlib-VERSION.jar.sha256`, which returned
+404. The publisher's `kotlin-stdlib-VERSION.module` (same folder, JSON) lists
+the jar's `sha256` under `variants[].files[]`. Your downloaded 2.2.10 copy has
+one. Read it from there and compare with the jar's real hash; fail if absent.

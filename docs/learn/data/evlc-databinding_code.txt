@@ -1,0 +1,9 @@
+application/moviepedia/src/main/java/org/videolan/moviepedia/ui/MediaScrapingResultAdapter.kt
+application/vlc-android/src/org/videolan/vlc/gui/EqualizerSettingsActivity.kt
+application/vlc-android/src/org/videolan/vlc/gui/helpers/ImageLoader.kt
+application/vlc-android/src/org/videolan/vlc/gui/helpers/UiTools.kt
+application/vlc-android/src/org/videolan/vlc/gui/preferences/search/PreferenceItemAdapter.kt
+application/vlc-android/src/org/videolan/vlc/gui/video/VideoListAdapter.kt
+application/vlc-android/src/org/videolan/vlc/gui/video/VideoPlayerActivity.kt
+application/vlc-android/src/org/videolan/vlc/util/AccessibilityHelper.kt
+application/vlc-android/src/org/videolan/vlc/util/Kextensions.kt

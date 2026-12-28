@@ -1,0 +1,3 @@
+platform/build/soong android17-release 6722dd8833db7482df1a2543ca3fcf67ddf0f7b1
+platform/system/tools/aidl android17-release 9a94664f74536bf28010207fd1804b04c6435e2c
+platform/system/apex android17-release ce2bb9f710183c864040401d859874b5723e44d8

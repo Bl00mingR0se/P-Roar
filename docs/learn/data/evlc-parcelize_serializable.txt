@@ -1,0 +1,5 @@
+application/television/src/main/java/org/videolan/television/ui/compose/Navigation.kt
+application/television/src/main/java/org/videolan/television/ui/compose/composable/screens/AudioCategoryScreen.kt
+application/vlc-android/src/org/videolan/vlc/gui/LibrariesActivity.kt
+application/vlc-android/src/org/videolan/vlc/gui/helpers/SparseBooleanArrayParcelable.kt
+application/vlc-android/src/org/videolan/vlc/gui/preferences/search/PreferenceParser.kt
