@@ -2899,6 +2899,137 @@ fun when(st, name, id, v, name2, v2):
    dedent(st)
    return 0
 
+# 1 when every case of this switch ends in break, continue or return and no
+# other break belongs to it: the cases then exclude each other
+fun switch_clean(st):
+   save = gs(st, 4)
+   depth = 0
+   start = 1
+   label = 0
+   colon = 0
+   braced = 0
+   done = 1
+   ok = 1
+   cyc ok == 1 and (depth > 0 or at(st, "}") == 0):
+      if kind_at(st, 0) == 0:
+         ok = 0
+      elif label == 1:
+         if at(st, ":") == 1:
+            label = 0
+            colon = 1
+            start = 1
+            done = 1
+         adv(st)
+      elif depth == 0 and (at(st, "case") == 1 or at(st, "default") == 1):
+         if done == 0:
+            ok = 0
+         label = 1
+         adv(st)
+      else:
+         opens = colon
+         colon = 0
+         leaves = at(st, "break") + at(st, "continue") + at(st, "return")
+         if at(st, "{") == 1:
+            if depth == 0:
+               braced = opens
+            depth = depth + 1
+            start = 1
+            done = 0
+            adv(st)
+         elif at(st, "}") == 1:
+            depth = depth - 1
+            if depth > 0 or braced == 0:
+               done = 0
+            start = 1
+            adv(st)
+         elif leaves > 0 and start == 1 and (depth == 0 or (depth == 1 and braced == 1)):
+            broke = at(st, "break")
+            cyc at(st, ";") == 0 and kind_at(st, 0) != 0:
+               adv(st)
+            adv(st)
+            done = 1
+            start = 1
+            if broke == 1:
+               next = at(st, "case") + at(st, "default")
+               if at(st, "}") == 1:
+                  if depth == 0:
+                     next = 1
+                  elif at2(st, 1, "case") == 1 or at2(st, 1, "default") == 1 or at2(st, 1, "}") == 1:
+                     next = 1
+               if next == 0:
+                  ok = 0
+         elif at(st, "break") == 1:
+            ok = 0
+         else:
+            start = at(st, ";")
+            done = 0
+            adv(st)
+   ps(st, 4, save)
+   return ok
+
+# the statements of one case, one level in
+fun case_body(st):
+   indent(st)
+   statements(st, 1)
+   dedent(st)
+   return 0
+
+# an exclusive switch is one if / elif / else chain; default is read last
+fun switch_chain(st, id, ty):
+   branches = 0
+   last = 0 - 1
+   cyc take(st, "}") == 0:
+      list = alloc(257 * 8)
+      n = 0
+      other = 0
+      cyc at(st, "case") == 1 or at(st, "default") == 1:
+         if take(st, "case") == 1:
+            store64(list + n * 8, case_value(st, ty))
+            n = n + 1
+         else:
+            adv(st)
+            expect(st, ":")
+            other = 1
+      if n == 0 and other == 0:
+         nope(st, "a statement before the first case never runs", "move it above the switch")
+      if other == 1:
+         last = gs(st, 4)
+         depth = 0
+         cyc depth > 0 or (at(st, "case") + at(st, "default") + at(st, "}")) == 0:
+            if at(st, "{") == 1:
+               depth = depth + 1
+            if at(st, "}") == 1:
+               depth = depth - 1
+            adv(st)
+      else:
+         o_ind(st)
+         if branches == 0:
+            o(st, "if ")
+         else:
+            o(st, "elif ")
+         i = 0
+         cyc i < n:
+            if i > 0:
+               o(st, " or ")
+            o(st, "s")
+            o_n(st, id)
+            o(st, " == ")
+            o_op(st, constant(st, load64(list + i * 8)))
+            i = i + 1
+         o(st, ":\n")
+         case_body(st)
+         branches = branches + 1
+   if last >= 0:
+      after = gs(st, 4)
+      ps(st, 4, last)
+      if branches == 0:
+         statements(st, 1)
+      else:
+         line(st, "else:")
+         case_body(st)
+      ps(st, 4, after)
+   return 0
+
 # s<n> the value, e<n> no case matches, h<n> a label was reached, g<n> no break yet
 fun switch_statement(st):
    expect(st, "(")
@@ -2923,6 +3054,23 @@ fun switch_statement(st):
    body_at = gs(st, 4)
    list = case_list(st, ty)
    ps(st, 4, body_at)
+   if switch_clean(st) == 1:
+      old = gs(st, 19)
+      in_switch = gs(st, 40)
+      jumped = gs(st, 21)
+      locals = gs(st, 10)
+      slots = gs(st, 18)
+      frame = gs(st, 48)
+      ps(st, 19, id)
+      ps(st, 40, 2)
+      switch_chain(st, id, ty)
+      ps(st, 19, old)
+      ps(st, 40, in_switch)
+      ps(st, 10, locals)
+      ps(st, 18, slots)
+      ps(st, 48, frame)
+      ps(st, 21, jumped)
+      return 0
    flag(st, "", "e", id, " = 1\n")
    i = 0
    cyc i < load64(list):
@@ -3117,7 +3265,7 @@ fun jump(st, out):
    if out == 1:
       if in_switch == 0:
          line(st, "stop")
-      else:
+      elif in_switch == 1:
          flag(st, "", "g", id, " = 0\n")
          ps(st, 21, 1)
    else:
