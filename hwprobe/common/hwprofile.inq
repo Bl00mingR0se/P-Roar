@@ -51,25 +51,3 @@ FEATURE_SSE2 = 512
 FEATURE_AVX = 1024
 FEATURE_AVX2 = 2048
 FEATURE_AVX512 = 4096
-
-# Classification uses normalized capacity values.
-# 0=unknown, 1=efficiency, 2=intermediate, 3=performance
-fun classify_capacity(capacity, minimum, maximum):
-   if capacity < 0:
-      return 0
-   if maximum <= minimum:
-      return 0
-   if capacity == maximum:
-      return 3
-   if capacity == minimum:
-      return 1
-   return 2
-
-fun profile_is_valid(p: HardwareProfile):
-   if p.logical_cpu_count <= 0:
-      return 0
-   if p.online_cpu_count <= 0:
-      return 0
-   if p.online_cpu_count > p.logical_cpu_count:
-      return 0
-   return 1
