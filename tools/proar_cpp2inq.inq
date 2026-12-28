@@ -27,7 +27,8 @@
 # 9 auto, 10 nullptr, 11 bool, 12 float, 13 double; from 16 up, a row of the
 # type table. A reference
 # parameter is its type plus 1048576.
-# An operand is value * 8 + kind: 1 temporary, 2 variable, 3 constant.
+# An operand is value * 8 + kind: 1 temporary, 2 variable, 3 constant, 4 a
+# double variable, which Inquisition holds as f64 and not as a bit pattern.
 # State slots: 0 source, 1 length, 2 tokens, 3 token count, 4 cursor, 5 names,
 # 6 name count, 7 output, 8 output length, 9 locals, 10 local count, 11 input
 # path, 12 constants, 13 constant count, 14 namespace prefix, 15 prefix length,
@@ -884,6 +885,12 @@ fun new_local(st, ti, ty, constant_):
    ps(st, 10, n + 1)
    return slot * 8 + 2
 
+# the operand naming the variable of local e
+fun var_of(e):
+   if load64(e + 40) == 2:
+      return load64(e + 16) * 8 + 4
+   return load64(e + 16) * 8 + 2
+
 # a local that lives in the frame
 fun new_memory(st, ti, ty, at_off):
    new_local(st, ti, ty, constant(st, 0))
@@ -1555,6 +1562,10 @@ fun o_op(st, x):
    if k == 2:
       o(st, "v")
       o_n(st, v)
+   if k == 4:
+      o(st, "bits(dv")
+      o_n(st, v)
+      o(st, ")")
    if k == 3:
       c = value_of(st, x)
       if c >= 0:
@@ -1579,6 +1590,13 @@ fun newtmp(st):
 
 fun e_set(st, d, a):
    o_ind(st)
+   if (d & 7) == 4:
+      o(st, "dv")
+      o_n(st, d >> 3)
+      o(st, " = ")
+      o_float(st, a, 13)
+      o(st, "\n")
+      return 0
    o_op(st, d)
    o(st, " = ")
    o_op(st, a)
@@ -1646,6 +1664,10 @@ fun is_float(t):
    return 0
 
 fun o_float(st, x, t):
+   if t == 13 and (x & 7) == 4:
+      o(st, "dv")
+      o_n(st, x >> 3)
+      return 0
    if t == 12:
       o(st, "as_f32(")
    else:
@@ -2180,7 +2202,7 @@ fun expr(st):
    if load64(e + 16) == 0:
       nope(st, "this is a constant", "constants cannot change")
    adv(st)
-   var = load64(e + 16) * 8 + 2
+   var = var_of(e)
    mid = gs(st, 8)
    r = expr(st)
    rt = gs(st, 23)
@@ -2304,7 +2326,7 @@ fun binary(st, min):
                left = logical(st, op, convert(st, left, t, 11), lv)
             else:
                # keep the value: the right side may change the variable
-               if (left & 7) == 2:
+               if (left & 7) == 2 or (left & 7) == 4:
                   d = newtmp(st)
                   e_set(st, d, left)
                   left = d
@@ -2368,7 +2390,7 @@ fun step_var(st, op, post):
    ty = load64(e + 8)
    if load64(e + 16) == 0 or ty == 11:
       nope(st, "this cannot be changed", "use a number variable")
-   var = load64(e + 16) * 8 + 2
+   var = var_of(e)
    old = var
    if post == 1:
       old = newtmp(st)
@@ -2552,7 +2574,7 @@ fun name_value(st):
             lvalue(st, x, ty)
             return x
          if slot != 0:
-            x = slot * 8 + 2
+            x = var_of(e)
          value(st, x, ty)
          ps(st, 24, l)
          return x
@@ -2715,7 +2737,11 @@ fun declare_scalar(st, ty, ti, constant_only):
    if constant_only == 1 and (x & 7) == 3:
       new_local(st, ti, vt, x)
    else:
-      e_set(st, new_local(st, ti, vt, 0), x)
+      var = new_local(st, ti, vt, 0)
+      if vt == 13:
+         store64(local_at(st, gs(st, 10) - 1) + 40, 2)
+         var = var + 2
+      e_set(st, var, x)
    return 0
 
 # "T a = x, *b, c[3];" after the type

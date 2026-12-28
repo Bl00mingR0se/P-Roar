@@ -1,7 +1,7 @@
 name: C++ bench across compiler refs
 on:
   push:
-    branches: [ ci/cpp-bank ]
+    branches: [ ci/cpp-bank, ci/cpp-f64 ]
 permissions:
   contents: read
 env:

@@ -344,6 +344,39 @@ int main() {
     return 0;
 }
 """,
+    "double_vars": """
+double twice(double a) { double b = a; b += a; return b; }
+void bump(double &r) { r += 1.25; }
+double g = 2.5;
+int main() {
+    double a = 1.5, b = -0.0, c = 0.0, d, e{3.25}, f{};
+    d = c = a * 2.0;
+    show(static_cast<long>(c * 100)); show(static_cast<long>(d * 100));
+    a += 2; show(static_cast<long>(a * 100));
+    a -= 0.5; a *= 3; a /= 7.0; show(static_cast<long>(a * 1000000));
+    double o = a++; show(static_cast<long>((a - o) * 1000));
+    o = --a; show(static_cast<long>((a - o) * 1000 + a * 1000));
+    if (b) show(1); else show(0);
+    if (!e) show(1); else show(0);
+    show(b == 0.0); show(a > b && e >= 3); show(a != a);
+    double n = c - c; n = n / n; show(n == n); show(n < 1); show(n >= 1);
+    show(static_cast<int>(e)); show(static_cast<long>(static_cast<float>(a) * 1000));
+    show(static_cast<long>(twice(a) * 1000)); show(static_cast<long>(twice(e + f) * 1000));
+    double t = a > 1 ? a : e; show(static_cast<long>(t * 1000));
+    double m = 5.0; bump(m); show(static_cast<long>(m * 100));
+    double &r = e; r += 1; show(static_cast<long>(e * 100));
+    double *p = &f; *p = 9.5; show(static_cast<long>(f * 10));
+    g += a; show(static_cast<long>(g * 1000));
+    { double s = 1.0; for (double i = 0.5; i < 10; i += 1.5) s += i; show(static_cast<long>(s * 10)); }
+    { int q = 7; q += 3; show(q); }
+    { double s2 = 0.25; s2 = s2 + s2 * s2; show(static_cast<long>(s2 * 10000)); }
+    { long q2 = 100; double w = q2; w /= 8; q2 = w; show(q2); }
+    const double k = 4.5; double km = k * 2; show(static_cast<long>(km));
+    double y = 0; for (int i = 0; i < 100000; i++) y = y * 0.999999 + 1.0 / (i + 1.0); show(static_cast<long>(y * 1e12));
+    int sw = 2; switch (sw) { case 1: { double z = 1; show(z); break; } case 2: { double z = 2; z *= 3; show(z); break; } default: show(0); }
+    return 0;
+}
+""",
     "floats": """
 void bd(double d) { show(*reinterpret_cast<unsigned long*>(&d)); }
 void bf(float f) { show(*reinterpret_cast<unsigned*>(&f)); }
