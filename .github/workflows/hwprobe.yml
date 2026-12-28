@@ -9,14 +9,14 @@ on:
   workflow_dispatch:
 
 jobs:
-  hwprobe-arm64:
+  hwprobe-linux-arm64:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     steps:
       - name: Checkout T2
         uses: actions/checkout@v4
 
-      - name: Get inq v2.0.0-preview
+      - name: Get inq v2.0.0-preview (Linux ARM64)
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -28,23 +28,168 @@ jobs:
           mv inq-arm64-emit inq_arm64
           chmod +x inq_*
 
-      - name: Run hwprobe tests
+      - name: Run hwprobe unit tests
         shell: bash
         run: |
           set -euo pipefail
           INQ="$PWD/inq_driver"
           mkdir -p /tmp/hwprobe_out
-
           for name in classification_test profile_test; do
             combined="/tmp/hwprobe_out/${name}.inq"
             bin="/tmp/hwprobe_out/${name}"
-
             cat hwprobe/common/hwprofile.inq \
                 hwprobe/common/hwclassify.inq \
                 "hwprobe/tests/${name}.inq" > "${combined}"
-
             "$INQ" --emit-arm64 "${combined}" "${bin}"
             chmod +x "${bin}"
             "${bin}"
             echo "${name}: OK"
           done
+
+      - name: Run live Linux ARM64 CPU probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          INQ="$PWD/inq_driver"
+          probe="/tmp/hwprobe_out/live_linux.inq"
+          bin="/tmp/hwprobe_out/live_linux"
+          cat hwprobe/common/hwprofile.inq \
+              hwprobe/common/hwclassify.inq \
+              hwprobe/backends/linux.inq > "${probe}"
+          cat << 'EOF' >> "${probe}"
+
+          p: HardwareProfile = arena_new(sizeof(HardwareProfile))
+          ok = probe_linux_arm64(p)
+          report_platform(p)
+          if ok != 1:
+             return 1
+          return 0
+          EOF
+          "$INQ" --emit-arm64 "${probe}" "${bin}"
+          chmod +x "${bin}"
+          "${bin}"
+          echo "live_linux_arm64: OK"
+
+      - name: Build Android ARM64 probe for emulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          INQ="$PWD/inq_driver"
+          probe="/tmp/hwprobe_out/live_android.inq"
+          bin="/tmp/hwprobe_out/live_android"
+          cat hwprobe/common/hwprofile.inq \
+              hwprobe/common/hwclassify.inq \
+              hwprobe/backends/android.inq > "${probe}"
+          cat << 'EOF' >> "${probe}"
+
+          p: HardwareProfile = arena_new(sizeof(HardwareProfile))
+          ok = probe_android_arm64(p)
+          report_platform(p)
+          if ok != 1:
+             return 1
+          return 0
+          EOF
+          "$INQ" --emit-arm64 --bionic "${probe}" "${bin}"
+          chmod +x "${bin}"
+
+      - name: Upload Android probe binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: live_android-arm64
+          path: /tmp/hwprobe_out/live_android
+
+  hwprobe-android-emulator:
+    needs: hwprobe-linux-arm64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - name: Download Android probe binary
+        uses: actions/download-artifact@v4
+        with:
+          name: live_android-arm64
+          path: /tmp/hwprobe_android
+
+      - name: Run probe on Android ARM64 emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: default
+          arch: arm64-v8a
+          script: |
+            set -euo pipefail
+            chmod +x /tmp/hwprobe_android/live_android
+            adb push /tmp/hwprobe_android/live_android /data/local/tmp/live_android
+            adb shell chmod +x /data/local/tmp/live_android
+            adb shell /data/local/tmp/live_android
+            echo "live_android_emulator: OK"
+
+  hwprobe-macos-arm64:
+    runs-on: macos-14
+    timeout-minutes: 10
+    steps:
+      - name: Checkout T2
+        uses: actions/checkout@v4
+
+      - name: Run live macOS ARM64 CPU probe
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Requires macOS ARM64 toolchain binaries published to the release
+          gh release download v2.0.0-preview -R Bl00mingR0se/Inquisition-language -p 'inq-mac-arm64-*' || {
+            echo "BLOCKED: no inq-mac-arm64-* binaries published in v2.0.0-preview yet"
+            exit 1
+          }
+          probe="/tmp/live_macos.inq"
+          bin="/tmp/live_macos"
+          cat hwprobe/common/hwprofile.inq \
+              hwprobe/common/hwclassify.inq \
+              hwprobe/backends/macos.inq > "${probe}"
+          cat << 'EOF' >> "${probe}"
+
+          p: HardwareProfile = arena_new(sizeof(HardwareProfile))
+          ok = probe_macos_arm64(p)
+          report_platform(p)
+          if ok != 1:
+             return 1
+          return 0
+          EOF
+          ./inq-mac-arm64-driver "${probe}" "${bin}"
+          chmod +x "${bin}"
+          "${bin}"
+
+  hwprobe-windows-x86_64:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout T2
+        uses: actions/checkout@v4
+
+      - name: Run live Windows x86-64 CPU probe
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Requires Windows PE64 toolchain binaries published to the release
+          gh release download v2.0.0-preview -R Bl00mingR0se/Inquisition-language -p 'inq-win64-*' || {
+            echo "BLOCKED: no inq-win64-* binaries published in v2.0.0-preview yet"
+            exit 1
+          }
+          probe="$RUNNER_TEMP/live_windows.inq"
+          bin="$RUNNER_TEMP/live_windows.exe"
+          cat hwprobe/common/hwprofile.inq \
+              hwprobe/common/hwclassify.inq \
+              hwprobe/backends/windows.inq > "${probe}"
+          cat << 'EOF' >> "${probe}"
+
+          p: HardwareProfile = arena_new(sizeof(HardwareProfile))
+          ok = probe_windows_x86_64(p)
+          report_platform(p)
+          if ok != 1:
+             return 1
+          return 0
+          EOF
+          ./inq-win64-driver.exe "${probe}" "${bin}"
+          "${bin}"
