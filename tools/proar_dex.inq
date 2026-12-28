@@ -427,6 +427,1381 @@ fun dex_write_insn_return(buf, off, reg):
    store8(buf + off + 1, mod_u(reg, 256))
    return off + 2
 
+
+# =====================================================================
+# CORE BATCH 3: Complete DEX 035 Writer Core (SHA-1, Align, Sections,
+#               Dalvik Instruction Emitters, Verifier)
+# =====================================================================
+
+fun dex_set_field_ids_hdr(buf, count, off):
+   write_u32_le(buf, 80, count)
+   write_u32_le(buf, 84, off)
+   return 0
+
+fun dex_set_data_hdr(buf, size, off):
+   write_u32_le(buf, 104, size)
+   write_u32_le(buf, 108, off)
+   return 0
+
+fun dex_align4(off):
+   r = off & 3
+   if r == 0:
+      return off
+   return off + (4 - r)
+
+fun dex_pad4(buf, off):
+   target = dex_align4(off)
+   cyc off < target:
+      store8(buf + off, 0)
+      off = off + 1
+   return target
+
+fun write_u32_be(buf, off, val):
+   store8(buf + off, (val >> 24) & 255)
+   store8(buf + off + 1, (val >> 16) & 255)
+   store8(buf + off + 2, (val >> 8) & 255)
+   store8(buf + off + 3, val & 255)
+   return 0
+
+fun rotl32(x, n):
+   v = x & 4294967295
+   return ((v << n) | (v >> (32 - n))) & 4294967295
+
+# --- Real SHA-1 over buf[start..end) -> 20-byte digest at out20 ---
+# Uses a caller-provided 320-byte (80 * 4) scratch word buffer `w` (or 640 B if u64 slots).
+fun dex_sha1_block(h, blk, w):
+   i = 0
+   cyc i < 16:
+      p = blk + i * 4
+      v = (load8(p) << 24) | (load8(p + 1) << 16) | (load8(p + 2) << 8) | load8(p + 3)
+      store64(w + i * 8, v & 4294967295)
+      i = i + 1
+   cyc i < 80:
+      t = load64(w + (i - 3) * 8) ^ load64(w + (i - 8) * 8)
+      t = t ^ load64(w + (i - 14) * 8) ^ load64(w + (i - 16) * 8)
+      store64(w + i * 8, rotl32(t, 1))
+      i = i + 1
+   a = load64(h)
+   b = load64(h + 8)
+   c = load64(h + 16)
+   d = load64(h + 24)
+   e = load64(h + 32)
+   i = 0
+   cyc i < 80:
+      if i < 20:
+         f = (b & c) | ((b ^ 4294967295) & d)
+         k = 1518500249
+      else:
+         if i < 40:
+            f = b ^ c ^ d
+            k = 1859775393
+         else:
+            if i < 60:
+               f = (b & c) | (b & d) | (c & d)
+               k = 2400959708
+            else:
+               f = b ^ c ^ d
+               k = 3395469782
+      tmp = (rotl32(a, 5) + f + e + k + load64(w + i * 8)) & 4294967295
+      e = d
+      d = c
+      c = rotl32(b, 30)
+      b = a
+      a = tmp
+      i = i + 1
+   store64(h, (load64(h) + a) & 4294967295)
+   store64(h + 8, (load64(h + 8) + b) & 4294967295)
+   store64(h + 16, (load64(h + 16) + c) & 4294967295)
+   store64(h + 24, (load64(h + 24) + d) & 4294967295)
+   store64(h + 32, (load64(h + 32) + e) & 4294967295)
+   return 0
+
+# scratch must be at least 768 bytes (40 state + 640 words + 64 tail block)
+fun dex_sha1(buf, start, end, out20, scratch):
+   h = scratch
+   w = scratch + 48
+   blk = scratch + 696
+   store64(h, 1732584193)
+   store64(h + 8, 4023233417)
+   store64(h + 16, 2562383102)
+   store64(h + 24, 271733878)
+   store64(h + 32, 3285377520)
+   total = end - start
+   pos = start
+   cyc pos + 64 <= end:
+      dex_sha1_block(h, buf + pos, w)
+      pos = pos + 64
+   rem = end - pos
+   i = 0
+   cyc i < 64:
+      store8(blk + i, 0)
+      i = i + 1
+   i = 0
+   cyc i < rem:
+      store8(blk + i, load8(buf + pos + i))
+      i = i + 1
+   store8(blk + rem, 128)
+   if rem >= 56:
+      dex_sha1_block(h, blk, w)
+      i = 0
+      cyc i < 64:
+         store8(blk + i, 0)
+         i = i + 1
+   bits = total * 8
+   i = 0
+   cyc i < 8:
+      store8(blk + 63 - i, (bits >> (i * 8)) & 255)
+      i = i + 1
+   dex_sha1_block(h, blk, w)
+   i = 0
+   cyc i < 5:
+      write_u32_be(out20, i * 4, load64(h + i * 8))
+      i = i + 1
+   return 20
+
+# Stamp SHA-1 signature [12..31] over bytes [32..file_size), then Adler-32 [8..11]
+# over bytes [12..file_size). scratch must be at least 768 bytes.
+fun dex_stamp_hashes(buf, file_size, scratch):
+   if file_size < 112:
+      return 0
+   dex_sha1(buf, 32, file_size, buf + 12, scratch)
+   return dex_stamp_checksum(buf, file_size)
+
+# Verify magic, header_size, endian_tag, file_size, SHA-1, and Adler-32.
+# Returns 1 when valid, 0 when invalid. scratch must be at least 800 bytes.
+fun dex_verify(buf, len, scratch):
+   if dex_check_bounds(buf, len) == 0:
+      return 0
+   if read_u32_le(buf, 36) != 112:
+      return 0
+   if read_u32_le(buf, 40) != 305419896:
+      return 0
+   fs = read_u32_le(buf, 32)
+   if fs < 112:
+      return 0
+   digest = scratch + 768
+   dex_sha1(buf, 32, fs, digest, scratch)
+   i = 0
+   cyc i < 20:
+      if load8(buf + 12 + i) != load8(digest + i):
+         return 0
+      i = i + 1
+   if read_u32_le(buf, 8) != dex_adler32(buf, 12, fs):
+      return 0
+   return 1
+
+# --- 4-Byte-Aligned type_list Writer ---
+# type_idxs points to `count` u16 values stored as 64-bit entries (8-byte stride).
+fun dex_write_type_list(buf, off, type_idxs, count):
+   off = dex_pad4(buf, off)
+   write_u32_le(buf, off, count)
+   p = off + 4
+   i = 0
+   cyc i < count:
+      write_u16_le(buf, p, load64(type_idxs + i * 8))
+      p = p + 2
+      i = i + 1
+   return dex_pad4(buf, p)
+
+# --- encoded_field Entry (2 ULEB128 Values) ---
+fun dex_write_encoded_field(buf, off, field_idx_diff, access_flags):
+   n0 = uleb128_encode(buf, off, field_idx_diff)
+   p = off + n0
+   n1 = uleb128_encode(buf, p, access_flags)
+   return p + n1
+
+# --- Full 32-Byte class_def_item Writer ---
+fun dex_write_class_def_full(buf, off, class_idx, access_flags, super_idx, ifaces_off, src_idx, annot_off, data_off, svals_off):
+   write_u32_le(buf, off, class_idx)
+   write_u32_le(buf, off + 4, access_flags)
+   write_u32_le(buf, off + 8, super_idx)
+   write_u32_le(buf, off + 12, ifaces_off)
+   write_u32_le(buf, off + 16, src_idx)
+   write_u32_le(buf, off + 20, annot_off)
+   write_u32_le(buf, off + 24, data_off)
+   write_u32_le(buf, off + 28, svals_off)
+   return off + 32
+
+# --- Extended Dalvik 16-Bit Instruction Emitters ---
+fun dex_write_insn_move(buf, off, dst, src):
+   store8(buf + off, 1)
+   store8(buf + off + 1, ((src & 15) << 4) | (dst & 15))
+   return off + 2
+
+fun dex_write_insn_move_obj(buf, off, dst, src):
+   store8(buf + off, 7)
+   store8(buf + off + 1, ((src & 15) << 4) | (dst & 15))
+   return off + 2
+
+fun dex_write_insn_move_result(buf, off, reg):
+   store8(buf + off, 10)
+   store8(buf + off + 1, reg & 255)
+   return off + 2
+
+fun dex_write_insn_move_result_obj(buf, off, reg):
+   store8(buf + off, 12)
+   store8(buf + off + 1, reg & 255)
+   return off + 2
+
+fun dex_write_insn_return_obj(buf, off, reg):
+   store8(buf + off, 17)
+   store8(buf + off + 1, reg & 255)
+   return off + 2
+
+fun dex_write_insn_const16(buf, off, reg, val16):
+   store8(buf + off, 19)
+   store8(buf + off + 1, reg & 255)
+   write_u16_le(buf, off + 2, val16 & 65535)
+   return off + 4
+
+fun dex_write_insn_const_string(buf, off, reg, str_idx):
+   store8(buf + off, 26)
+   store8(buf + off + 1, reg & 255)
+   write_u16_le(buf, off + 2, str_idx & 65535)
+   return off + 4
+
+fun dex_write_insn_new_instance(buf, off, dst, type_idx):
+   store8(buf + off, 34)
+   store8(buf + off + 1, dst & 255)
+   write_u16_le(buf, off + 2, type_idx & 65535)
+   return off + 4
+
+# format 23x: add-int=144..ushr-int=154
+fun dex_write_insn_binop(buf, off, op, dst, src1, src2):
+   store8(buf + off, op & 255)
+   store8(buf + off + 1, dst & 255)
+   store8(buf + off + 2, src1 & 255)
+   store8(buf + off + 3, src2 & 255)
+   return off + 4
+
+# format 10t: goto +BB (signed 8-bit branch offset in code units)
+fun dex_write_insn_goto(buf, off, rel8):
+   store8(buf + off, 40)
+   store8(buf + off + 1, rel8 & 255)
+   return off + 2
+
+# format 22t: if-eq=50, if-ne=51, if-lt=52, if-ge=53, if-gt=54, if-le=55
+fun dex_write_insn_if_test(buf, off, op, rA, rB, rel16):
+   store8(buf + off, op & 255)
+   store8(buf + off + 1, ((rB & 15) << 4) | (rA & 15))
+   write_u16_le(buf, off + 2, rel16 & 65535)
+   return off + 4
+
+# format 22c: iget=82..iget-short=88, iput=89..iput-short=95
+fun dex_write_insn_ifield(buf, off, op, rA, rB, field_idx):
+   store8(buf + off, op & 255)
+   store8(buf + off + 1, ((rB & 15) << 4) | (rA & 15))
+   write_u16_le(buf, off + 2, field_idx & 65535)
+   return off + 4
+
+# format 21c: sget=96..sget-short=102, sput=103..sput-short=109
+fun dex_write_insn_sfield(buf, off, op, reg, field_idx):
+   store8(buf + off, op & 255)
+   store8(buf + off + 1, reg & 255)
+   write_u16_le(buf, off + 2, field_idx & 65535)
+   return off + 4
+
+# format 35c: invoke-virtual=110, super=111, direct=112, static=113, interface=114
+fun dex_write_insn_invoke(buf, off, op, method_idx, argc, r0, r1, r2, r3, r4):
+   store8(buf + off, op & 255)
+   store8(buf + off + 1, ((argc & 15) << 4) | (r4 & 15))
+   write_u16_le(buf, off + 2, method_idx & 65535)
+   store8(buf + off + 4, ((r1 & 15) << 4) | (r0 & 15))
+   store8(buf + off + 5, ((r3 & 15) << 4) | (r2 & 15))
+   return off + 6
+
+# Write code_item header with outs_size and tries_size explicitly
+fun dex_write_code_item_full(buf, off, regs, ins, outs, insns_units):
+   off = dex_pad4(buf, off)
+   write_u16_le(buf, off, regs)
+   write_u16_le(buf, off + 2, ins)
+   write_u16_le(buf, off + 4, outs)
+   write_u16_le(buf, off + 6, 0)
+   write_u32_le(buf, off + 8, 0)
+   write_u32_le(buf, off + 12, insns_units)
+   return off + 16
+
+
+# =====================================================================
+# DEX 035 file writer (dx_* helpers, dex_w_* API). No system calls: the
+# caller gives the memory, so it can be tested on any 64-bit processor.
+#
+# Strings, types, prototypes, fields and methods are handed out as handles
+# in the order they are first seen. Instructions hold those handles in their
+# index fields; dex_w_finish sorts the tables as the format requires and
+# rewrites every index to its final place.
+#
+# A first failure is kept (dex_w_error) and dex_w_finish then returns 0.
+# =====================================================================
+
+# writer layout: 0 next free, 8 end, 16 error text or 0, 24 too-small text or 0
+# sets (48 bytes each: items, count, cap, table, table size):
+#   32 strings, 80 types, 128 protos, 176 fields, 224 methods, 272 class types
+# 320 class records (vector: data, count, cap)
+fun dx_strings(w):
+   return w + 32
+
+fun dx_types(w):
+   return w + 80
+
+fun dx_protos(w):
+   return w + 128
+
+fun dx_fields(w):
+   return w + 176
+
+fun dx_methods(w):
+   return w + 224
+
+fun dx_class_types(w):
+   return w + 272
+
+fun dx_classes(w):
+   return w + 320
+
+# 24: the last finish found its buffer too small (not a lasting error)
+fun dex_w_error(w):
+   if load64(w + 16) != 0:
+      return load64(w + 16)
+   return load64(w + 24)
+
+fun dx_small(w):
+   store64(w + 24, "the output buffer is too small")
+   return 0
+
+fun dx_fail(w, why):
+   if load64(w + 16) == 0:
+      store64(w + 16, why)
+   return 0
+
+# zeroed memory from the caller's area, or 0 with the error set
+fun dx_alloc(w, n):
+   cur = load64(w)
+   need = (n + 7) & (0 - 8)
+   if need > load64(w + 8) - cur:
+      return dx_fail(w, "the writer ran out of memory")
+   store64(w, cur + need)
+   i = 0
+   cyc i < need:
+      store64(cur + i, 0)
+      i = i + 8
+   return cur
+
+fun dex_w_new(arena, arena_end):
+   if arena_end - arena < 4096:
+      return 0
+   i = 0
+   cyc i < 384:
+      store64(arena + i, 0)
+      i = i + 8
+   store64(arena, arena + 384)
+   store64(arena + 8, arena_end)
+   return arena
+
+fun dx_copy(dst, src, n):
+   i = 0
+   cyc i < n:
+      store8(dst + i, load8(src + i))
+      i = i + 1
+   return 0
+
+fun dx_len(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
+
+fun dx_get32(p):
+   return load8(p) | (load8(p + 1) << 8) | (load8(p + 2) << 16) | (load8(p + 3) << 24)
+
+fun dx_set32(p, v):
+   store8(p, v & 255)
+   store8(p + 1, (v >> 8) & 255)
+   store8(p + 2, (v >> 16) & 255)
+   store8(p + 3, (v >> 24) & 255)
+   return 0
+
+# room for one more record at the end of a vector (data, count, cap)
+fun dx_push(w, vec, stride):
+   n = load64(vec + 8)
+   if n == load64(vec + 16):
+      cap = n * 2
+      if cap < 8:
+         cap = 8
+      data = dx_alloc(w, cap * stride)
+      if data == 0:
+         return 0
+      dx_copy(data, load64(vec), n * stride)
+      store64(vec, data)
+      store64(vec + 16, cap)
+   store64(vec + 8, n + 1)
+   return load64(vec) + n * stride
+
+# ---- sets: each distinct byte key gets the next handle
+# item (32 bytes): key, key length, extra, final index
+fun dx_item(set, id):
+   return load64(set) + id * 32
+
+fun dx_count(set):
+   return load64(set + 8)
+
+fun dx_hash(key, n):
+   h = 2166136261
+   i = 0
+   cyc i < n:
+      h = ((h ^ load8(key + i)) * 16777619) & 4294967295
+      i = i + 1
+   return h
+
+fun dx_same(a, b, n):
+   i = 0
+   cyc i < n:
+      if load8(a + i) != load8(b + i):
+         return 0
+      i = i + 1
+   return 1
+
+# slot of the key in the table: the one holding it, or the free one for it
+fun dx_slot(set, key, n):
+   table = load64(set + 24)
+   mask = load64(set + 32) - 1
+   s = dx_hash(key, n) & mask
+   cyc load64(table + s * 8) != 0:
+      it = dx_item(set, load64(table + s * 8) - 1)
+      if load64(it + 8) == n:
+         if dx_same(load64(it), key, n) != 0:
+            return s
+      s = (s + 1) & mask
+   return s
+
+fun dx_rehash(w, set):
+   size = load64(set + 32) * 2
+   if size < 64:
+      size = 64
+   table = dx_alloc(w, size * 8)
+   if table == 0:
+      return 0
+   store64(set + 24, table)
+   store64(set + 32, size)
+   i = 0
+   cyc i < dx_count(set):
+      it = dx_item(set, i)
+      store64(table + dx_slot(set, load64(it), load64(it + 8)) * 8, i + 1)
+      i = i + 1
+   return 1
+
+# the handle of a key, added when new; 0 - 1 with the error set on failure
+fun dx_intern(w, set, key, n):
+   if (dx_count(set) + 1) * 2 > load64(set + 32):
+      if dx_rehash(w, set) == 0:
+         return 0 - 1
+   s = dx_slot(set, key, n)
+   found = load64(load64(set + 24) + s * 8)
+   if found != 0:
+      return found - 1
+   copy = dx_alloc(w, n + 1)
+   if copy == 0:
+      return 0 - 1
+   dx_copy(copy, key, n)
+   it = dx_push(w, set, 32)
+   if it == 0:
+      return 0 - 1
+   id = dx_count(set) - 1
+   store64(it, copy)
+   store64(it + 8, n)
+   store64(it + 16, 0)
+   store64(it + 24, 0)
+   store64(load64(set + 24) + s * 8, id + 1)
+   return id
+
+fun dx_put3(p, u):
+   store8(p, 224 | (u >> 12))
+   store8(p + 1, 128 | ((u >> 6) & 63))
+   store8(p + 2, 128 | (u & 63))
+   return 3
+
+# A string is kept in modified UTF-8. Byte order of that form is the UTF-16
+# order the format sorts by. UTF-8 and modified UTF-8 input both work.
+fun dex_w_add_str(w, s):
+   if load64(w + 16) != 0:
+      return 0 - 1
+   n = dx_len(s)
+   m = dx_alloc(w, n * 2 + 8)
+   if m == 0:
+      return 0 - 1
+   i = 0
+   out = 0
+   units = 0
+   cyc i < n:
+      b = load8(s + i)
+      if b >= 240:
+         if i + 4 > n:
+            dx_fail(w, "a string ends inside a character")
+            return 0 - 1
+         cp = ((b & 7) << 18) | ((load8(s + i + 1) & 63) << 12)
+         cp = cp | ((load8(s + i + 2) & 63) << 6) | (load8(s + i + 3) & 63)
+         v = cp - 65536
+         out = out + dx_put3(m + out, 55296 | (v >> 10))
+         out = out + dx_put3(m + out, 56320 | (v & 1023))
+         units = units + 2
+         i = i + 4
+      else:
+         if (b & 192) != 128:
+            units = units + 1
+         store8(m + out, b)
+         out = out + 1
+         i = i + 1
+   id = dx_intern(w, dx_strings(w), m, out)
+   if id >= 0:
+      store64(dx_item(dx_strings(w), id) + 16, units)
+   return id
+
+fun dx_room16(w, id):
+   if id >= 65536:
+      dx_fail(w, "more than 65536 types, prototypes, fields or methods: one DEX file cannot hold them")
+      return 0 - 1
+   return id
+
+fun dex_w_add_type(w, desc):
+   sid = dex_w_add_str(w, desc)
+   if sid < 0:
+      return 0 - 1
+   key = dx_alloc(w, 8)
+   if key == 0:
+      return 0 - 1
+   dx_set32(key, sid)
+   return dx_room16(w, dx_intern(w, dx_types(w), key, 4))
+
+fun dx_shorty_ch(desc):
+   c = load8(desc)
+   if c == 91:
+      return 76
+   return c
+
+# params is a list of pcnt descriptor pointers, 8 bytes each
+fun dex_w_add_proto(w, ret, params, pcnt):
+   if load64(w + 16) != 0:
+      return 0 - 1
+   if (pcnt < 0) or (pcnt > 255):
+      dx_fail(w, "a method takes at most 255 parameters")
+      return 0 - 1
+   key = dx_alloc(w, (pcnt + 1) * 4)
+   shorty = dx_alloc(w, pcnt + 2)
+   if (key == 0) or (shorty == 0):
+      return 0 - 1
+   tid = dex_w_add_type(w, ret)
+   if tid < 0:
+      return 0 - 1
+   dx_set32(key, tid)
+   store8(shorty, dx_shorty_ch(ret))
+   i = 0
+   cyc i < pcnt:
+      d = load64(params + i * 8)
+      tid = dex_w_add_type(w, d)
+      if tid < 0:
+         return 0 - 1
+      dx_set32(key + 4 + i * 4, tid)
+      store8(shorty + 1 + i, dx_shorty_ch(d))
+      i = i + 1
+   short_sid = dex_w_add_str(w, shorty)
+   if short_sid < 0:
+      return 0 - 1
+   id = dx_intern(w, dx_protos(w), key, (pcnt + 1) * 4)
+   if id < 0:
+      return 0 - 1
+   store64(dx_item(dx_protos(w), id) + 16, short_sid)
+   return dx_room16(w, id)
+
+fun dx_triple(w, set, a, b, c):
+   if (a < 0) or (b < 0) or (c < 0):
+      return 0 - 1
+   key = dx_alloc(w, 16)
+   if key == 0:
+      return 0 - 1
+   dx_set32(key, a)
+   dx_set32(key + 4, b)
+   dx_set32(key + 8, c)
+   return dx_room16(w, dx_intern(w, set, key, 12))
+
+fun dex_w_add_field(w, cls, name, typ):
+   c = dex_w_add_type(w, cls)
+   n = dex_w_add_str(w, name)
+   t = dex_w_add_type(w, typ)
+   return dx_triple(w, dx_fields(w), c, n, t)
+
+fun dex_w_add_method(w, cls, name, ret, params, pcnt):
+   c = dex_w_add_type(w, cls)
+   n = dex_w_add_str(w, name)
+   p = dex_w_add_proto(w, ret, params, pcnt)
+   return dx_triple(w, dx_methods(w), c, n, p)
+
+# class record (112 bytes): 0 type, 8 flags, 16 superclass type + 1,
+# 24 interfaces, 48 fields, 72 methods (vectors), 96 ordering state
+fun dx_class(w, cid):
+   return load64(dx_classes(w)) + cid * 112
+
+# super is 0 for a class without one
+fun dex_w_add_class(w, cls, flags, super):
+   tid = dex_w_add_type(w, cls)
+   if tid < 0:
+      return 0 - 1
+   st = 0
+   if super != 0:
+      st = dex_w_add_type(w, super) + 1
+      if st == 0:
+         return 0 - 1
+   key = dx_alloc(w, 8)
+   if key == 0:
+      return 0 - 1
+   dx_set32(key, tid)
+   before = dx_count(dx_class_types(w))
+   cid = dx_intern(w, dx_class_types(w), key, 4)
+   if cid < 0:
+      return 0 - 1
+   if cid < before:
+      dx_fail(w, "a class was added twice")
+      return 0 - 1
+   c = dx_push(w, dx_classes(w), 112)
+   if c == 0:
+      return 0 - 1
+   i = 0
+   cyc i < 112:
+      store64(c + i, 0)
+      i = i + 8
+   store64(c, tid)
+   store64(c + 8, flags)
+   store64(c + 16, st)
+   return cid
+
+fun dex_w_add_interface(w, cid, desc):
+   if (load64(w + 16) != 0) or (cid < 0):
+      return 0 - 1
+   tid = dex_w_add_type(w, desc)
+   if tid < 0:
+      return 0 - 1
+   v = dx_class(w, cid) + 24
+   i = 0
+   cyc i < load64(v + 8):
+      if load64(load64(v) + i * 8) == tid:
+         dx_fail(w, "an interface was added twice")
+         return 0 - 1
+      i = i + 1
+   p = dx_push(w, v, 8)
+   if p == 0:
+      return 0 - 1
+   store64(p, tid)
+   return 0
+
+fun dex_w_add_class_field(w, cid, name, typ, flags):
+   if (load64(w + 16) != 0) or (cid < 0):
+      return 0 - 1
+   c = dx_class(w, cid)
+   n = dex_w_add_str(w, name)
+   t = dex_w_add_type(w, typ)
+   fid = dx_triple(w, dx_fields(w), load64(c), n, t)
+   if fid < 0:
+      return 0 - 1
+   v = dx_class(w, cid) + 48
+   p = dx_push(w, v, 16)
+   if p == 0:
+      return 0 - 1
+   store64(p, fid)
+   store64(p + 8, flags)
+   return fid
+
+# insns holds insns_bytes of Dalvik code (0 for abstract and native methods).
+# Member record (64 bytes): method, flags, registers, ins, outs, code, bytes, place
+fun dex_w_add_class_method(w, cid, name, ret, params, pcnt, flags, regs, ins, outs, insns, insns_bytes):
+   if (load64(w + 16) != 0) or (cid < 0):
+      return 0 - 1
+   n = dex_w_add_str(w, name)
+   p = dex_w_add_proto(w, ret, params, pcnt)
+   mid = dx_triple(w, dx_methods(w), load64(dx_class(w, cid)), n, p)
+   if mid < 0:
+      return 0 - 1
+   if load8(name) == 60:
+      flags = flags | 65536
+   # 1024 abstract, 256 native
+   if (flags & 1280) != 0:
+      if insns_bytes != 0:
+         dx_fail(w, "an abstract or native method cannot have code")
+         return 0 - 1
+   else:
+      if (insns_bytes <= 0) or ((insns_bytes & 1) != 0):
+         dx_fail(w, "a method needs a whole number of code units")
+         return 0 - 1
+      want = 0
+      if (flags & 8) == 0:
+         want = 1
+      i = 0
+      cyc i < pcnt:
+         c = load8(load64(params + i * 8))
+         want = want + 1
+         if (c == 74) or (c == 68):
+            want = want + 1
+         i = i + 1
+      if (ins != want) or (regs < ins) or (regs > 65535) or (outs > 255):
+         dx_fail(w, "register counts do not fit the method's parameters")
+         return 0 - 1
+   v = dx_class(w, cid) + 72
+   code = 0
+   if insns_bytes > 0:
+      code = dx_alloc(w, insns_bytes)
+      if code == 0:
+         return 0 - 1
+      dx_copy(code, insns, insns_bytes)
+   m = dx_push(w, v, 64)
+   if m == 0:
+      return 0 - 1
+   store64(m, mid)
+   store64(m + 8, flags)
+   store64(m + 16, regs)
+   store64(m + 24, ins)
+   store64(m + 32, outs)
+   store64(m + 40, code)
+   store64(m + 48, insns_bytes)
+   store64(m + 56, 0)
+   return mid
+
+# ---- ordering
+# final index of item id of a set
+fun dx_at(set, id):
+   return load64(dx_item(set, id) + 24)
+
+fun dx_key32(set, id, k):
+   return dx_get32(load64(dx_item(set, id)) + k * 4)
+
+fun dx_cmp_bytes(w, a, b):
+   x = dx_item(dx_strings(w), a)
+   y = dx_item(dx_strings(w), b)
+   n = load64(x + 8)
+   m = load64(y + 8)
+   i = 0
+   cyc (i < n) and (i < m):
+      d = load8(load64(x) + i) - load8(load64(y) + i)
+      if d != 0:
+         return d
+      i = i + 1
+   return n - m
+
+# what: 1 strings, 2 types, 3 prototypes, 4 fields, 5 methods, 6 class members
+fun dx_cmp(w, what, a, b):
+   if what == 1:
+      return dx_cmp_bytes(w, a, b)
+   if what == 2:
+      return dx_at(dx_strings(w), dx_key32(dx_types(w), a, 0)) - dx_at(dx_strings(w), dx_key32(dx_types(w), b, 0))
+   if what == 3:
+      set = dx_protos(w)
+      na = load64(dx_item(set, a) + 8) / 4
+      nb = load64(dx_item(set, b) + 8) / 4
+      i = 0
+      cyc (i < na) and (i < nb):
+         d = dx_at(dx_types(w), dx_key32(set, a, i)) - dx_at(dx_types(w), dx_key32(set, b, i))
+         if d != 0:
+            return d
+         i = i + 1
+      return na - nb
+   if (what == 4) or (what == 5):
+      set = dx_fields(w)
+      third = dx_types(w)
+      if what == 5:
+         set = dx_methods(w)
+         third = dx_protos(w)
+      d = dx_at(dx_types(w), dx_key32(set, a, 0)) - dx_at(dx_types(w), dx_key32(set, b, 0))
+      if d != 0:
+         return d
+      d = dx_at(dx_strings(w), dx_key32(set, a, 1)) - dx_at(dx_strings(w), dx_key32(set, b, 1))
+      if d != 0:
+         return d
+      return dx_at(third, dx_key32(set, a, 2)) - dx_at(third, dx_key32(set, b, 2))
+   return a - b
+
+# merge sort of n 8-byte values
+fun dx_sort(w, what, list, tmp, n):
+   if n < 2:
+      return 0
+   half = n / 2
+   dx_sort(w, what, list, tmp, half)
+   dx_sort(w, what, list + half * 8, tmp, n - half)
+   i = 0
+   j = half
+   k = 0
+   cyc k < n:
+      left = 0
+      if i < half:
+         left = 1
+         if j < n:
+            if dx_cmp(w, what, load64(list + j * 8), load64(list + i * 8)) < 0:
+               left = 0
+      if left != 0:
+         store64(tmp + k * 8, load64(list + i * 8))
+         i = i + 1
+      else:
+         store64(tmp + k * 8, load64(list + j * 8))
+         j = j + 1
+      k = k + 1
+   dx_copy(list, tmp, n * 8)
+   return 0
+
+# the handles of a set in final order; also stores each item's final index
+fun dx_order(w, set, what):
+   n = dx_count(set)
+   list = dx_alloc(w, n * 8 + 8)
+   tmp = dx_alloc(w, n * 8 + 8)
+   if (list == 0) or (tmp == 0):
+      return 0
+   i = 0
+   cyc i < n:
+      store64(list + i * 8, i)
+      i = i + 1
+   dx_sort(w, what, list, tmp, n)
+   i = 0
+   cyc i < n:
+      store64(dx_item(set, load64(list + i * 8)) + 24, i)
+      i = i + 1
+   return list
+
+# class definitions: a class comes after its superclass and interfaces
+fun dx_visit(w, cid, out):
+   c = dx_class(w, cid)
+   state = load64(c + 96)
+   if state == 2:
+      return 0
+   if state == 1:
+      return dx_fail(w, "classes inherit from each other in a circle")
+   store64(c + 96, 1)
+   n = load64(c + 32)
+   i = 0 - 1
+   cyc i < n:
+      t = 0 - 1
+      if i < 0:
+         t = load64(c + 16) - 1
+      else:
+         t = load64(load64(c + 24) + i * 8)
+      if t >= 0:
+         key = dx_alloc(w, 8)
+         if key == 0:
+            return 0
+         dx_set32(key, t)
+         set = dx_class_types(w)
+         s = dx_slot(set, key, 4)
+         found = load64(load64(set + 24) + s * 8)
+         if found != 0:
+            dx_visit(w, found - 1, out)
+      i = i + 1
+   store64(c + 96, 2)
+   p = dx_push(w, out, 8)
+   if p == 0:
+      return 0
+   store64(p, cid)
+   return 0
+
+# ---- instructions
+# code units of an instruction by opcode, 0 for one that is not handled
+fun dx_width(op):
+   if (op <= 1) or (op == 4) or (op == 7):
+      return 1
+   if (op == 2) or (op == 5) or (op == 8):
+      return 2
+   if (op == 3) or (op == 6) or (op == 9):
+      return 3
+   if (op >= 10) and (op <= 18):
+      return 1
+   if (op == 19) or (op == 21) or (op == 22) or (op == 25) or (op == 26) or (op == 28):
+      return 2
+   if (op == 20) or (op == 23) or (op == 27):
+      return 3
+   if op == 24:
+      return 5
+   if (op == 29) or (op == 30) or (op == 33) or (op == 39) or (op == 40):
+      return 1
+   if (op == 31) or (op == 32) or (op == 34) or (op == 35) or (op == 41):
+      return 2
+   if (op == 36) or (op == 37) or (op == 38) or ((op >= 42) and (op <= 44)):
+      return 3
+   if (op >= 45) and (op <= 61):
+      return 2
+   if (op >= 68) and (op <= 109):
+      return 2
+   if ((op >= 110) and (op <= 114)) or ((op >= 116) and (op <= 120)):
+      return 3
+   if (op >= 123) and (op <= 143):
+      return 1
+   if (op >= 144) and (op <= 175):
+      return 2
+   if (op >= 176) and (op <= 207):
+      return 1
+   if (op >= 208) and (op <= 226):
+      return 2
+   return 0
+
+# which set the index in the second code unit refers to, 0 for none
+fun dx_ref(w, op):
+   if op == 26:
+      return dx_strings(w)
+   if (op == 28) or (op == 31) or (op == 32) or ((op >= 34) and (op <= 37)):
+      return dx_types(w)
+   if (op >= 82) and (op <= 109):
+      return dx_fields(w)
+   if ((op >= 110) and (op <= 114)) or ((op >= 116) and (op <= 120)):
+      return dx_methods(w)
+   return 0
+
+fun dx_final(w, set, handle):
+   if handle >= dx_count(set):
+      dx_fail(w, "an instruction refers to a handle that was never given out")
+      return 0
+   return dx_at(set, handle)
+
+# rewrite every handle in the code at p (bytes long) to its final index
+fun dx_remap(w, p, bytes):
+   units = bytes / 2
+   i = 0
+   cyc i < units:
+      at = p + i * 2
+      op = load8(at)
+      size = 0
+      # switch and array data blocks: a nop whose high byte names the kind
+      if (op == 0) and (load8(at + 1) != 0):
+         kind = load8(at + 1)
+         if i + 4 <= units:
+            count = load8(at + 2) | (load8(at + 3) << 8)
+            if kind == 1:
+               size = count * 2 + 4
+            if kind == 2:
+               size = count * 4 + 2
+            if kind == 3:
+               size = (count * dx_get32(at + 4) + 1) / 2 + 4
+      else:
+         size = dx_width(op)
+      if (size == 0) or (i + size > units):
+         return dx_fail(w, "code holds an instruction this writer does not handle, or one that is cut off")
+      if op == 27:
+         dx_set32(at + 2, dx_final(w, dx_strings(w), dx_get32(at + 2)))
+      else:
+         set = dx_ref(w, op)
+         if (set != 0) and (size >= 2):
+            idx = dx_final(w, set, load8(at + 2) | (load8(at + 3) << 8))
+            if idx >= 65536:
+               return dx_fail(w, "a string index past 65535 needs const-string/jumbo")
+            store8(at + 2, idx & 255)
+            store8(at + 3, idx >> 8)
+      i = i + size
+   return 0
+
+# ---- the file. o: 0 buffer, 8 capacity, 16 position, 24 did not fit
+fun dx_b(o, v):
+   p = load64(o + 16)
+   if p < load64(o + 8):
+      store8(load64(o) + p, v & 255)
+   else:
+      store64(o + 24, 1)
+   store64(o + 16, p + 1)
+   return 0
+
+fun dx_h(o, v):
+   dx_b(o, v)
+   dx_b(o, v >> 8)
+   return 0
+
+fun dx_u(o, v):
+   dx_h(o, v)
+   dx_h(o, v >> 16)
+   return 0
+
+fun dx_uleb(o, v):
+   cyc v >= 128:
+      dx_b(o, (v & 127) | 128)
+      v = v >> 7
+   dx_b(o, v)
+   return 0
+
+fun dx_pad(o):
+   cyc (load64(o + 16) & 3) != 0:
+      dx_b(o, 0)
+   return load64(o + 16)
+
+fun dx_map(o, kind, n, off):
+   dx_h(o, kind)
+   dx_h(o, 0)
+   dx_u(o, n)
+   dx_u(o, off)
+   return 0
+
+# a type_list (u32 count, u16 types), written once per distinct list.
+# key is the list of type handles, 4 bytes each.
+fun dx_type_list(w, o, lists, key, n):
+   final = dx_alloc(w, n * 4 + 4)
+   if final == 0:
+      return 0
+   i = 0
+   cyc i < n:
+      dx_set32(final + i * 4, dx_at(dx_types(w), dx_get32(key + i * 4)))
+      i = i + 1
+   before = dx_count(lists)
+   id = dx_intern(w, lists, final, n * 4)
+   if id < 0:
+      return 0
+   if id >= before:
+      store64(dx_item(lists, id) + 24, dx_pad(o))
+      dx_u(o, n)
+      i = 0
+      cyc i < n:
+         dx_h(o, dx_get32(final + i * 4))
+         i = i + 1
+   return load64(dx_item(lists, id) + 24)
+
+fun dx_iface_list(w, o, lists, c):
+   n = load64(c + 32)
+   if n == 0:
+      return 0
+   key = dx_alloc(w, n * 4 + 4)
+   if key == 0:
+      return 0
+   i = 0
+   cyc i < n:
+      dx_set32(key + i * 4, load64(load64(c + 24) + i * 8))
+      i = i + 1
+   return dx_type_list(w, o, lists, key, n)
+
+# members of one kind (mask: flag bits that put it in the first group)
+# written in order of their final index; methods have a code offset
+fun dx_members(w, o, c, is_method, first, write):
+   vec = c + 48
+   stride = 16
+   set = dx_fields(w)
+   mask = 8
+   if is_method != 0:
+      vec = c + 72
+      stride = 64
+      set = dx_methods(w)
+      # static, private, constructor: the "direct" methods
+      mask = 65546
+   n = load64(vec + 8)
+   order = 0
+   tmp = 0
+   if write != 0:
+      order = dx_alloc(w, n * 8 + 8)
+      tmp = dx_alloc(w, n * 8 + 8)
+      if (order == 0) or (tmp == 0):
+         return 0
+   picked = 0
+   i = 0
+   cyc i < n:
+      rec = load64(vec) + i * stride
+      direct = 0
+      if (load64(rec + 8) & mask) != 0:
+         direct = 1
+      if direct == first:
+         if write != 0:
+            store64(order + picked * 8, (dx_at(set, load64(rec)) << 32) | i)
+         picked = picked + 1
+      i = i + 1
+   if write == 0:
+      return picked
+   dx_sort(w, 6, order, tmp, picked)
+   prev = 0
+   i = 0
+   cyc i < picked:
+      v = load64(order + i * 8)
+      idx = v >> 32
+      rec = load64(vec) + (v & 4294967295) * stride
+      if (i > 0) and (idx == prev):
+         return dx_fail(w, "a field or method was added to its class twice")
+      dx_uleb(o, idx - prev)
+      dx_uleb(o, load64(rec + 8))
+      if is_method != 0:
+         dx_uleb(o, load64(rec + 56))
+      prev = idx
+      i = i + 1
+   return picked
+
+# Writes the file into buf (cap bytes) and returns its size, or 0 with
+# dex_w_error set. It may be called again, with a larger buffer for one.
+fun dex_w_finish(w, buf, cap):
+   store64(w + 24, 0)
+   if load64(w + 16) != 0:
+      return 0
+   mark = load64(w)
+   size = dx_build(w, buf, cap)
+   store64(w, mark)
+   i = 0
+   cyc i < load64(dx_classes(w) + 8):
+      store64(dx_class(w, i) + 96, 0)
+      i = i + 1
+   return size
+
+fun dx_build(w, buf, cap):
+   strs = dx_order(w, dx_strings(w), 1)
+   if strs == 0:
+      return 0
+   types = dx_order(w, dx_types(w), 2)
+   if types == 0:
+      return 0
+   protos = dx_order(w, dx_protos(w), 3)
+   if protos == 0:
+      return 0
+   fields = dx_order(w, dx_fields(w), 4)
+   if fields == 0:
+      return 0
+   methods = dx_order(w, dx_methods(w), 5)
+   if methods == 0:
+      return 0
+   sc = dx_count(dx_strings(w))
+   tc = dx_count(dx_types(w))
+   pc = dx_count(dx_protos(w))
+   fc = dx_count(dx_fields(w))
+   mc = dx_count(dx_methods(w))
+   cc = load64(dx_classes(w) + 8)
+
+   # classes in type order, then moved after what they inherit from
+   order = dx_alloc(w, 24)
+   byid = dx_alloc(w, tc * 8 + 8)
+   if (order == 0) or (byid == 0):
+      return 0
+   i = 0
+   cyc i < cc:
+      store64(byid + dx_at(dx_types(w), load64(dx_class(w, i))) * 8, i + 1)
+      i = i + 1
+   i = 0
+   cyc i < tc:
+      if load64(byid + i * 8) != 0:
+         dx_visit(w, load64(byid + i * 8) - 1, order)
+      i = i + 1
+   if load64(w + 16) != 0:
+      return 0
+
+   str_off = 112
+   typ_off = str_off + sc * 4
+   pro_off = typ_off + tc * 4
+   fld_off = pro_off + pc * 12
+   mtd_off = fld_off + fc * 8
+   cls_off = mtd_off + mc * 8
+   data_off = cls_off + cc * 32
+   if data_off > cap:
+      return dx_small(w)
+
+   o = dx_alloc(w, 32)
+   str_at = dx_alloc(w, sc * 4 + 4)
+   par_at = dx_alloc(w, pc * 8 + 8)
+   itf_at = dx_alloc(w, cc * 8 + 8)
+   dat_at = dx_alloc(w, cc * 8 + 8)
+   lists = dx_alloc(w, 48)
+   if (o == 0) or (str_at == 0) or (par_at == 0) or (itf_at == 0) or (dat_at == 0) or (lists == 0):
+      return 0
+   store64(o, buf)
+   store64(o + 8, cap)
+   store64(o + 16, data_off)
+
+   # code items
+   code_first = 0
+   code_n = 0
+   i = 0
+   cyc i < cc:
+      c = dx_class(w, i)
+      k = 0
+      cyc k < load64(c + 80):
+         m = load64(c + 72) + k * 64
+         bytes = load64(m + 48)
+         store64(m + 56, 0)
+         if bytes > 0:
+            at = dx_pad(o)
+            if code_n == 0:
+               code_first = at
+            code_n = code_n + 1
+            store64(m + 56, at)
+            dx_h(o, load64(m + 16))
+            dx_h(o, load64(m + 24))
+            dx_h(o, load64(m + 32))
+            dx_h(o, 0)
+            dx_u(o, 0)
+            dx_u(o, bytes / 2)
+            code = load64(m + 40)
+            start = load64(o + 16)
+            j = 0
+            cyc j < bytes:
+               dx_b(o, load8(code + j))
+               j = j + 1
+            if load64(o + 24) == 0:
+               dx_remap(w, buf + start, bytes)
+         k = k + 1
+      i = i + 1
+
+   # type lists: parameters, then interfaces
+   i = 0
+   cyc i < pc:
+      h = load64(protos + i * 8)
+      n = load64(dx_item(dx_protos(w), h) + 8) / 4 - 1
+      if n > 0:
+         store64(par_at + i * 8, dx_type_list(w, o, lists, load64(dx_item(dx_protos(w), h)) + 4, n))
+      i = i + 1
+   i = 0
+   cyc i < cc:
+      store64(itf_at + i * 8, dx_iface_list(w, o, lists, dx_class(w, i)))
+      i = i + 1
+
+   # string data
+   sdata = load64(o + 16)
+   i = 0
+   cyc i < sc:
+      it = dx_item(dx_strings(w), load64(strs + i * 8))
+      dx_set32(str_at + i * 4, load64(o + 16))
+      dx_uleb(o, load64(it + 16))
+      j = 0
+      cyc j < load64(it + 8):
+         dx_b(o, load8(load64(it) + j))
+         j = j + 1
+      dx_b(o, 0)
+      i = i + 1
+
+   # class data
+   cdata_first = 0
+   cdata_n = 0
+   i = 0
+   cyc i < cc:
+      c = dx_class(w, i)
+      if load64(c + 56) + load64(c + 80) > 0:
+         at = load64(o + 16)
+         if cdata_n == 0:
+            cdata_first = at
+         cdata_n = cdata_n + 1
+         store64(dat_at + i * 8, at)
+         dx_uleb(o, dx_members(w, o, c, 0, 1, 0))
+         dx_uleb(o, dx_members(w, o, c, 0, 0, 0))
+         dx_uleb(o, dx_members(w, o, c, 1, 1, 0))
+         dx_uleb(o, dx_members(w, o, c, 1, 0, 0))
+         dx_members(w, o, c, 0, 1, 1)
+         dx_members(w, o, c, 0, 0, 1)
+         dx_members(w, o, c, 1, 1, 1)
+         dx_members(w, o, c, 1, 0, 1)
+      i = i + 1
+
+   # map, in order of offset
+   map_off = dx_pad(o)
+   items = 2
+   if sc > 0:
+      items = items + 2
+   if tc > 0:
+      items = items + 1
+   if pc > 0:
+      items = items + 1
+   if fc > 0:
+      items = items + 1
+   if mc > 0:
+      items = items + 1
+   if cc > 0:
+      items = items + 1
+   if code_n > 0:
+      items = items + 1
+   if dx_count(lists) > 0:
+      items = items + 1
+   if cdata_n > 0:
+      items = items + 1
+   dx_u(o, items)
+   dx_map(o, 0, 1, 0)
+   if sc > 0:
+      dx_map(o, 1, sc, str_off)
+   if tc > 0:
+      dx_map(o, 2, tc, typ_off)
+   if pc > 0:
+      dx_map(o, 3, pc, pro_off)
+   if fc > 0:
+      dx_map(o, 4, fc, fld_off)
+   if mc > 0:
+      dx_map(o, 5, mc, mtd_off)
+   if cc > 0:
+      dx_map(o, 6, cc, cls_off)
+   if code_n > 0:
+      dx_map(o, 8193, code_n, code_first)
+   if dx_count(lists) > 0:
+      first = load64(dx_item(lists, 0) + 24)
+      dx_map(o, 4097, dx_count(lists), first)
+   if sc > 0:
+      dx_map(o, 8194, sc, sdata)
+   if cdata_n > 0:
+      dx_map(o, 8192, cdata_n, cdata_first)
+   dx_map(o, 4096, 1, map_off)
+   size = load64(o + 16)
+   if load64(o + 24) != 0:
+      return dx_small(w)
+   if load64(w + 16) != 0:
+      return 0
+
+   # header and ID tables
+   dex_write_header(buf, cap, size, map_off)
+   store64(o + 16, 56)
+   dx_u(o, sc)
+   dx_u(o, dx_table_off(sc, str_off))
+   dx_u(o, tc)
+   dx_u(o, dx_table_off(tc, typ_off))
+   dx_u(o, pc)
+   dx_u(o, dx_table_off(pc, pro_off))
+   dx_u(o, fc)
+   dx_u(o, dx_table_off(fc, fld_off))
+   dx_u(o, mc)
+   dx_u(o, dx_table_off(mc, mtd_off))
+   dx_u(o, cc)
+   dx_u(o, dx_table_off(cc, cls_off))
+   dx_u(o, size - data_off)
+   dx_u(o, data_off)
+
+   i = 0
+   cyc i < sc:
+      dx_u(o, dx_get32(str_at + i * 4))
+      i = i + 1
+   i = 0
+   cyc i < tc:
+      dx_u(o, dx_at(dx_strings(w), dx_key32(dx_types(w), load64(types + i * 8), 0)))
+      i = i + 1
+   i = 0
+   cyc i < pc:
+      h = load64(protos + i * 8)
+      dx_u(o, dx_at(dx_strings(w), load64(dx_item(dx_protos(w), h) + 16)))
+      dx_u(o, dx_at(dx_types(w), dx_key32(dx_protos(w), h, 0)))
+      dx_u(o, load64(par_at + i * 8))
+      i = i + 1
+   i = 0
+   cyc i < fc:
+      h = load64(fields + i * 8)
+      dx_h(o, dx_at(dx_types(w), dx_key32(dx_fields(w), h, 0)))
+      dx_h(o, dx_at(dx_types(w), dx_key32(dx_fields(w), h, 2)))
+      dx_u(o, dx_at(dx_strings(w), dx_key32(dx_fields(w), h, 1)))
+      i = i + 1
+   i = 0
+   cyc i < mc:
+      h = load64(methods + i * 8)
+      dx_h(o, dx_at(dx_types(w), dx_key32(dx_methods(w), h, 0)))
+      dx_h(o, dx_at(dx_protos(w), dx_key32(dx_methods(w), h, 2)))
+      dx_u(o, dx_at(dx_strings(w), dx_key32(dx_methods(w), h, 1)))
+      i = i + 1
+   i = 0
+   cyc i < cc:
+      cid = load64(load64(order) + i * 8)
+      c = dx_class(w, cid)
+      sup = 4294967295
+      if load64(c + 16) != 0:
+         sup = dx_at(dx_types(w), load64(c + 16) - 1)
+      dx_u(o, dx_at(dx_types(w), load64(c)))
+      dx_u(o, load64(c + 8))
+      dx_u(o, sup)
+      dx_u(o, load64(itf_at + cid * 8))
+      dx_u(o, 4294967295)
+      dx_u(o, 0)
+      dx_u(o, load64(dat_at + cid * 8))
+      dx_u(o, 0)
+      i = i + 1
+
+   scratch = dx_alloc(w, 800)
+   if scratch == 0:
+      return 0
+   dex_stamp_hashes(buf, size, scratch)
+   return size
+
+fun dx_table_off(n, off):
+   if n == 0:
+      return 0
+   return off
+
 # ---- command line
 fun cl_len(s):
    n = 0
