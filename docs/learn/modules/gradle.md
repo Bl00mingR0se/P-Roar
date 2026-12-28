@@ -9,6 +9,12 @@ Acceptance: `python3 -I tests/gradle/compare.py OURS GRADLE` prints `0 differ`.
 Don't fill `ADDED_BY_PLUGINS` to silence lines. Teach proar_gradle the rule:
 which plugin, under which condition, adds which artifact and version.
 
+The step also fails for a second reason: proar_gradle reports **2 unresolved**
+entries in CI and exits non-zero. So `0 differ` alone will not turn it green.
+CI runs `compile.sh --init -vlc4` first; without that the 2 do not appear.
+The log prints only the count, so print the output folder's unresolved lines
+in CI to see them.
+
 ## Where the rules are (paths inside your evlc-ref.zip)
 
 | Artifact or configuration | Source file |
