@@ -1,0 +1,110 @@
+# backends/android.inq
+# Phoenix Android ARM64 Hardware Discovery Backend
+
+extern "libc.so" fun fopen(path: int, mode: int) -> int
+extern "libc.so" fun fgets(buf: int, size: i32, file: int) -> int
+extern "libc.so" fun fclose(file: int) -> i32
+extern "libc.so" fun atoi(s: int) -> i32
+extern "libc.so" fun snprintf(buf: int, size: int, fmt: int, ...) -> i32
+extern "libc.so" fun getauxval(kind: int) -> int
+
+fun platform_android:
+   return 2
+
+fun arch_arm64:
+   return 1
+
+fun feature_fp:
+   return 1
+
+fun feature_neon:
+   return 2
+
+fun feature_aes:
+   return 8
+
+fun feature_sha1:
+   return 16
+
+fun feature_sha2:
+   return 32
+
+fun feature_crc32:
+   return 64
+
+fun feature_atomics:
+   return 128
+
+fun read_sysfs_int(path: int, buffer: int) -> int:
+   file = fopen(path, "r")
+   if file == 0:
+      return -1
+
+   value = -1
+   if fgets(buffer, 128, file) != 0:
+      value = int(atoi(buffer))
+
+   fclose(file)
+   return value
+
+fun probe_android_arm64(p: HardwareProfile) -> int:
+   p.platform = platform_android()
+   p.architecture = arch_arm64()
+   p.logical_cpu_count = 0
+   p.online_cpu_count = 0
+   p.capacity_min = -1
+   p.capacity_max = -1
+   p.feature_bits = 0
+   p.profile_valid = 0
+
+   hwcap = getauxval(16)
+   if (hwcap & 1) != 0:
+      p.feature_bits = p.feature_bits | feature_fp()
+   if (hwcap & 2) != 0:
+      p.feature_bits = p.feature_bits | feature_neon()
+   if (hwcap & 8) != 0:
+      p.feature_bits = p.feature_bits | feature_aes()
+   if (hwcap & 32) != 0:
+      p.feature_bits = p.feature_bits | feature_sha1()
+   if (hwcap & 64) != 0:
+      p.feature_bits = p.feature_bits | feature_sha2()
+   if (hwcap & 128) != 0:
+      p.feature_bits = p.feature_bits | feature_crc32()
+   if (hwcap & 256) != 0:
+      p.feature_bits = p.feature_bits | feature_atomics()
+
+   path = arena_new(256)
+   buffer = arena_new(128)
+
+   cpu = 0
+   cyc cpu < 256:
+      snprintf(path, 256, "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu)
+      capacity = read_sysfs_int(path, buffer)
+
+      snprintf(path, 256, "/sys/devices/system/cpu/cpu%d/topology/cluster_id", cpu)
+      cluster = read_sysfs_int(path, buffer)
+
+      snprintf(path, 256, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu)
+      frequency = read_sysfs_int(path, buffer)
+
+      snprintf(path, 256, "/sys/devices/system/cpu/cpu%d/online", cpu)
+      online = read_sysfs_int(path, buffer)
+
+      if capacity >= 0 or cluster >= 0 or frequency >= 0 or online >= 0:
+         p.logical_cpu_count = p.logical_cpu_count + 1
+
+         if capacity >= 0:
+            if p.capacity_min < 0 or capacity < p.capacity_min:
+               p.capacity_min = capacity
+            if p.capacity_max < 0 or capacity > p.capacity_max:
+               p.capacity_max = capacity
+
+         if online == 1 or (cpu == 0 and online < 0):
+            p.online_cpu_count = p.online_cpu_count + 1
+
+      cpu = cpu + 1
+
+   if p.logical_cpu_count > 0 and p.online_cpu_count > 0 and p.online_cpu_count <= p.logical_cpu_count:
+      p.profile_valid = 1
+
+   return p.profile_valid
