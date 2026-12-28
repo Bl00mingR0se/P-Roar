@@ -1,0 +1,58 @@
+# hwprobe/common/hwclassify.inq
+# Phoenix Hardware Classification Rules
+
+fun cpu_class_unknown:
+   return 0
+
+fun cpu_class_efficiency:
+   return 1
+
+fun cpu_class_intermediate:
+   return 2
+
+fun cpu_class_performance:
+   return 3
+
+# Classifies a single CPU's normalized capacity against [minimum, maximum].
+# Returns: 0=unknown, 1=efficiency, 2=intermediate, 3=performance
+fun classify_capacity(capacity: int, minimum: int, maximum: int) -> int:
+   if capacity < 0 or minimum < 0 or maximum < 0:
+      return cpu_class_unknown()
+   if maximum <= minimum:
+      return cpu_class_unknown()
+   if capacity == maximum:
+      return cpu_class_performance()
+   if capacity == minimum:
+      return cpu_class_efficiency()
+   return cpu_class_intermediate()
+
+# Returns 1 if the profile reports asymmetric cores (e.g. big.LITTLE / P+E).
+fun profile_is_heterogeneous(p: HardwareProfile) -> int:
+   if p.capacity_min < 0 or p.capacity_max < 0:
+      return 0
+   if p.capacity_max > p.capacity_min:
+      return 1
+   return 0
+
+# Returns 1 if a specific feature bitmask is enabled in the profile.
+fun profile_has_feature(p: HardwareProfile, bit: int) -> int:
+   if (p.feature_bits & bit) != 0:
+      return 1
+   return 0
+
+# Fail-closed contract check for any backend-populated HardwareProfile.
+fun profile_is_valid(p: HardwareProfile) -> int:
+   if p.platform < 1 or p.platform > 4:
+      return 0
+   if p.architecture < 0 or p.architecture > 2:
+      return 0
+   if p.logical_cpu_count <= 0:
+      return 0
+   if p.online_cpu_count <= 0:
+      return 0
+   if p.online_cpu_count > p.logical_cpu_count:
+      return 0
+   if p.capacity_min >= 0 and p.capacity_max >= 0:
+      if p.capacity_max < p.capacity_min:
+         return 0
+   return 1
