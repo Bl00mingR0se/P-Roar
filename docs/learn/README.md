@@ -15,7 +15,7 @@ Read in order:
 | # | Task | Size | Why here |
 |---|---|---|---|
 | 1 | Put the DEX reader test in CI ([dex.md](modules/dex.md)) | small | learns the whole loop on working code |
-| 2 | Fix the kotlin-stdlib checksum step ([gradle.md](modules/gradle.md)) | small | real red job, a few lines |
+| 2 | Read the kotlin-stdlib checksum fix ([gradle.md](modules/gradle.md)) | done | a worked example |
 | 3 | One missing dependency group in proar_gradle | medium | an exact list says when you are done |
 | 4 | AIDL to Java ([aidl.md](modules/aidl.md)) | medium | only 3 files to satisfy |
 | 5 | Full C preprocessor ([kernel.md](modules/kernel.md)) | large | the kernel plan depends on it |

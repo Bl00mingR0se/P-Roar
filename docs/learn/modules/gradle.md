@@ -31,9 +31,9 @@ Not found in the filtered sources: the databinding runtime libraries, the
 unified test platform, and the serialization compiler plugin. The Compose and
 serialization Gradle plugins were not downloaded.
 
-## Task 2: the checksum step
+## Task 2: the checksum step (done, a worked example)
 
-It asks Maven Central for `kotlin-stdlib-VERSION.jar.sha256`, which returned
-404. The publisher's `kotlin-stdlib-VERSION.module` (same folder, JSON) lists
-the jar's `sha256` under `variants[].files[]`. Your downloaded 2.2.10 copy has
-one. Read it from there and compare with the jar's real hash; fail if absent.
+It asked Maven Central for `kotlin-stdlib-VERSION.jar.sha256`, which returned
+404. It now reads the jar's `sha256` from the publisher's
+`kotlin-stdlib-VERSION.module` and fails if it is absent or different. See the
+commit "ci: read kotlin-stdlib sha256 from the .module file".
