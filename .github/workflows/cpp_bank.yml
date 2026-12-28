@@ -1,0 +1,42 @@
+name: C++ bench across compiler refs
+on:
+  push:
+    branches: [ ci/cpp-bank ]
+permissions:
+  contents: read
+env:
+  INQ_SUMS: 502242ba38489ae3d0f9dc235ff9ee3f9b0035d21a8d0ec1149b492572b5c668
+jobs:
+  bench:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get inq v2.0.0-preview, checked against the pinned sum file
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir seed && cd seed
+          gh release download v2.0.0-preview -R Bl00mingR0se/Inquisition-language -p 'inq-arm64-*' -p SHA256SUMS.txt
+          echo "$INQ_SUMS  SHA256SUMS.txt" | sha256sum -c
+          diff <(grep "  inq-arm64-" SHA256SUMS.txt | sort -k2) <(sha256sum inq-arm64-* | sort -k2)
+          for k in checker lex parse driver; do mv "inq-arm64-$k" "inq_$k"; done
+          mv inq-arm64-emit inq_arm64; chmod +x inq_*
+      - name: Run the eight C++ benchmarks with each compiler, same machine
+        run: |
+          set -euo pipefail
+          root="$PWD"
+          git clone -q https://github.com/Bl00mingR0se/Inquisition-language.git inql
+          for ref in $(cat tests/cpp/bank_refs.txt); do
+            echo "== $ref"
+            git -C inql checkout -q "origin/$ref" 2>/dev/null || git -C inql checkout -q "$ref"
+            t="$root/tools-$(echo "$ref" | tr / -)"; mkdir -p "$t"
+            for m in inq_checker inq_lex inq_parse inq_arm64 inq_driver; do
+              (cd seed && ./inq_driver --emit-arm64 "$root/inql/selfhost/$m.inq" "$t/$m")
+              chmod +x "$t/$m"
+            done
+            printf '#!/bin/sh\nset -e\nS="$(realpath "$1")"; O="$(pwd)/$2"\ncd %s && ./inq_driver --emit-arm64 "$S" "$O"\nchmod +x "$O"\n' "$t" > "$t/inqc.sh"
+            chmod +x "$t/inqc.sh"
+            "$t/inqc.sh" tools/proar_cpp2inq.inq "$t/cpp2inq"
+            python3 tests/cpp/bench_cpp.py "$t/cpp2inq" "$t/inqc.sh" --runs 7 --md "$t/bench.md"
+            echo "### $ref ($(git -C inql rev-parse --short HEAD))" >> "$GITHUB_STEP_SUMMARY"; cat "$t/bench.md" >> "$GITHUB_STEP_SUMMARY"
+          done
