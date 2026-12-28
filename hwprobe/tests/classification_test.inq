@@ -1,0 +1,28 @@
+# hwprobe/tests/classification_test.inq
+# Returns 0 on success, non-zero test ID on first failure.
+
+fun run_classification_tests -> int:
+   # Homogeneous or invalid bounds -> unknown (0)
+   if classify_capacity(1024, 1024, 1024) != 0:
+      return 1
+   if classify_capacity(-1, 256, 1024) != 0:
+      return 2
+   if classify_capacity(512, 1024, 256) != 0:
+      return 3
+   if classify_capacity(512, -1, 1024) != 0:
+      return 4
+
+   # MT6855-like big.LITTLE bounds [448, 1024]
+   if classify_capacity(448, 448, 1024) != 1:
+      return 5
+   if classify_capacity(1024, 448, 1024) != 3:
+      return 6
+
+   # Tri-cluster intermediate core [256, 768, 1024]
+   if classify_capacity(768, 256, 1024) != 2:
+      return 7
+
+   return 0
+
+rc = run_classification_tests()
+return rc
