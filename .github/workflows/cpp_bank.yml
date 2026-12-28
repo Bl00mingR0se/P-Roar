@@ -55,3 +55,8 @@ jobs:
               echo "SELFBUILD $ref $m seconds=$best peak_kb=$rss bytes=$(stat -c%s "$t/self.$m")"
             done
           done
+      - name: Converter tests with the f64 converter built by ci/leaf-call
+        run: |
+          set -euo pipefail
+          t="$PWD/tools-ci-leaf-call"
+          python3 tests/cpp/check_cpp.py "$t/cpp2inq" "$t/inqc.sh" --random 60

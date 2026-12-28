@@ -1,2 +1,2 @@
-ci/madd
-ci/gp-bank
+ci/call-bank
+ci/leaf-call
