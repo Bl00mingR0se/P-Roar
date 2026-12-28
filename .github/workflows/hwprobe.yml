@@ -69,7 +69,7 @@ jobs:
           chmod +x "${bin}"
           readelf -l -d "${bin}" | grep -E "interpreter|NEEDED" || true
           ldd "${bin}" || true
-          "/lib/ld-linux-aarch64.so.1"
+          /lib/ld-linux-aarch64.so.1 "${bin}"
           echo "live_linux_arm64: OK"
 
       - name: Build Android ARM64 probe for emulator
