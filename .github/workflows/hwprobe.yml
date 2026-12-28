@@ -192,5 +192,5 @@ jobs:
           return 0
           EOF
           ./inq-win-x86_64-driver.exe "${probe}" "${bin}"
-          "./${bin}"
+          "./lib/ld-linux-aarch64.so.1 "${bin}"
           echo "live_windows_x86_64: OK"
