@@ -56,3 +56,24 @@ fun profile_is_valid(p: HardwareProfile) -> int:
       if p.capacity_max < p.capacity_min:
          return 0
    return 1
+
+# Prints the detected platform loudly to stdout.
+# 1=Linux, 2=Android, 3=Mac, 4=Windows, 0=Unknown, anything else=Unsupported
+fun report_platform(p: HardwareProfile) -> int:
+   if p.platform == 1:
+      syscall(64, 1, "PLATFORM: Linux\n", 16)
+      return 1
+   if p.platform == 2:
+      syscall(64, 1, "PLATFORM: Android\n", 18)
+      return 2
+   if p.platform == 3:
+      syscall(64, 1, "PLATFORM: Mac\n", 14)
+      return 3
+   if p.platform == 4:
+      syscall(64, 1, "PLATFORM: Windows\n", 18)
+      return 4
+   if p.platform == 0:
+      syscall(64, 1, "PLATFORM: Unknown\n", 18)
+      return 0
+   syscall(64, 1, "PLATFORM: Unsupported\n", 22)
+   return -1
