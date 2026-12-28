@@ -16,42 +16,35 @@ jobs:
       - name: Checkout T2
         uses: actions/checkout@v4
 
+      - name: Get inq v2.0.0-preview
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download v2.0.0-preview -R Bl00mingR0se/Inquisition-language -p 'inq-arm64-*' -p SHA256SUMS.txt
+          diff <(grep "  inq-arm64-" SHA256SUMS.txt | sort -k2) <(sha256sum inq-arm64-* | sort -k2)
+          for k in checker lex parse driver; do mv "inq-arm64-$k" "inq_$k"; done
+          mv inq-arm64-emit inq_arm64
+          chmod +x inq_*
+
       - name: Run hwprobe tests
         shell: bash
         run: |
           set -euo pipefail
-          # Point TOOLDIR at wherever your built inq_driver/inq_* binaries live
-          TOOLDIR="${PWD}/toolchain"
+          INQ="$PWD/inq_driver"
+          mkdir -p /tmp/hwprobe_out
 
-          run_test() {
-            local name="$1"
-            local combined="/tmp/${name}.inq"
-            local workdir
-            workdir="$(mktemp -d)"
+          for name in classification_test profile_test; do
+            combined="/tmp/hwprobe_out/${name}.inq"
+            bin="/tmp/hwprobe_out/${name}"
 
-            # Concatenate contract + classifier + test into one self-contained unit
             cat hwprobe/common/hwprofile.inq \
                 hwprobe/common/hwclassify.inq \
                 "hwprobe/tests/${name}.inq" > "${combined}"
 
-            cp "${combined}" "${workdir}/in.inq"
-            for f in inq_driver inq_checker inq_lex inq_parse inq_arm64; do
-              cp "${TOOLDIR}/${f}" "${workdir}/${f}"
-              [ -f "${TOOLDIR}/${f}.real" ] && cp "${TOOLDIR}/${f}.real" "${workdir}/${f}.real"
-            done
-
-            (cd "${workdir}" && ./inq_driver > log 2>&1) || {
-              echo "=== ${name} compile failed ==="
-              cat "${workdir}/log"
-              rm -rf "${workdir}"
-              exit 1
-            }
-
-            chmod +x "${workdir}/out.elf"
-            "${workdir}/out.elf"
+            "$INQ" --emit-arm64 "${combined}" "${bin}"
+            chmod +x "${bin}"
+            "${bin}"
             echo "${name}: OK"
-            rm -rf "${workdir}" "${combined}"
-          }
-
-          run_test classification_test
-          run_test profile_test
+          done
