@@ -1,0 +1,28 @@
+# hwprobe/output/hwprofile_json.inq
+# Phoenix Hardware Profile JSON Serializer
+
+extern "libc.so" fun snprintf(buf: int, size: int, fmt: int, ...) -> i32
+
+# Writes `p` as JSON into caller-owned `out_buf` (size `cap` bytes).
+# Returns number of bytes written (excluding NUL) on success, or -1 if truncated.
+fun hwprofile_to_json(p: HardwareProfile, out_buf: int, cap: int) -> int:
+   if out_buf == 0 or cap <= 0:
+      return -1
+
+   n = int(snprintf(
+      out_buf,
+      cap,
+      "{\"platform\":%ld,\"architecture\":%ld,\"logical_cpu_count\":%ld,\"online_cpu_count\":%ld,\"capacity_min\":%ld,\"capacity_max\":%ld,\"feature_bits\":%ld,\"profile_valid\":%ld}",
+      p.platform,
+      p.architecture,
+      p.logical_cpu_count,
+      p.online_cpu_count,
+      p.capacity_min,
+      p.capacity_max,
+      p.feature_bits,
+      p.profile_valid
+   ))
+
+   if n < 0 or n >= cap:
+      return -1
+   return n
