@@ -34,6 +34,8 @@ serialization Gradle plugins were not downloaded.
 ## Task 2: the checksum step (done, a worked example)
 
 It asked Maven Central for `kotlin-stdlib-VERSION.jar.sha256`, which returned
-404. It now reads the jar's `sha256` from the publisher's
-`kotlin-stdlib-VERSION.module` and fails if it is absent or different. See the
-commit "ci: read kotlin-stdlib sha256 from the .module file".
+404. The first fix read the `.module` file instead and still got 404: the build
+also resolves stdlib 1.7.10, which publishes neither file. Every version is now
+checked against its published `.jar.sha1`, and against the `.module` SHA-256
+where one exists. Lesson: print the value a URL is built from before changing
+the URL.
