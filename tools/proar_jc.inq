@@ -1,0 +1,1859 @@
+# Copyright 2026 Bl00mingR0se
+# SPDX-License-Identifier: Apache-2.0
+# proar_jc: Pure-Inquisition Stage-1 Java -> JVM .class compiler
+# Target: 64-bit ARM64 Linux (zero-GC, zero-libc, deterministic output).
+#
+# Stage-1 scope: one class per file; int fields (static and instance, with
+# literal initializers, final allowed); static int/void methods with int
+# parameters, overloaded by parameter count; int locals with block scope;
+# + - * / % & | ^ ~ << >>; comparisons as if/while conditions; return;
+# static calls and recursion; System.out.println(int).
+#
+# The rule for everything else: halt with a line number and write nothing.
+# Java that javac rejects (inside this scope) is rejected here too: redeclared
+# or out-of-scope variables, use before assignment, missing return,
+# unreachable statements, type errors, assignment to final, and so on.
+#
+# Emits classfile version 49.0 (Java 5), so the JVM verifies branched code
+# without StackMapTable frames.
+#
+# Usage:
+#   proar_jc INPUT.java [-o OUTDIR]
+#
+# NOTE: in Inquisition, & and | evaluate BOTH sides; guards use and/or.
+
+# =====================================================================
+# 1. Primitives, errors, memory, files (ARM64 Linux syscalls)
+# =====================================================================
+
+fun j_slen(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
+
+fun j_eput(s):
+   syscall(64, 2, s, j_slen(s))
+   return 0
+
+fun j_put_num(v):
+   buf = syscall(222, 0, 4096, 3, 34, 0 - 1, 0)
+   if v == 0:
+      store8(buf, 48)
+      syscall(64, 2, buf, 1)
+      return 0
+   if v < 0:
+      store8(buf, 45)
+      syscall(64, 2, buf, 1)
+      v = 0 - v
+   pos = 31
+   cyc v > 0:
+      q = v / 10
+      d = v - q * 10
+      store8(buf + pos, 48 + d)
+      pos = pos - 1
+      v = q
+   syscall(64, 2, buf + pos + 1, 31 - pos)
+   return 0
+
+fun j_halt_s(msg, detail, line):
+   j_eput("proar_jc halt! ")
+   j_eput(msg)
+   j_eput(detail)
+   if line > 0:
+      j_eput(" at line ")
+      j_put_num(line)
+   j_eput("\n")
+   syscall(94, 1)
+   return 0
+
+fun j_halt(msg, line):
+   j_halt_s(msg, "", line)
+   return 0
+
+fun j_map(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if p < 0:
+      if p > (0 - 4096):
+         j_halt("out of memory", 0)
+   return p
+
+fun j_alloc(st, n):
+   cur = load64(st + 0)
+   end = load64(st + 8)
+   nxt = cur + ((n + 15) & (0 - 16))
+   if nxt > end:
+      j_halt("program too large for the compiler's memory", 0)
+   store64(st + 0, nxt)
+   return cur
+
+fun j_copy(dst, src, n):
+   i = 0
+   cyc i < n:
+      store8(dst + i, load8(src + i))
+      i = i + 1
+   return 0
+
+fun j_dup_n(st, src, n):
+   q = j_alloc(st, n + 1)
+   j_copy(q, src, n)
+   store8(q + n, 0)
+   return q
+
+fun j_same(a, b):
+   i = 0
+   cyc load8(a + i) == load8(b + i):
+      if load8(a + i) == 0:
+         return 1
+      i = i + 1
+   return 0
+
+fun j_join(st, a, b):
+   la = j_slen(a)
+   lb = j_slen(b)
+   q = j_alloc(st, la + lb + 1)
+   j_copy(q, a, la)
+   j_copy(q + la, b, lb)
+   store8(q + la + lb, 0)
+   return q
+
+# Is s one of the space-separated words in list?
+fun j_in_list(list, s):
+   i = 0
+   cyc load8(list + i) != 0:
+      k = 0
+      cyc load8(s + k) != 0 and load8(list + i + k) == load8(s + k):
+         k = k + 1
+      if load8(s + k) == 0:
+         if load8(list + i + k) == 32 or load8(list + i + k) == 0:
+            return 1
+      cyc load8(list + i) != 0 and load8(list + i) != 32:
+         i = i + 1
+      if load8(list + i) == 32:
+         i = i + 1
+   return 0
+
+fun j_is_keyword(s):
+   if j_in_list("abstract assert boolean break byte case catch char class const continue default do double else enum extends", s) != 0:
+      return 1
+   if j_in_list("final finally float for goto if implements import instanceof int interface long native new package private", s) != 0:
+      return 1
+   if j_in_list("protected public return short static strictfp super switch synchronized this throw throws transient try void", s) != 0:
+      return 1
+   return j_in_list("volatile while true false null _", s)
+
+fun j_read_file(path, out_len):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      j_halt_s("cannot open ", path, 0)
+   cap = 4194304
+   buf = j_map(cap + 16)
+   total = 0
+   done = 0
+   cyc done == 0:
+      r = syscall(63, fd, buf + total, cap - total)
+      if r < 0:
+         j_halt_s("cannot read ", path, 0)
+      if r == 0:
+         done = 1
+      else:
+         total = total + r
+         if total >= cap:
+            j_halt_s("input file is 4 MiB or larger: ", path, 0)
+   syscall(57, fd)
+   store64(out_len, total)
+   return buf
+
+# Written beside the target and renamed, so a failed write leaves no half file.
+fun j_write_file(st, path, buf, n):
+   tmp = j_join(st, path, ".tmp")
+   fd = syscall(56, 0 - 100, tmp, 577, 420)
+   if fd < 0:
+      j_halt_s("cannot create ", tmp, 0)
+   sent = 0
+   cyc sent < n:
+      r = syscall(64, fd, buf + sent, n - sent)
+      if r <= 0:
+         j_halt("write failed", 0)
+      sent = sent + r
+   syscall(57, fd)
+   if syscall(38, 0 - 100, tmp, 0 - 100, path) < 0:
+      j_halt_s("cannot rename to ", path, 0)
+   return 0
+
+fun j_argv(st):
+   fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
+   if fd < 0:
+      j_halt("cannot read cmdline", 0)
+   data = j_alloc(st, 65536)
+   n = 0
+   done = 0
+   cyc done == 0:
+      r = syscall(63, fd, data + n, 65535 - n)
+      if r <= 0:
+         done = 1
+      else:
+         n = n + r
+   syscall(57, fd)
+   list = j_alloc(st, 8192)
+   cnt = 0
+   i = 0
+   cyc i < n:
+      if cnt >= 1000:
+         j_halt("too many arguments", 0)
+      store64(list + cnt * 8, data + i)
+      cnt = cnt + 1
+      cyc load8(data + i) != 0:
+         i = i + 1
+      i = i + 1
+   store64(list + cnt * 8, 0)
+   return list
+
+# =====================================================================
+# 2. Big-Endian Classfile Byte Writers
+# =====================================================================
+
+fun be_u8(buf, off, v):
+   store8(buf + off, v & 255)
+   return off + 1
+
+fun be_u16(buf, off, v):
+   store8(buf + off, (v >> 8) & 255)
+   store8(buf + off + 1, v & 255)
+   return off + 2
+
+fun be_u32(buf, off, v):
+   store8(buf + off, (v >> 24) & 255)
+   store8(buf + off + 1, (v >> 16) & 255)
+   store8(buf + off + 2, (v >> 8) & 255)
+   store8(buf + off + 3, v & 255)
+   return off + 4
+
+# =====================================================================
+# 3. Lexer
+# =====================================================================
+# Token record (stride 32): [kind, text_or_value, line, flags]
+#   kind: 1 ident/keyword, 2 integer, 3 operator/punct, 0 EOF
+#   flags: 1 = the decimal literal 2147483648, legal only after unary minus
+
+fun is_alpha(c):
+   if c >= 97 and c <= 122:
+      return 1
+   if c >= 65 and c <= 90:
+      return 1
+   if c == 95 or c == 36:
+      return 1
+   return 0
+
+fun is_digit(c):
+   if c >= 48 and c <= 57:
+      return 1
+   return 0
+
+fun is_alnum(c):
+   if is_alpha(c) != 0:
+      return 1
+   return is_digit(c)
+
+# Value of c as a digit, or 99 if it is not one in any base up to 16.
+fun digit_val(c):
+   if c >= 48 and c <= 57:
+      return c - 48
+   if c >= 97 and c <= 102:
+      return c - 87
+   if c >= 65 and c <= 70:
+      return c - 55
+   return 99
+
+fun add_tok(toks, cnt, kind, val, line, flags):
+   t = toks + cnt * 32
+   store64(t + 0, kind)
+   store64(t + 8, val)
+   store64(t + 16, line)
+   store64(t + 24, flags)
+   return cnt + 1
+
+# javac translates \uXXXX before lexing, even inside comments. Refuse it.
+fun lex_refuse_unicode_escapes(src, slen):
+   i = 0
+   run = 0
+   line = 1
+   cyc i < slen:
+      c = load8(src + i)
+      if c == 10:
+         line = line + 1
+      if c == 117:
+         if run - (run / 2) * 2 == 1:
+            j_halt("unsupported unicode escape", line)
+      if c == 92:
+         run = run + 1
+      else:
+         run = 0
+      i = i + 1
+   return 0
+
+# Integer literal at *ip. Stores the token and advances *ip.
+fun lex_number(src, slen, ip, toks, cnt, line):
+   i = load64(ip)
+   base = 10
+   if load8(src + i) == 48 and i + 1 < slen:
+      nc = load8(src + i + 1)
+      if nc == 120 or nc == 88:
+         base = 16
+         i = i + 2
+      else:
+         if nc == 98 or nc == 66:
+            base = 2
+            i = i + 2
+         else:
+            if is_digit(nc) != 0 or nc == 95:
+               base = 8
+               i = i + 1
+   v = 0
+   digits = 0
+   last_us = 0
+   going = 1
+   cyc going != 0:
+      going = 0
+      if i < slen:
+         c = load8(src + i)
+         if c == 95:
+            if digits == 0 and base != 8:
+               j_halt("malformed number literal", line)
+            last_us = 1
+            i = i + 1
+            going = 1
+         else:
+            d = digit_val(c)
+            if d < base:
+               v = v * base + d
+               if v > 4294967295:
+                  j_halt("integer number too large", line)
+               digits = digits + 1
+               last_us = 0
+               i = i + 1
+               going = 1
+   if last_us != 0 or (digits == 0 and base != 8):
+      j_halt("malformed number literal", line)
+   if i < slen:
+      c = load8(src + i)
+      if is_alnum(c) != 0 or c == 46:
+         j_halt("unsupported or malformed number literal", line)
+   flags = 0
+   if base == 10:
+      if v > 2147483648:
+         j_halt("integer number too large", line)
+      if v == 2147483648:
+         flags = 1
+   if v > 2147483647:
+      v = v - 4294967296
+   store64(ip, i)
+   return add_tok(toks, cnt, 2, v, line, flags)
+
+# Length of the operator starting at p (longest match), or 0.
+fun lex_op_len(c, n1, n2, n3):
+   if c == 62 and n1 == 62 and n2 == 62:
+      if n3 == 61:
+         return 4
+      return 3
+   if (c == 60 and n1 == 60 and n2 == 61) or (c == 62 and n1 == 62 and n2 == 61):
+      return 3
+   # == != <= >= and the compound assignments
+   if n1 == 61:
+      if c == 61 or c == 33 or c == 60 or c == 62 or c == 43 or c == 45 or c == 42 or c == 47 or c == 37 or c == 38 or c == 124 or c == 94:
+         return 2
+   # << >> && || ++ -- ::
+   if c == n1:
+      if c == 60 or c == 62 or c == 38 or c == 124 or c == 43 or c == 45 or c == 58:
+         return 2
+   # ->
+   if c == 45 and n1 == 62:
+      return 2
+   if c == 123 or c == 125 or c == 40 or c == 41 or c == 59 or c == 44 or c == 46 or c == 43 or c == 45 or c == 42 or c == 47:
+      return 1
+   if c == 37 or c == 61 or c == 60 or c == 62 or c == 38 or c == 124 or c == 94 or c == 126 or c == 33 or c == 63 or c == 58:
+      return 1
+   if c == 91 or c == 93 or c == 64:
+      return 1
+   return 0
+
+fun lex_java(st, src, slen):
+   lex_refuse_unicode_escapes(src, slen)
+   toks = j_alloc(st, (slen + 2) * 32)
+   ip = j_alloc(st, 8)
+   cnt = 0
+   i = 0
+   line = 1
+   cyc i < slen:
+      c = load8(src + i)
+      n1 = 0
+      if i + 1 < slen:
+         n1 = load8(src + i + 1)
+      handled = 0
+      if c == 32 or c == 9 or c == 12:
+         i = i + 1
+         handled = 1
+      if handled == 0 and (c == 10 or c == 13):
+         if c == 10 or n1 != 10:
+            line = line + 1
+         i = i + 1
+         handled = 1
+      # // line comment ends at CR or LF
+      if handled == 0 and c == 47 and n1 == 47:
+         i = i + 2
+         cyc i < slen and load8(src + i) != 10 and load8(src + i) != 13:
+            i = i + 1
+         handled = 1
+      # /* block comment */
+      if handled == 0 and c == 47 and n1 == 42:
+         i = i + 2
+         closed = 0
+         cyc closed == 0:
+            if i + 1 >= slen:
+               j_halt("unterminated block comment", line)
+            if load8(src + i) == 42 and load8(src + i + 1) == 47:
+               i = i + 2
+               closed = 1
+            else:
+               if load8(src + i) == 10:
+                  line = line + 1
+               i = i + 1
+         handled = 1
+      if handled == 0 and is_alpha(c) != 0:
+         s0 = i
+         cyc i < slen and is_alnum(load8(src + i)) != 0:
+            i = i + 1
+         txt = j_dup_n(st, src + s0, i - s0)
+         cnt = add_tok(toks, cnt, 1, txt, line, 0)
+         handled = 1
+      if handled == 0 and is_digit(c) != 0:
+         store64(ip, i)
+         cnt = lex_number(src, slen, ip, toks, cnt, line)
+         i = load64(ip)
+         handled = 1
+      if handled == 0:
+         n2 = 0
+         n3 = 0
+         if i + 2 < slen:
+            n2 = load8(src + i + 2)
+         if i + 3 < slen:
+            n3 = load8(src + i + 3)
+         oplen = lex_op_len(c, n1, n2, n3)
+         if oplen == 0:
+            j_halt("unexpected character", line)
+         txt = j_dup_n(st, src + i, oplen)
+         cnt = add_tok(toks, cnt, 3, txt, line, 0)
+         i = i + oplen
+   cnt = add_tok(toks, cnt, 0, "", line, 0)
+   store64(st + 256, cnt)
+   return toks
+
+# =====================================================================
+# 4. State
+# =====================================================================
+#   0 arena cur      8 arena end     16 tokens        24 token pos
+#  32 cp bytes buf  40 cp length     48 cp count      56 cp entries (tag,a,b)
+#  64 cp hash       72 cp buf size
+#  80 class name    88 class access
+#  96 fields        104 field count  (stride 40: name, acc, has_init, value, line)
+# 112 methods       120 method count (stride 72: name, params, acc, is_void,
+#                                     "(" token, code, code len, max stack, max locals)
+# 128 locals (name, slot)  136 local count  144 next slot  152 max locals
+# 160 definitely-assigned flags, one byte per slot
+# 168 code buf      176 code length  184 stack depth  192 max stack
+# 200 method is void   208 long-jump mode   216 long jumps needed   224 nesting
+# 232 last expression is constant  240 its value  248 pending false-jump opcode
+# 256 token count
+
+# =====================================================================
+# 5. Constant Pool (hashed)
+# =====================================================================
+
+fun cp_hash_str(s, n):
+   h = 2166136261
+   i = 0
+   cyc i < n:
+      h = ((h ^ load8(s + i)) * 16777619) & 4294967295
+      i = i + 1
+   return h
+
+# Slot of an equal entry, or of the empty slot where it belongs.
+fun cp_slot(st, tag, a, b):
+   tab = load64(st + 64)
+   ents = load64(st + 56)
+   if tag == 1:
+      h = cp_hash_str(a, b)
+   else:
+      h = (((a * 1000003 + b) * 31 + tag) * 2654435761) >> 7
+   h = h & 262143
+   found = 0
+   cyc found == 0:
+      idx = load64(tab + h * 8)
+      if idx == 0:
+         found = 1
+      else:
+         e = ents + idx * 24
+         if load64(e) == tag:
+            if tag == 1:
+               if load64(e + 16) == b and j_same(load64(e + 8), a) != 0:
+                  found = 1
+            else:
+               if load64(e + 8) == a and load64(e + 16) == b:
+                  found = 1
+         if found == 0:
+            h = (h + 1) & 262143
+   return tab + h * 8
+
+# Records a new entry and returns its index; the caller has written the bytes.
+fun cp_commit(st, slot, tag, a, b, off):
+   idx = load64(st + 48)
+   if idx >= 65535:
+      j_halt("too many constants for one class", 0)
+   e = load64(st + 56) + idx * 24
+   store64(e + 0, tag)
+   store64(e + 8, a)
+   store64(e + 16, b)
+   store64(slot, idx)
+   store64(st + 40, off)
+   store64(st + 48, idx + 1)
+   return idx
+
+fun cp_room(st, n):
+   if load64(st + 40) + n > load64(st + 72):
+      j_halt("constant pool too large", 0)
+   return load64(st + 40)
+
+fun cp_add_utf8(st, s):
+   ln = j_slen(s)
+   if ln > 65535:
+      j_halt("name too long", 0)
+   slot = cp_slot(st, 1, s, ln)
+   if load64(slot) != 0:
+      return load64(slot)
+   off = cp_room(st, ln + 3)
+   buf = load64(st + 32)
+   off = be_u8(buf, off, 1)
+   off = be_u16(buf, off, ln)
+   j_copy(buf + off, s, ln)
+   return cp_commit(st, slot, 1, s, ln, off + ln)
+
+fun cp_add_int(st, v):
+   v32 = v & 4294967295
+   slot = cp_slot(st, 3, v32, 0)
+   if load64(slot) != 0:
+      return load64(slot)
+   off = cp_room(st, 5)
+   buf = load64(st + 32)
+   off = be_u8(buf, off, 3)
+   off = be_u32(buf, off, v32)
+   return cp_commit(st, slot, 3, v32, 0, off)
+
+# Class (tag 7): one u16. NameAndType (12), Fieldref (9), Methodref (10): two.
+fun cp_add_ref(st, tag, a, b):
+   slot = cp_slot(st, tag, a, b)
+   if load64(slot) != 0:
+      return load64(slot)
+   off = cp_room(st, 5)
+   buf = load64(st + 32)
+   off = be_u8(buf, off, tag)
+   off = be_u16(buf, off, a)
+   if tag != 7:
+      off = be_u16(buf, off, b)
+   return cp_commit(st, slot, tag, a, b, off)
+
+fun cp_add_class(st, internal_name):
+   return cp_add_ref(st, 7, cp_add_utf8(st, internal_name), 0)
+
+fun cp_add_member(st, tag, cls_name, name, desc):
+   ci = cp_add_class(st, cls_name)
+   ni = cp_add_utf8(st, name)
+   di = cp_add_utf8(st, desc)
+   nat = cp_add_ref(st, 12, ni, di)
+   return cp_add_ref(st, tag, ci, nat)
+
+# =====================================================================
+# 6. Bytecode Emission
+# =====================================================================
+
+fun stk_chg(st, delta):
+   s = load64(st + 184) + delta
+   if s < 0:
+      s = 0
+   store64(st + 184, s)
+   if s > load64(st + 192):
+      store64(st + 192, s)
+   return 0
+
+fun emit1(st, b):
+   off = load64(st + 176)
+   if off >= 65535:
+      j_halt("code too large for one method", tok_line(st))
+   store8(load64(st + 168) + off, b & 255)
+   store64(st + 176, off + 1)
+   return off
+
+fun emit_u16(st, v):
+   emit1(st, (v >> 8) & 255)
+   emit1(st, v & 255)
+   return 0
+
+fun emit_const(st, v):
+   if v >= (0 - 1) and v <= 5:
+      emit1(st, 3 + v)
+   else:
+      if v >= (0 - 128) and v <= 127:
+         emit1(st, 16)
+         emit1(st, v & 255)
+      else:
+         if v >= (0 - 32768) and v <= 32767:
+            emit1(st, 17)
+            emit_u16(st, v & 65535)
+         else:
+            ci = cp_add_int(st, v)
+            if ci <= 255:
+               emit1(st, 18)
+               emit1(st, ci)
+            else:
+               emit1(st, 19)
+               emit_u16(st, ci)
+   stk_chg(st, 1)
+   return 0
+
+# short_base is iload_0 (26) or istore_0 (59); long_op is iload (21) or istore (54).
+fun emit_local(st, short_base, long_op, slot, delta):
+   if slot <= 3:
+      emit1(st, short_base + slot)
+   else:
+      if slot <= 255:
+         emit1(st, long_op)
+         emit1(st, slot)
+      else:
+         emit1(st, 196)
+         emit1(st, long_op)
+         emit_u16(st, slot)
+   stk_chg(st, delta)
+   return 0
+
+# if_icmpeq/ne, lt/ge, gt/le are pairs 159/160, 161/162, 163/164.
+fun op_invert(op):
+   if op - (op / 2) * 2 == 1:
+      return op + 1
+   return op - 1
+
+# Forward jump taken when the condition is false; returns the offset to patch.
+# In long-jump mode: inverted test skips over a goto_w.
+fun emit_false_jump(st, op):
+   if load64(st + 208) == 0:
+      at = emit1(st, op)
+      emit_u16(st, 0)
+   else:
+      emit1(st, op_invert(op))
+      emit_u16(st, 8)
+      at = emit1(st, 200)
+      emit_u16(st, 0)
+      emit_u16(st, 0)
+   stk_chg(st, 0 - 2)
+   return at
+
+fun emit_goto(st):
+   if load64(st + 208) == 0:
+      at = emit1(st, 167)
+      emit_u16(st, 0)
+   else:
+      at = emit1(st, 200)
+      emit_u16(st, 0)
+      emit_u16(st, 0)
+   return at
+
+# Set the target of the jump at `at`. A short jump that cannot reach asks
+# for the method to be compiled again with long jumps.
+fun patch_jump(st, at, target):
+   buf = load64(st + 168)
+   rel = target - at
+   if load8(buf + at) == 200:
+      be_u32(buf, at + 1, rel & 4294967295)
+   else:
+      if rel > 32767 or rel < (0 - 32768):
+         store64(st + 216, 1)
+      be_u16(buf, at + 1, rel & 65535)
+   return 0
+
+# =====================================================================
+# 7. Token Cursor and Symbols
+# =====================================================================
+
+fun tok_at(st, d):
+   i = load64(st + 24) + d
+   last = load64(st + 256) - 1
+   if i > last:
+      i = last
+   return load64(st + 16) + i * 32
+
+fun tok_kind(st):
+   return load64(tok_at(st, 0))
+
+fun tok_val(st):
+   return load64(tok_at(st, 0) + 8)
+
+fun tok_line(st):
+   return load64(tok_at(st, 0) + 16)
+
+fun tok_next(st):
+   store64(st + 24, load64(st + 24) + 1)
+   return 0
+
+fun is_tok_at(st, d, kind, text):
+   t = tok_at(st, d)
+   if load64(t) != kind:
+      return 0
+   return j_same(load64(t + 8), text)
+
+fun is_op(st, text):
+   return is_tok_at(st, 0, 3, text)
+
+fun is_word(st, text):
+   return is_tok_at(st, 0, 1, text)
+
+fun expect_op(st, text):
+   if is_op(st, text) == 0:
+      j_halt_s("expected ", text, tok_line(st))
+   tok_next(st)
+   return 0
+
+fun expect_word(st, text):
+   if is_word(st, text) == 0:
+      j_halt_s("expected ", text, tok_line(st))
+   tok_next(st)
+   return 0
+
+fun expect_name(st):
+   if tok_kind(st) != 1:
+      j_halt("expected identifier", tok_line(st))
+   s = tok_val(st)
+   if j_is_keyword(s) != 0:
+      j_halt_s("expected identifier, found keyword ", s, tok_line(st))
+   tok_next(st)
+   return s
+
+# Index of the local record for name, or -1.
+fun find_local(st, name):
+   arr = load64(st + 128)
+   i = load64(st + 136) - 1
+   cyc i >= 0:
+      if j_same(load64(arr + i * 16), name) != 0:
+         return i
+      i = i - 1
+   return 0 - 1
+
+fun local_slot(st, li):
+   return load64(load64(st + 128) + li * 16 + 8)
+
+fun add_local(st, name, line):
+   if find_local(st, name) >= 0:
+      j_halt_s("variable is already defined: ", name, line)
+   slot = load64(st + 144)
+   if slot >= 65535:
+      j_halt("too many local variables", line)
+   cnt = load64(st + 136)
+   arr = load64(st + 128)
+   store64(arr + cnt * 16, name)
+   store64(arr + cnt * 16 + 8, slot)
+   store64(st + 136, cnt + 1)
+   store64(st + 144, slot + 1)
+   if slot + 1 > load64(st + 152):
+      store64(st + 152, slot + 1)
+   store8(load64(st + 160) + slot, 0)
+   return slot
+
+fun field_rec(st, fi):
+   return load64(st + 96) + fi * 40
+
+fun find_field(st, name):
+   cnt = load64(st + 104)
+   i = 0
+   cyc i < cnt:
+      if j_same(load64(field_rec(st, i)), name) != 0:
+         return i
+      i = i + 1
+   return 0 - 1
+
+fun method_rec(st, mi):
+   return load64(st + 112) + mi * 72
+
+fun find_method(st, name, params):
+   cnt = load64(st + 120)
+   i = 0
+   cyc i < cnt:
+      mb = method_rec(st, i)
+      if load64(mb + 8) == params and j_same(load64(mb), name) != 0:
+         return i
+      i = i + 1
+   return 0 - 1
+
+fun has_method_name(st, name):
+   cnt = load64(st + 120)
+   i = 0
+   cyc i < cnt:
+      if j_same(load64(method_rec(st, i)), name) != 0:
+         return 1
+      i = i + 1
+   return 0
+
+fun make_int_desc(st, pcnt, is_void):
+   out = j_alloc(st, pcnt + 8)
+   store8(out, 40)
+   i = 0
+   cyc i < pcnt:
+      store8(out + 1 + i, 73)
+      i = i + 1
+   store8(out + 1 + pcnt, 41)
+   if is_void != 0:
+      store8(out + 2 + pcnt, 86)
+   else:
+      store8(out + 2 + pcnt, 73)
+   store8(out + 3 + pcnt, 0)
+   return out
+
+# =====================================================================
+# 8. Definite assignment
+# =====================================================================
+
+fun da_save(st, n):
+   q = j_alloc(st, n + 1)
+   j_copy(q, load64(st + 160), n)
+   return q
+
+fun da_load(st, snap, n):
+   j_copy(load64(st + 160), snap, n)
+   return 0
+
+# After code that cannot finish, everything counts as assigned.
+fun da_all(st, n):
+   da = load64(st + 160)
+   i = 0
+   cyc i < n:
+      store8(da + i, 1)
+      i = i + 1
+   return 0
+
+fun da_and(st, snap, n):
+   da = load64(st + 160)
+   i = 0
+   cyc i < n:
+      store8(da + i, load8(da + i) & load8(snap + i))
+      i = i + 1
+   return 0
+
+# =====================================================================
+# 9. Expressions
+# =====================================================================
+# Each parser returns the type: 1 int, 2 boolean (a comparison whose two
+# operands are on the stack, waiting for a jump), 3 void.
+
+fun w32(v):
+   v = v & 4294967295
+   if v > 2147483647:
+      v = v - 4294967296
+   return v
+
+fun set_const(st, is_c, v):
+   store64(st + 232, is_c)
+   store64(st + 240, v)
+   return 0
+
+fun need_int(st, t):
+   if t == 2:
+      j_halt("bad operand types: boolean is only supported as a condition", tok_line(st))
+   if t == 3:
+      j_halt("void method used as value", tok_line(st))
+   return 0
+
+fun nest_enter(st):
+   d = load64(st + 224) + 1
+   if d > 3000:
+      j_halt("nesting too deep", tok_line(st))
+   store64(st + 224, d)
+   return 0
+
+fun nest_leave(st):
+   store64(st + 224, load64(st + 224) - 1)
+   return 0
+
+fun emit_field_op(st, op, fi):
+   fb = field_rec(st, fi)
+   emit1(st, op)
+   emit_u16(st, cp_add_member(st, 9, load64(st + 80), load64(fb), "I"))
+   return 0
+
+# A field named from a static method must itself be static.
+fun static_field(st, name, line):
+   fi = find_field(st, name)
+   if fi < 0:
+      j_halt_s("unknown field ", name, line)
+   if (load64(field_rec(st, fi) + 8) & 8) == 0:
+      j_halt_s("non-static variable cannot be referenced from a static context: ", name, line)
+   return fi
+
+fun load_field(st, fi):
+   emit_field_op(st, 178, fi)
+   stk_chg(st, 1)
+   fb = field_rec(st, fi)
+   # a final field with a literal initializer is a compile-time constant
+   if (load64(fb + 8) & 16) != 0 and load64(fb + 16) != 0:
+      set_const(st, 1, load64(fb + 24))
+   else:
+      set_const(st, 0, 0)
+   return 1
+
+fun parse_call(st, name, line):
+   expect_op(st, "(")
+   argc = 0
+   if is_op(st, ")") == 0:
+      more = 1
+      cyc more != 0:
+         need_int(st, parse_expr(st))
+         argc = argc + 1
+         if argc > 255:
+            j_halt("too many arguments", line)
+         if is_op(st, ",") != 0:
+            tok_next(st)
+         else:
+            more = 0
+   expect_op(st, ")")
+   mi = find_method(st, name, argc)
+   if mi < 0:
+      if has_method_name(st, name) != 0:
+         j_halt_s("method cannot be applied to these arguments: ", name, line)
+      j_halt_s("unknown static method ", name, line)
+   mb = method_rec(st, mi)
+   is_void = load64(mb + 24)
+   mref = cp_add_member(st, 10, load64(st + 80), name, make_int_desc(st, argc, is_void))
+   emit1(st, 184)
+   emit_u16(st, mref)
+   stk_chg(st, 0 - argc)
+   set_const(st, 0, 0)
+   if is_void != 0:
+      return 3
+   stk_chg(st, 1)
+   return 1
+
+# `Name.` must be this class: an int variable has no members.
+fun check_qualifier(st, name, line):
+   if find_local(st, name) >= 0 or find_field(st, name) >= 0:
+      j_halt_s("int cannot be dereferenced: ", name, line)
+   if j_same(name, load64(st + 80)) == 0:
+      j_halt_s("unsupported external class ", name, line)
+   return 0
+
+fun parse_name_expr(st):
+   ln = tok_line(st)
+   name = tok_val(st)
+   if j_is_keyword(name) != 0:
+      j_halt_s("unsupported expression starting with ", name, ln)
+   tok_next(st)
+   if is_op(st, ".") != 0:
+      tok_next(st)
+      check_qualifier(st, name, ln)
+      member = expect_name(st)
+      if is_op(st, "(") != 0:
+         return parse_call(st, member, ln)
+      return load_field(st, static_field(st, member, ln))
+   if is_op(st, "(") != 0:
+      return parse_call(st, name, ln)
+   li = find_local(st, name)
+   if li >= 0:
+      slot = local_slot(st, li)
+      if load8(load64(st + 160) + slot) == 0:
+         j_halt_s("variable might not have been initialized: ", name, ln)
+      emit_local(st, 26, 21, slot, 1)
+      set_const(st, 0, 0)
+      return 1
+   if find_field(st, name) >= 0:
+      return load_field(st, static_field(st, name, ln))
+   j_halt_s("unknown identifier ", name, ln)
+   return 0
+
+fun parse_primary(st):
+   k = tok_kind(st)
+   ln = tok_line(st)
+   if k == 2:
+      if load64(tok_at(st, 0) + 24) != 0:
+         j_halt("integer number too large", ln)
+      v = tok_val(st)
+      tok_next(st)
+      emit_const(st, v)
+      set_const(st, 1, v)
+      return 1
+   if is_op(st, "(") != 0:
+      tok_next(st)
+      t = parse_expr(st)
+      expect_op(st, ")")
+      return t
+   if k == 1:
+      return parse_name_expr(st)
+   j_halt("expected expression", ln)
+   return 0
+
+fun parse_unary(st):
+   nest_enter(st)
+   t = 1
+   if is_op(st, "-") != 0:
+      tok_next(st)
+      if tok_kind(st) == 2 and load64(tok_at(st, 0) + 24) != 0:
+         tok_next(st)
+         emit_const(st, 0 - 2147483648)
+         set_const(st, 1, 0 - 2147483648)
+      else:
+         need_int(st, parse_unary(st))
+         emit1(st, 116)
+         set_const(st, load64(st + 232), w32(0 - load64(st + 240)))
+   else:
+      if is_op(st, "~") != 0:
+         tok_next(st)
+         need_int(st, parse_unary(st))
+         c = load64(st + 232)
+         v = load64(st + 240)
+         emit_const(st, 0 - 1)
+         emit1(st, 130)
+         stk_chg(st, 0 - 1)
+         set_const(st, c, w32(0 - v - 1))
+      else:
+         if is_op(st, "+") != 0:
+            tok_next(st)
+            need_int(st, parse_unary(st))
+         else:
+            if is_op(st, "!") != 0 or is_op(st, "++") != 0 or is_op(st, "--") != 0:
+               j_halt_s("unsupported operator ", tok_val(st), tok_line(st))
+            t = parse_primary(st)
+   nest_leave(st)
+   return t
+
+# Arithmetic shift right that does not depend on how >> treats the sign.
+fun sar32(v, n):
+   if v >= 0:
+      return v >> n
+   return 0 - ((0 - v - 1) >> n) - 1
+
+# Apply opcode to the two ints on the stack, folding constants.
+fun emit_binop(st, op, c1, v1):
+   c2 = load64(st + 232)
+   v2 = load64(st + 240)
+   emit1(st, op)
+   stk_chg(st, 0 - 1)
+   c = c1 & c2
+   r = 0
+   if c != 0:
+      if op == 96:
+         r = v1 + v2
+      if op == 100:
+         r = v1 - v2
+      if op == 104:
+         r = v1 * v2
+      if op == 108 or op == 112:
+         # division by zero is not a constant; it throws at run time
+         if v2 == 0:
+            c = 0
+         else:
+            if op == 108:
+               r = v1 / v2
+            else:
+               r = v1 - (v1 / v2) * v2
+      if op == 120:
+         r = v1 << (v2 & 31)
+      if op == 122:
+         r = sar32(v1, v2 & 31)
+      if op == 126:
+         r = v1 & v2
+      if op == 128:
+         r = v1 | v2
+      if op == 130:
+         r = v1 ^ v2
+   set_const(st, c, w32(r))
+   return 1
+
+# Opcode for the operator under the cursor at this precedence level, or 0.
+# level: 0 multiplicative, 1 additive, 2 shift, 3 &, 4 ^, 5 |
+fun level_op(st, level):
+   if level == 0:
+      if is_op(st, "*") != 0:
+         return 104
+      if is_op(st, "/") != 0:
+         return 108
+      if is_op(st, "%") != 0:
+         return 112
+   if level == 1:
+      if is_op(st, "+") != 0:
+         return 96
+      if is_op(st, "-") != 0:
+         return 100
+   if level == 2:
+      if is_op(st, "<<") != 0:
+         return 120
+      if is_op(st, ">>") != 0:
+         return 122
+      if is_op(st, ">>>") != 0:
+         j_halt("unsupported operator >>>", tok_line(st))
+   if level == 3:
+      if is_op(st, "&") != 0:
+         return 126
+   if level == 4:
+      if is_op(st, "^") != 0:
+         return 130
+   if level == 5:
+      if is_op(st, "|") != 0:
+         return 128
+   return 0
+
+fun parse_operand(st, level):
+   if level == 0:
+      return parse_unary(st)
+   if level == 3:
+      return parse_equality(st)
+   return parse_level(st, level - 1)
+
+fun parse_level(st, level):
+   t = parse_operand(st, level)
+   op = level_op(st, level)
+   cyc op != 0:
+      need_int(st, t)
+      c1 = load64(st + 232)
+      v1 = load64(st + 240)
+      tok_next(st)
+      need_int(st, parse_operand(st, level))
+      t = emit_binop(st, op, c1, v1)
+      op = level_op(st, level)
+   return t
+
+# Turn two ints on the stack into a pending comparison.
+fun emit_compare(st, false_op, c1, v1):
+   c2 = load64(st + 232)
+   v2 = load64(st + 240)
+   truth = 0
+   if false_op == 160 and v1 == v2:
+      truth = 1
+   if false_op == 159 and v1 != v2:
+      truth = 1
+   if false_op == 162 and v1 < v2:
+      truth = 1
+   if false_op == 161 and v1 >= v2:
+      truth = 1
+   if false_op == 164 and v1 > v2:
+      truth = 1
+   if false_op == 163 and v1 <= v2:
+      truth = 1
+   set_const(st, c1 & c2, truth)
+   store64(st + 248, false_op)
+   return 2
+
+# The opcode that jumps when the comparison is FALSE.
+fun parse_relational(st):
+   t = parse_level(st, 2)
+   going = 1
+   cyc going != 0:
+      op = 0
+      if is_op(st, "<") != 0:
+         op = 162
+      if is_op(st, ">=") != 0:
+         op = 161
+      if is_op(st, ">") != 0:
+         op = 164
+      if is_op(st, "<=") != 0:
+         op = 163
+      if op == 0:
+         going = 0
+      else:
+         # a second comparison would take a boolean: need_int refuses it
+         need_int(st, t)
+         c1 = load64(st + 232)
+         v1 = load64(st + 240)
+         tok_next(st)
+         need_int(st, parse_level(st, 2))
+         t = emit_compare(st, op, c1, v1)
+   return t
+
+fun parse_equality(st):
+   t = parse_relational(st)
+   cyc is_op(st, "==") != 0 or is_op(st, "!=") != 0:
+      op = 160
+      if is_op(st, "!=") != 0:
+         op = 159
+      need_int(st, t)
+      c1 = load64(st + 232)
+      v1 = load64(st + 240)
+      tok_next(st)
+      need_int(st, parse_relational(st))
+      t = emit_compare(st, op, c1, v1)
+   return t
+
+fun parse_expr(st):
+   nest_enter(st)
+   t = parse_level(st, 5)
+   if is_op(st, "&&") != 0 or is_op(st, "||") != 0 or is_op(st, "?") != 0:
+      j_halt_s("unsupported operator ", tok_val(st), tok_line(st))
+   nest_leave(st)
+   return t
+
+# =====================================================================
+# 10. Statements
+# =====================================================================
+# Each returns 1 if it can complete normally (JLS 14.22), 0 if it cannot.
+
+# `( comparison )`. A constant condition leaves no code behind, as in javac.
+# Returns the false jump's offset, or -1 when the condition is constant.
+fun parse_condition(st):
+   expect_op(st, "(")
+   start = load64(st + 176)
+   depth = load64(st + 184)
+   t = parse_expr(st)
+   if t != 2:
+      j_halt("condition must be a comparison", tok_line(st))
+   expect_op(st, ")")
+   if load64(st + 232) != 0:
+      store64(st + 176, start)
+      store64(st + 184, depth)
+      return 0 - 1
+   return emit_false_jump(st, load64(st + 248))
+
+fun parse_block(st):
+   expect_op(st, "{")
+   locals = load64(st + 136)
+   slots = load64(st + 144)
+   live = 1
+   cyc is_op(st, "}") == 0:
+      if tok_kind(st) == 0:
+         j_halt("unexpected end of file in block", tok_line(st))
+      if live == 0:
+         j_halt("unreachable statement", tok_line(st))
+      live = parse_stmt(st)
+   tok_next(st)
+   store64(st + 136, locals)
+   store64(st + 144, slots)
+   return live
+
+# The body of if/else/while: a declaration is not allowed there.
+fun parse_body(st):
+   if is_word(st, "int") != 0:
+      j_halt("variable declaration not allowed here", tok_line(st))
+   return parse_stmt(st)
+
+fun parse_if(st):
+   jfalse = parse_condition(st)
+   is_c = load64(st + 232)
+   truth = load64(st + 240)
+   n = load64(st + 144)
+   mark = load64(st + 0)
+   before = da_save(st, n)
+   if is_c != 0 and truth == 0:
+      da_all(st, n)
+   start = load64(st + 176)
+   live1 = parse_body(st)
+   if live1 == 0:
+      da_all(st, n)
+   after_then = da_save(st, n)
+   if is_c != 0 and truth == 0:
+      store64(st + 176, start)
+   live = 1
+   if is_word(st, "else") != 0:
+      tok_next(st)
+      jend = 0 - 1
+      if jfalse >= 0:
+         if live1 != 0:
+            jend = emit_goto(st)
+         patch_jump(st, jfalse, load64(st + 176))
+      da_load(st, before, n)
+      if is_c != 0 and truth != 0:
+         da_all(st, n)
+      start = load64(st + 176)
+      live2 = parse_body(st)
+      if live2 == 0:
+         da_all(st, n)
+      if is_c != 0 and truth != 0:
+         store64(st + 176, start)
+      da_and(st, after_then, n)
+      if jend >= 0:
+         patch_jump(st, jend, load64(st + 176))
+      live = live1 | live2
+   else:
+      if jfalse >= 0:
+         patch_jump(st, jfalse, load64(st + 176))
+      da_load(st, before, n)
+      if is_c != 0 and truth != 0:
+         da_all(st, n)
+      da_and(st, after_then, n)
+   store64(st + 0, mark)
+   return live
+
+fun parse_while(st):
+   top = load64(st + 176)
+   line = tok_line(st)
+   jfalse = parse_condition(st)
+   is_c = load64(st + 232)
+   if is_c != 0 and load64(st + 240) == 0:
+      j_halt("unreachable statement: loop condition is always false", line)
+   n = load64(st + 144)
+   mark = load64(st + 0)
+   before = da_save(st, n)
+   if parse_body(st) != 0:
+      back = emit_goto(st)
+      patch_jump(st, back, top)
+   if jfalse >= 0:
+      patch_jump(st, jfalse, load64(st + 176))
+   da_load(st, before, n)
+   if is_c != 0:
+      da_all(st, n)
+   store64(st + 0, mark)
+   if is_c != 0:
+      return 0
+   return 1
+
+fun parse_return(st):
+   if load64(st + 200) != 0:
+      if is_op(st, ";") == 0:
+         j_halt("void method cannot return a value", tok_line(st))
+      tok_next(st)
+      emit1(st, 177)
+   else:
+      need_int(st, parse_expr(st))
+      expect_op(st, ";")
+      emit1(st, 172)
+      stk_chg(st, 0 - 1)
+   return 0
+
+fun parse_decl(st):
+   ln = tok_line(st)
+   name = expect_name(st)
+   # in scope from here, so `int x = x;` is an unassigned use
+   slot = add_local(st, name, ln)
+   if is_op(st, "=") != 0:
+      tok_next(st)
+      need_int(st, parse_expr(st))
+      emit_local(st, 59, 54, slot, 0 - 1)
+      store8(load64(st + 160) + slot, 1)
+   expect_op(st, ";")
+   return 1
+
+fun parse_println(st):
+   tok_next(st)
+   expect_op(st, ".")
+   expect_word(st, "out")
+   expect_op(st, ".")
+   expect_word(st, "println")
+   expect_op(st, "(")
+   emit1(st, 178)
+   emit_u16(st, cp_add_member(st, 9, "java/lang/System", "out", "Ljava/io/PrintStream;"))
+   stk_chg(st, 1)
+   need_int(st, parse_expr(st))
+   expect_op(st, ")")
+   expect_op(st, ";")
+   emit1(st, 182)
+   emit_u16(st, cp_add_member(st, 10, "java/io/PrintStream", "println", "(I)V"))
+   stk_chg(st, 0 - 2)
+   return 1
+
+fun finish_call_stmt(st, t):
+   expect_op(st, ";")
+   if t == 1:
+      emit1(st, 87)
+      stk_chg(st, 0 - 1)
+   return 1
+
+fun assign_field(st, fi, line):
+   if (load64(field_rec(st, fi) + 8) & 16) != 0:
+      j_halt_s("cannot assign a value to final variable ", load64(field_rec(st, fi)), line)
+   need_int(st, parse_expr(st))
+   expect_op(st, ";")
+   emit_field_op(st, 179, fi)
+   stk_chg(st, 0 - 1)
+   return 1
+
+# A statement starting with a name: assignment or method call.
+fun parse_name_stmt(st):
+   ln = tok_line(st)
+   name = tok_val(st)
+   if j_is_keyword(name) != 0:
+      j_halt_s("unsupported statement: ", name, ln)
+   tok_next(st)
+   if is_op(st, ".") != 0:
+      tok_next(st)
+      check_qualifier(st, name, ln)
+      member = expect_name(st)
+      if is_op(st, "(") != 0:
+         return finish_call_stmt(st, parse_call(st, member, ln))
+      expect_op(st, "=")
+      return assign_field(st, static_field(st, member, ln), ln)
+   if is_op(st, "(") != 0:
+      return finish_call_stmt(st, parse_call(st, name, ln))
+   if is_op(st, "=") != 0:
+      tok_next(st)
+      li = find_local(st, name)
+      if li >= 0:
+         slot = local_slot(st, li)
+         need_int(st, parse_expr(st))
+         expect_op(st, ";")
+         emit_local(st, 59, 54, slot, 0 - 1)
+         store8(load64(st + 160) + slot, 1)
+         return 1
+      if find_field(st, name) < 0:
+         j_halt_s("unknown variable ", name, ln)
+      return assign_field(st, static_field(st, name, ln), ln)
+   j_halt_s("unsupported statement starting with ", name, ln)
+   return 0
+
+fun parse_stmt(st):
+   nest_enter(st)
+   live = 1
+   if is_op(st, "{") != 0:
+      live = parse_block(st)
+   else:
+      if is_op(st, ";") != 0:
+         tok_next(st)
+      else:
+         if tok_kind(st) != 1:
+            j_halt("unsupported statement", tok_line(st))
+         if is_word(st, "return") != 0:
+            tok_next(st)
+            live = parse_return(st)
+         else:
+            if is_word(st, "int") != 0:
+               tok_next(st)
+               live = parse_decl(st)
+            else:
+               if is_word(st, "if") != 0:
+                  tok_next(st)
+                  live = parse_if(st)
+               else:
+                  if is_word(st, "while") != 0:
+                     tok_next(st)
+                     live = parse_while(st)
+                  else:
+                     if is_word(st, "System") != 0 and find_local(st, "System") < 0 and find_field(st, "System") < 0 and is_tok_at(st, 1, 3, ".") != 0:
+                        live = parse_println(st)
+                     else:
+                        live = parse_name_stmt(st)
+   nest_leave(st)
+   return live
+
+# =====================================================================
+# 11. Class: declarations first, then method bodies
+# =====================================================================
+
+fun skip_body(st):
+   expect_op(st, "{")
+   depth = 1
+   cyc depth > 0:
+      if tok_kind(st) == 0:
+         j_halt("unexpected end of file", tok_line(st))
+      if is_op(st, "{") != 0:
+         depth = depth + 1
+      if is_op(st, "}") != 0:
+         depth = depth - 1
+      tok_next(st)
+   return 0
+
+# Modifiers as access flags: public 1, private 2, static 8, final 16.
+fun parse_modifiers(st):
+   acc = 0
+   more = 1
+   cyc more != 0:
+      bit = 0
+      if is_word(st, "public") != 0:
+         bit = 1
+      if is_word(st, "private") != 0:
+         bit = 2
+      if is_word(st, "static") != 0:
+         bit = 8
+      if is_word(st, "final") != 0:
+         bit = 16
+      if bit == 0:
+         more = 0
+      else:
+         if (acc & bit) != 0:
+            j_halt("repeated modifier", tok_line(st))
+         acc = acc | bit
+         if (acc & 3) == 3:
+            j_halt("illegal combination of modifiers: public and private", tok_line(st))
+         tok_next(st)
+   return acc
+
+fun parse_method_decl(st, name, acc, is_void, line):
+   if (acc & 8) == 0:
+      j_halt_s("non-static method not supported in Stage-1: ", name, line)
+   open_at = load64(st + 24)
+   tok_next(st)
+   pcnt = 0
+   if is_op(st, ")") == 0:
+      more = 1
+      cyc more != 0:
+         if is_word(st, "int") == 0:
+            j_halt("only int parameters supported in Stage-1", tok_line(st))
+         tok_next(st)
+         expect_name(st)
+         pcnt = pcnt + 1
+         if pcnt > 255:
+            j_halt("too many parameters", line)
+         if is_op(st, ",") != 0:
+            tok_next(st)
+         else:
+            more = 0
+   expect_op(st, ")")
+   skip_body(st)
+   if find_method(st, name, pcnt) >= 0:
+      j_halt_s("method is already defined: ", name, line)
+   mc = load64(st + 120)
+   if mc >= 65533:
+      j_halt("too many methods", line)
+   mb = method_rec(st, mc)
+   store64(mb + 0, name)
+   store64(mb + 8, pcnt)
+   store64(mb + 16, acc)
+   store64(mb + 24, is_void)
+   store64(mb + 32, open_at)
+   store64(st + 120, mc + 1)
+   return 0
+
+fun parse_field_decl(st, name, acc, line):
+   has = 0
+   val = 0
+   if is_op(st, "=") != 0:
+      tok_next(st)
+      neg = 0
+      if is_op(st, "-") != 0:
+         neg = 1
+         tok_next(st)
+      if tok_kind(st) != 2:
+         j_halt("Stage-1 field initializer must be int literal", tok_line(st))
+      if load64(tok_at(st, 0) + 24) != 0 and neg == 0:
+         j_halt("integer number too large", tok_line(st))
+      val = tok_val(st)
+      if neg != 0:
+         val = w32(0 - val)
+      has = 1
+      tok_next(st)
+   expect_op(st, ";")
+   if find_field(st, name) >= 0:
+      j_halt_s("variable is already defined: ", name, line)
+   if (acc & 16) != 0 and has == 0:
+      j_halt_s("final field is never initialized: ", name, line)
+   fc = load64(st + 104)
+   if fc >= 65535:
+      j_halt("too many fields", line)
+   fb = field_rec(st, fc)
+   store64(fb + 0, name)
+   store64(fb + 8, acc)
+   store64(fb + 16, has)
+   store64(fb + 24, val)
+   store64(st + 104, fc + 1)
+   return 0
+
+fun parse_class_decls(st):
+   cyc is_op(st, "}") == 0:
+      if tok_kind(st) == 0:
+         j_halt("unexpected end of file in class", tok_line(st))
+      if is_op(st, ";") != 0:
+         tok_next(st)
+      else:
+         acc = parse_modifiers(st)
+         line = tok_line(st)
+         is_void = 0
+         if is_word(st, "void") != 0:
+            is_void = 1
+         else:
+            if is_word(st, "int") == 0:
+               j_halt("unsupported member type (only int/void in Stage-1)", line)
+         tok_next(st)
+         name = expect_name(st)
+         if is_op(st, "(") != 0:
+            parse_method_decl(st, name, acc, is_void, line)
+         else:
+            if is_void != 0:
+               j_halt("field cannot be void", line)
+            parse_field_decl(st, name, acc, line)
+   tok_next(st)
+   return 0
+
+fun reset_code(st, is_void, long_jumps):
+   store64(st + 136, 0)
+   store64(st + 144, 0)
+   store64(st + 152, 0)
+   store64(st + 176, 0)
+   store64(st + 184, 0)
+   store64(st + 192, 0)
+   store64(st + 200, is_void)
+   store64(st + 208, long_jumps)
+   store64(st + 216, 0)
+   store64(st + 224, 0)
+   return 0
+
+fun compile_body(st, mb, long_jumps):
+   reset_code(st, load64(mb + 24), long_jumps)
+   store64(st + 24, load64(mb + 32))
+   expect_op(st, "(")
+   if is_op(st, ")") == 0:
+      more = 1
+      cyc more != 0:
+         tok_next(st)
+         ln = tok_line(st)
+         slot = add_local(st, expect_name(st), ln)
+         store8(load64(st + 160) + slot, 1)
+         if is_op(st, ",") != 0:
+            tok_next(st)
+         else:
+            more = 0
+   expect_op(st, ")")
+   if parse_block(st) != 0:
+      if load64(st + 200) == 0:
+         j_halt_s("missing return statement in ", load64(mb), tok_line(st))
+      emit1(st, 177)
+   return 0
+
+# Keep the finished code of the current method or initializer.
+fun keep_code(st, mb):
+   n = load64(st + 176)
+   q = j_alloc(st, n)
+   j_copy(q, load64(st + 168), n)
+   store64(mb + 40, q)
+   store64(mb + 48, n)
+   store64(mb + 56, load64(st + 192))
+   store64(mb + 64, load64(st + 152))
+   return 0
+
+fun compile_method(st, mi):
+   mb = method_rec(st, mi)
+   mark = load64(st + 0)
+   compile_body(st, mb, 0)
+   if load64(st + 216) != 0:
+      store64(st + 0, mark)
+      compile_body(st, mb, 1)
+   keep_code(st, mb)
+   return 0
+
+fun emit_method(buf, off, st, acc, name, desc, max_stack, max_locals, code_ptr, code_len):
+   code_attr = cp_add_utf8(st, "Code")
+   ni = cp_add_utf8(st, name)
+   di = cp_add_utf8(st, desc)
+   off = be_u16(buf, off, acc)
+   off = be_u16(buf, off, ni)
+   off = be_u16(buf, off, di)
+   off = be_u16(buf, off, 1)
+   off = be_u16(buf, off, code_attr)
+   off = be_u32(buf, off, 12 + code_len)
+   off = be_u16(buf, off, max_stack)
+   off = be_u16(buf, off, max_locals)
+   off = be_u32(buf, off, code_len)
+   j_copy(buf + off, code_ptr, code_len)
+   off = off + code_len
+   off = be_u16(buf, off, 0)
+   off = be_u16(buf, off, 0)
+   return off
+
+# <init>: call Object.<init>, then assign instance field initializers.
+fun build_init(st, rec):
+   reset_code(st, 1, 0)
+   emit1(st, 42)
+   emit1(st, 183)
+   emit_u16(st, cp_add_member(st, 10, "java/lang/Object", "<init>", "()V"))
+   stk_chg(st, 1)
+   stk_chg(st, 0 - 1)
+   fi = 0
+   cyc fi < load64(st + 104):
+      fb = field_rec(st, fi)
+      if load64(fb + 16) != 0 and (load64(fb + 8) & 8) == 0:
+         emit1(st, 42)
+         stk_chg(st, 1)
+         emit_const(st, load64(fb + 24))
+         emit_field_op(st, 181, fi)
+         stk_chg(st, 0 - 2)
+      fi = fi + 1
+   emit1(st, 177)
+   store64(st + 152, 1)
+   keep_code(st, rec)
+   return 0
+
+# <clinit>: non-final static initializers, in source order. Final ones carry
+# a ConstantValue attribute instead. Returns 0 if there is nothing to do.
+fun build_clinit(st, rec):
+   reset_code(st, 1, 0)
+   fi = 0
+   cyc fi < load64(st + 104):
+      fb = field_rec(st, fi)
+      if load64(fb + 16) != 0 and (load64(fb + 8) & 24) == 8:
+         emit_const(st, load64(fb + 24))
+         emit_field_op(st, 179, fi)
+         stk_chg(st, 0 - 1)
+      fi = fi + 1
+   if load64(st + 176) == 0:
+      return 0
+   emit1(st, 177)
+   keep_code(st, rec)
+   return 1
+
+fun parse_class(st, in_path):
+   acc = parse_modifiers(st)
+   if (acc & 10) != 0:
+      j_halt("modifier not allowed on a top-level class", tok_line(st))
+   expect_word(st, "class")
+   line = tok_line(st)
+   cname = expect_name(st)
+   if j_same(cname, "System") != 0:
+      j_halt("unsupported class name System", line)
+   if (acc & 1) != 0:
+      cut = 0
+      i = 0
+      cyc load8(in_path + i) != 0:
+         if load8(in_path + i) == 47:
+            cut = i + 1
+         i = i + 1
+      if j_same(in_path + cut, j_join(st, cname, ".java")) == 0:
+         j_halt_s("public class must be in a file named after it: ", cname, line)
+   store64(st + 80, cname)
+   store64(st + 88, 32 | (acc & 17))
+   expect_op(st, "{")
+   parse_class_decls(st)
+   cyc is_op(st, ";") != 0:
+      tok_next(st)
+   if tok_kind(st) != 0:
+      j_halt("only one top-level class per file is supported", tok_line(st))
+   return 0
+
+fun compile_and_emit(st, in_path, out_len):
+   ntok = load64(st + 256)
+   # sized from the token count: no declaration is shorter than this
+   store64(st + 96, j_alloc(st, (ntok / 3 + 2) * 40))
+   store64(st + 112, j_alloc(st, (ntok / 6 + 2) * 72))
+   store64(st + 128, j_alloc(st, (ntok / 2 + 2) * 16))
+   store64(st + 160, j_alloc(st, 65536))
+   store64(st + 168, j_alloc(st, 65536))
+   parse_class(st, in_path)
+   cname = load64(st + 80)
+   this_idx = cp_add_class(st, cname)
+   super_idx = cp_add_class(st, "java/lang/Object")
+
+   mc = load64(st + 120)
+   mi = 0
+   cyc mi < mc:
+      compile_method(st, mi)
+      mi = mi + 1
+   init_rec = j_alloc(st, 72)
+   clinit_rec = j_alloc(st, 72)
+   build_init(st, init_rec)
+   has_clinit = build_clinit(st, clinit_rec)
+
+   # fields and methods first: they add constants the header must count
+   fc = load64(st + 104)
+   fbuf = j_alloc(st, fc * 16 + 16)
+   foff = 0
+   fi = 0
+   cyc fi < fc:
+      fb = field_rec(st, fi)
+      facc = load64(fb + 8)
+      foff = be_u16(fbuf, foff, facc)
+      foff = be_u16(fbuf, foff, cp_add_utf8(st, load64(fb)))
+      foff = be_u16(fbuf, foff, cp_add_utf8(st, "I"))
+      if load64(fb + 16) != 0 and (facc & 16) != 0:
+         foff = be_u16(fbuf, foff, 1)
+         foff = be_u16(fbuf, foff, cp_add_utf8(st, "ConstantValue"))
+         foff = be_u32(fbuf, foff, 2)
+         foff = be_u16(fbuf, foff, cp_add_int(st, load64(fb + 24)))
+      else:
+         foff = be_u16(fbuf, foff, 0)
+      fi = fi + 1
+
+   total = load64(init_rec + 48) + 64
+   if has_clinit != 0:
+      total = total + load64(clinit_rec + 48) + 64
+   mi = 0
+   cyc mi < mc:
+      total = total + load64(method_rec(st, mi) + 48) + 64
+      mi = mi + 1
+   mbuf = j_alloc(st, total)
+   nmethods = mc + 1
+   init_acc = load64(st + 88) & 1
+   moff = emit_method(mbuf, 0, st, init_acc, "<init>", "()V", load64(init_rec + 56), 1, load64(init_rec + 40), load64(init_rec + 48))
+   if has_clinit != 0:
+      nmethods = nmethods + 1
+      moff = emit_method(mbuf, moff, st, 8, "<clinit>", "()V", load64(clinit_rec + 56), 0, load64(clinit_rec + 40), load64(clinit_rec + 48))
+   mi = 0
+   cyc mi < mc:
+      mb = method_rec(st, mi)
+      desc = make_int_desc(st, load64(mb + 8), load64(mb + 24))
+      moff = emit_method(mbuf, moff, st, load64(mb + 16), load64(mb), desc, load64(mb + 56), load64(mb + 64), load64(mb + 40), load64(mb + 48))
+      mi = mi + 1
+
+   # class file, version 49.0 (Java 5)
+   cp_bytes = load64(st + 40)
+   out = j_alloc(st, cp_bytes + foff + moff + 64)
+   o = be_u32(out, 0, 3405691582)
+   o = be_u16(out, o, 0)
+   o = be_u16(out, o, 49)
+   o = be_u16(out, o, load64(st + 48))
+   j_copy(out + o, load64(st + 32), cp_bytes)
+   o = o + cp_bytes
+   o = be_u16(out, o, load64(st + 88))
+   o = be_u16(out, o, this_idx)
+   o = be_u16(out, o, super_idx)
+   o = be_u16(out, o, 0)
+   o = be_u16(out, o, fc)
+   j_copy(out + o, fbuf, foff)
+   o = o + foff
+   o = be_u16(out, o, nmethods)
+   j_copy(out + o, mbuf, moff)
+   o = o + moff
+   o = be_u16(out, o, 0)
+   store64(out_len, o)
+   return out
+
+# =====================================================================
+# 12. CLI Entry Point
+# =====================================================================
+
+fun jc_main():
+   # the argument list needs memory before the input's size is known
+   boot = j_map(1048576)
+   store64(boot + 0, boot + 256)
+   store64(boot + 8, boot + 1048576)
+   argv = j_argv(boot)
+   in_path = load64(argv + 8)
+   if in_path == 0:
+      j_eput("usage: proar_jc INPUT.java [-o OUTDIR]\n")
+      return 2
+   out_dir = "."
+   i = 2
+   cyc load64(argv + i * 8) != 0:
+      a = load64(argv + i * 8)
+      if j_same(a, "-o") != 0:
+         nxt = load64(argv + i * 8 + 8)
+         if nxt == 0:
+            j_halt("missing argument after -o", 0)
+         out_dir = nxt
+         i = i + 2
+      else:
+         j_halt_s("unknown option ", a, 0)
+
+   len_box = j_alloc(boot, 16)
+   src = j_read_file(in_path, len_box)
+   slen = load64(len_box)
+
+   # untouched pages of this mapping cost nothing
+   size = 134217728 + slen * 128
+   arena = j_map(size)
+   st = arena
+   store64(st + 0, arena + 512)
+   store64(st + 8, arena + size)
+   store64(st + 72, 4194304 + slen * 2)
+   store64(st + 32, j_alloc(st, load64(st + 72)))
+   store64(st + 40, 0)
+   store64(st + 48, 1)
+   store64(st + 56, j_alloc(st, 65536 * 24))
+   store64(st + 64, j_alloc(st, 262144 * 8))
+
+   store64(st + 16, lex_java(st, src, slen))
+   store64(st + 24, 0)
+
+   out_len = j_alloc(st, 16)
+   out = compile_and_emit(st, in_path, out_len)
+   syscall(34, 0 - 100, out_dir, 493)
+   out_path = j_join(st, j_join(st, j_join(st, out_dir, "/"), load64(st + 80)), ".class")
+   j_write_file(st, out_path, out, load64(out_len))
+   return 0
+
+syscall(94, jc_main())

@@ -34,14 +34,14 @@ jobs:
           for k in checker lex parse driver; do mv "inq-arm64-$k" "inq_$k"; done
           mv inq-arm64-emit inq_arm64; chmod +x inq_*
 
-      - name: Emit all 59 P-Roar ARM64 ELF64 binaries
+      - name: Emit all 60 P-Roar ARM64 ELF64 binaries
         shell: bash
         run: |
           set -euo pipefail
           INQ="$PWD/inq_driver"
           chmod +x "$INQ"
           mkdir -p out
-          for tool in inq_imgbuild proar proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_gen_cpucaps proar_gen_sysreg proar_graph proar_hidl proar_iso proar_java proar_jvm proar_kpack proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_secsuite proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack p_loader p_whisper proar_rust2inq proar_cpp2inq proar_bootimg proar_unpack proar_ktc proar_ktgen proar_ktcheck proar_psembly proar_plinker proar_pmanifest proar_pkparse proar_pkconfig proar_pkbuild proar_gradle; do
+          for tool in inq_imgbuild proar proar_aapt proar_abi_a64 proar_aidl proar_apex proar_avb proar_c_cc proar_c_data proar_c_libc proar_c_link proar_c_obj proar_c_opt proar_c_pp proar_c_sym proar_c_types proar_cc proar_chain_emit proar_chain_link proar_chunk proar_cxx proar_deb proar_dex proar_dyn proar_fetch proar_fs proar_gen_cpucaps proar_gen_sysreg proar_graph proar_hidl proar_iso proar_java proar_jc proar_jvm proar_kpack proar_kotlin proar_ld proar_mkparse proar_mod proar_ninja proar_pcache proar_pe proar_pkg proar_pp proar_proto proar_rust proar_sec proar_secsign proar_secsuite proar_sepolicy_check proar_sign proar_soong proar_stage proar_strpool proar_tui proar_zip ptool_pack p_loader p_whisper proar_rust2inq proar_cpp2inq proar_bootimg proar_unpack proar_ktc proar_ktgen proar_ktcheck proar_psembly proar_plinker proar_pmanifest proar_pkparse proar_pkconfig proar_pkbuild proar_gradle; do
             echo "=== Emitting out/${tool}-arm64 ==="
             "$INQ" --emit-arm64 "tools/${tool}.inq" "out/${tool}-arm64"
             test -s "out/${tool}-arm64"
@@ -79,6 +79,13 @@ jobs:
           python3 tests/core/check_stubs.py out -arm64
           python3 tests/core/check_java_dex.py "$PWD/inq_driver --emit-arm64"
           python3 tests/core/check_dropins.py out -arm64 --fetch
+
+      - name: Java compiler against javac and java -Xverify:all
+        run: |
+          set -euo pipefail
+          python3 tests/check_precedence.py tools/proar_jc.inq
+          python3 tests/cc1/check_names.py tools/proar_jc.inq
+          python3 tests/core/check_jc.py "$PWD/inq_driver --emit-arm64"
 
       - name: DEX writer against dexdump, and save the files for Android
         run: |
