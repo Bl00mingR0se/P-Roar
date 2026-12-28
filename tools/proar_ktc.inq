@@ -636,7 +636,12 @@ fun parse_type(p):
    if t == 0:
       die(p, where, "type not supported yet: ", name)
    next(p)
-   if sign(p, "?") == 1 or sign(p, "?:") == 1 or sign(p, "?.") == 1:
+   if sign(p, "?") == 1:
+      if t != 5:
+         die(p, where, "nullable types are not supported yet", "")
+      next(p)
+      t = 7
+   if sign(p, "?:") == 1 or sign(p, "?.") == 1:
       die(p, where, "nullable types are not supported yet", "")
    if sign(p, "<") == 1:
       die(p, where, "generic types are not supported yet", "")
@@ -944,7 +949,10 @@ fun parse_in(p):
 fun parse_elvis(p):
    l = parse_infix(p)
    if sign(p, "?:") == 1:
-      die(p, pos(p), "null handling is not supported yet", "")
+      where = pos(p)
+      next(p)
+      r = parse_elvis(p)
+      l = node2(p, 33, where, l, r)
    return l
 
 fun infix_code(p):
@@ -1208,7 +1216,8 @@ fun parse_word(p):
       next(p)
       return node2(p, 20, where, 0, 0)
    if word(p, "null") == 1:
-      die(p, where, "null is not supported yet", "")
+      next(p)
+      return node2(p, 32, where, 0, 0)
    if word(p, "if") == 1:
       return parse_if(p)
    if word(p, "when") == 1:

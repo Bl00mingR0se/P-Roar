@@ -407,7 +407,6 @@ HALTS = [
     ("default values are not supported", "fun f(x: Int = 1) {}"),
     ("named arguments are not supported", "fun f(x: Int) {}\nfun main() { f(x = 1) }"),
     ("nullable types are not supported", "fun f(x: Int?) {}"),
-    ("null is not supported", "fun main() { println(null) }"),
     ("type not supported yet: Double", "fun f(x: Double) {}"),
     ("floating point numbers", "fun main() { println(1.5) }"),
     ("Char is not supported", "fun main() { println('a') }"),
@@ -495,6 +494,26 @@ def flat_program(seed):
     return head + "\n".join(lines) + "\n}\n"
 
 
+# a String? used where Kotlin wants a String: kotlinc refuses each of these,
+# and so must we
+NULL_HALTS = [
+    ("expected String but found String?", "fun f(s: String?) { println(s.length) }"),
+    ("expected String but found String?", "fun f(s: String?) { val t: String = s }"),
+    ("expected String but found Nothing?", "fun f() { val t: String = null }"),
+    ("expected String but found String?", "fun f() { val s: String? = \"a\"\n println(s.length) }"),
+    ("expected String but found String?", "fun f() { var s: String? = \"a\"\n println(s.length) }"),
+    ("expected String but found String?", "fun f(s: String?) { if (s != null) { println(1) }\n println(s.length) }"),
+    ("expected String but found String?", "fun f(x: String?) { var s = x\n if (s != null) { s = null\n println(s.length) } }"),
+    ("expected String but found String?", "fun f(x: String?) { var s: String? = null\n if (x != null) { s = x }\n println(s.length) }"),
+    ("expected String but found String?", "fun f(x: String?) { var s = x\n if (s == null) return\n var i = 0\n while (i < 3) { println(s.length)\n s = null\n i++ } }"),
+    ("expected String but found String?", "fun f(x: String?) { var s = x\n if (s == null) return\n for (i in 0..2) { println(s.length)\n s = null } }"),
+    ("expected String but found String?", "fun f(s: String?) { val n = s ?: \"d\"\n println(n + s.length) }"),
+    ("expected String but found String?", "fun f(s: String?) { if (s != \"a\") println(s.length) }"),
+    ("cannot be assigned inside a condition", "fun f(x: String?) { var s = x\n if (s != null && (if (s == \"a\") { s = null\n true } else true)) println(s.length) }"),
+    ("expected String but found String?", "fun f(x: String?, z: String?) { var s = x\n if (s != null) { val y = z ?: if (s == \"a\") { s = null\n \"a\" } else \"b\"\n println(y + s.length) } }"),
+]
+
+
 def main():
     work = tempfile.mkdtemp()
     try:
@@ -576,7 +595,46 @@ def main():
             r = sh([KOTLINC, use, "-cp", out, "-d", os.path.join(work, "no_" + fn)])
             check(r.returncode != 0 and word in r.stderr, "%s is callable from another file: %r" % (fn, r.stderr[-400:]))
 
+        # nullable types cross files and reach the metadata kotlinc reads
+        lib = os.path.join(work, "Opt.kt")
+        use = os.path.join(work, "UseOpt.kt")
+        with open(lib, "w", encoding="utf-8") as f:
+            f.write("fun opt(s: String?): String? = if (s == \"x\") null else s\n"
+                    "fun sure(s: String?): String = s ?: \"sure\"\n")
+        with open(use, "w", encoding="utf-8") as f:
+            f.write("fun main() {\n"
+                    "    println(opt(null) ?: \"n\")\n"
+                    "    println(opt(\"x\") ?: \"n\")\n"
+                    "    val r = opt(\"ab\")\n"
+                    "    if (r != null) println(r.length)\n"
+                    "    println(sure(null) + sure(\"y\").length)\n"
+                    "}\n")
+        both_dir = os.path.join(work, "opt_both")
+        os.mkdir(both_dir)
+        same_program([lib, use], "UseOptKt", both_dir)
+        out = os.path.join(work, "opt_out")
+        c = ours(lib, out)
+        check(c.returncode == 0, "Opt.kt did not compile: " + c.stderr.decode()[-500:])
+        r = sh([KOTLINC, use, "-cp", out, "-d", os.path.join(work, "opt_use")])
+        check(r.returncode == 0, "kotlinc cannot pass null to our String? functions: " + r.stderr.decode()[-800:])
+        with open(use, "w", encoding="utf-8") as f:
+            f.write("fun main() { println(opt(\"a\").length) }\n")
+        r = sh([KOTLINC, use, "-cp", out, "-d", os.path.join(work, "opt_bad")])
+        check(r.returncode != 0 and b"nullable" in r.stderr, "our String? result does not look nullable to kotlinc: %r" % r.stderr[-400:])
+
         # what is not supported stops, with the file and line, and writes nothing
+        for i, (why, text) in enumerate(NULL_HALTS):
+            p = os.path.join(work, "Null%d.kt" % i)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(text + "\n")
+            r = sh([KOTLINC, p, "-d", os.path.join(work, "nref%d" % i)])
+            check(r.returncode != 0, "null case %d: kotlinc accepts it, so the test is wrong" % i)
+            out = os.path.join(work, "null%d" % i)
+            c = ours(p, out)
+            msg = c.stderr.decode(errors="replace")
+            check(c.returncode == 1 and why in msg and "Null%d.kt:" % i in msg, "null case %d (%s): rc=%d %s" % (i, why, c.returncode, msg[-300:]))
+            left = [f for _, _, fs in os.walk(out) for f in fs]
+            check(left == [], "null case %d left files behind: %s" % (i, left))
         for i, (why, text) in enumerate(HALTS):
             p = os.path.join(work, "Halt%d.kt" % i)
             with open(p, "w", encoding="utf-8") as f:

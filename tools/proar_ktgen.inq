@@ -34,6 +34,10 @@
 # constants: 336 bytes, 344 offsets, 352 lengths, 360 next index, 368 scratch
 # 376 methods, 384 method count, 392 metadata strings, 400 count, 408
 # metadata functions, 416 text arena, 424 used of it
+# smart casts: 520 one byte per node, 1 while that String? name is known to
+# hold a value; 528 1 after a jump, until paths join; 536 names (decls)
+# declared so far and 544 how many; 552 above 0 inside a condition; 560
+# where the names of the function being checked start
 # other files: 456 first import, 464 mode (1 index, 2 types, 3 compile),
 # 472 file number, 480 manifest path, 488 first function of another file,
 # 496 next free node, 504 end of the node space, 512 list of written files
@@ -120,6 +124,10 @@ fun tname(t):
       return "Boolean"
    if t == 5:
       return "String"
+   if t == 7:
+      return "String?"
+   if t == 8:
+      return "Nothing?"
    return "Nothing"
 
 fun mismatch(g, n, got, want):
@@ -135,8 +143,12 @@ fun mismatch(g, n, got, want):
    return 0
 
 fun need(g, n, got, want):
-   if got != want:
-      mismatch(g, n, got, want)
+   if got == want:
+      return 0
+   if want == 7:
+      if got == 5 or got == 8:
+         return 0
+   mismatch(g, n, got, want)
    return 0
 
 fun get(g, n, f):
@@ -354,6 +366,133 @@ fun close_scope(g, old):
    store64(g + 120, old)
    return 0
 
+# ---------------------------------------------------------------- smart casts
+# A String? name may be used as a String where every path to that point has
+# tested it, or given it a value. kotlinc allows the same, and in a few places
+# more; where in doubt we refuse, which costs a compile error and never a
+# crash at run time.
+
+fun inside(g, by):
+   store64(g + 552, load64(g + 552) + by)
+   return 0
+
+fun is_var(g, d):
+   if get(g, d, 0) == 4 and get(g, d, 5) == 1:
+      return 1
+   return 0
+
+fun know(g, d, yes):
+   store8(load64(g + 520) + d, yes)
+   return 0
+
+# remember a String? declaration so that paths can be saved and joined
+fun track(g, d):
+   n = load64(g + 544)
+   store64(load64(g + 536) + n * 8, d)
+   store64(g + 544, n + 1)
+   know(g, d, 0)
+   return 0
+
+# the facts now, as a record: count, dead flag, then one byte per tracked name
+fun flow_save(g):
+   base = load64(g + 560)
+   n = load64(g + 544) - base
+   q = salloc(g, n + 24)
+   store64(q, n)
+   store64(q + 8, load64(g + 528))
+   i = 0
+   cyc i < n:
+      d = load64(load64(g + 536) + (base + i) * 8)
+      store8(q + 16 + i, load8(load64(g + 520) + d))
+      i = i + 1
+   return q
+
+fun flow_load(g, q):
+   base = load64(g + 560)
+   n = load64(q)
+   i = 0
+   cyc i < load64(g + 544) - base:
+      d = load64(load64(g + 536) + (base + i) * 8)
+      v = 0
+      if i < n:
+         v = load8(q + 16 + i)
+      know(g, d, v)
+      i = i + 1
+   store64(g + 528, load64(q + 8))
+   return 0
+
+# the facts where the current path meets the saved one; a path that jumped
+# away says nothing
+fun flow_join(g, q):
+   if load64(q + 8) != 0:
+      return 0
+   if load64(g + 528) != 0:
+      flow_load(g, q)
+      return 0
+   base = load64(g + 560)
+   n = load64(q)
+   i = 0
+   cyc i < load64(g + 544) - base:
+      d = load64(load64(g + 536) + (base + i) * 8)
+      v = 0
+      if i < n:
+         v = load8(q + 16 + i)
+      know(g, d, v & load8(load64(g + 520) + d))
+      i = i + 1
+   return 0
+
+# a loop may run its body again after changing any var, so inside it and after
+# it nothing is assumed about vars; vals keep what was known
+fun forget_vars(g):
+   base = load64(g + 560)
+   i = 0
+   cyc i < load64(g + 544) - base:
+      d = load64(load64(g + 536) + (base + i) * 8)
+      if is_var(g, d) == 1:
+         know(g, d, 0)
+      i = i + 1
+   return 0
+
+# learn what follows from the checked condition c being true (want 1) or
+# false (want 0)
+fun assume(g, c, want):
+   k = get(g, c, 0)
+   if k == 24 and get(g, c, 2) == 33:
+      assume(g, get(g, c, 3), 1 - want)
+      return 0
+   if k != 25:
+      return 0
+   op = get(g, c, 2)
+   left = get(g, c, 3)
+   right = get(g, c, 4)
+   if op == 9766 and want == 1:
+      assume(g, left, 1)
+      assume(g, right, 1)
+   if op == 31868 and want == 0:
+      assume(g, left, 0)
+      assume(g, right, 0)
+   # x != null when true, x == null when false
+   if (op == 15649 and want == 1) or (op == 15677 and want == 0):
+      name = 0
+      if get(g, right, 0) == 32 and get(g, left, 0) == 23:
+         name = left
+      if get(g, left, 0) == 32 and get(g, right, 0) == 23:
+         name = right
+      if name != 0:
+         d = get(g, name, 3)
+         if get(g, d, 7) == 7:
+            know(g, d, 1)
+   if op == 15677 and want == 1:
+      if get(g, left, 0) == 23 and get(g, right, 7) == 5:
+         d = get(g, left, 3)
+         if get(g, d, 7) == 7:
+            know(g, d, 1)
+      if get(g, right, 0) == 23 and get(g, left, 7) == 5:
+         d = get(g, right, 3)
+         if get(g, d, 7) == 7:
+            know(g, d, 1)
+   return 0
+
 fun numeric(t):
    if t == 2 or t == 3:
       return 1
@@ -361,6 +500,8 @@ fun numeric(t):
 
 fun printable(t):
    if t >= 2 and t <= 5:
+      return 1
+   if t == 7 or t == 8:
       return 1
    return 0
 
@@ -407,6 +548,13 @@ fun check_fun(g, f):
    store64(save + 32, load64(g + 136))
    store64(save + 40, load64(g + 152))
    store64(save + 48, load64(g + 160))
+   store64(save + 56, load64(g + 528))
+   store64(save + 64, load64(g + 560))
+   store64(save + 72, load64(g + 544))
+   store64(save + 80, load64(g + 552))
+   store64(g + 560, load64(g + 544))
+   store64(g + 528, 0)
+   store64(g + 552, 0)
    store64(g + 112, load64(g + 104))
    store64(g + 120, load64(g + 104))
    store64(g + 128, f)
@@ -417,6 +565,8 @@ fun check_fun(g, f):
    cyc p != 0:
       put(g, p, 7, get(g, p, 4))
       declare(g, p, get(g, p, 2))
+      if get(g, p, 4) == 7:
+         track(g, p)
       p = get(g, p, 6)
    declared = get(g, f, 4)
    body = get(g, f, 5)
@@ -424,7 +574,7 @@ fun check_fun(g, f):
       if declared == 0:
          put(g, f, 4, 100)
          t = ty(g, body, 0, 1)
-         if t == 6:
+         if t == 6 or t == 8:
             die(g, f, "write the result type of ", str(g, get(g, f, 2)))
          put(g, f, 4, t)
       else:
@@ -438,6 +588,10 @@ fun check_fun(g, f):
    store64(g + 112, load64(save + 8))
    store64(g + 120, load64(save + 16))
    store64(g + 128, load64(save + 24))
+   store64(g + 528, load64(save + 56))
+   store64(g + 560, load64(save + 64))
+   store64(g + 544, load64(save + 72))
+   store64(g + 552, load64(save + 80))
    store64(g + 136, load64(save + 32))
    store64(g + 152, load64(save + 40))
    store64(g + 160, load64(save + 48))
@@ -482,7 +636,9 @@ fun last_value(g, s, want, used):
    return t
 
 fun check_test(g, n):
+   inside(g, 1)
    need(g, n, ty(g, n, 0, 1), 4)
+   inside(g, 0 - 1)
    return 0
 
 fun loop_body(g, body):
@@ -499,12 +655,15 @@ fun check_decl(g, n):
    if declared != 0:
       t = ty(g, v, declared, 1)
       need(g, v, t, declared)
+      t = declared
    else:
       t = ty(g, v, 0, 1)
       if t == 1 or t == 6:
          die(g, n, "a value of this kind cannot be stored: ", tname(t))
    put(g, n, 7, t)
    declare(g, n, get(g, n, 2))
+   if t == 7:
+      track(g, n)
    return 0
 
 fun variable_of(g, name_node):
@@ -524,12 +683,24 @@ fun check_assign(g, n):
    v = get(g, n, 4)
    put(g, n, 7, vt)
    if op == 0:
-      need(g, v, ty(g, v, vt, 1), vt)
+      t = ty(g, v, vt, 1)
+      need(g, v, t, vt)
+      if vt == 7:
+         if load64(g + 552) != 0:
+            die(g, n, "a String? cannot be assigned inside a condition", "")
+         given = 0
+         if t == 5:
+            given = 1
+         know(g, d, given)
       return 0
    t = ty(g, v, 0, 1)
-   if vt == 5 and op == 43:
+   if (vt == 5 or vt == 7) and op == 43:
       if printable(t) == 0:
          die(g, v, "this cannot be added to a String", "")
+      if vt == 7:
+         if load64(g + 552) != 0:
+            die(g, n, "a String? cannot be assigned inside a condition", "")
+         know(g, d, 1)
       return 0
    if numeric(vt) == 0 or numeric(t) == 0:
       die(g, n, "this kind of value cannot be used with +=, -=, *=, /= or %=", "")
@@ -549,6 +720,8 @@ fun check_do(g, n):
    continued = load64(load64(g + 144) + d * 8)
    put(g, n, 4, continued)
    store64(g + 136, d - 1)
+   forget_vars(g)
+   store64(g + 528, 0)
    if continued == 1:
       store64(g + 152, save)
       store64(g + 160, load64(g + 104))
@@ -606,23 +779,36 @@ fun check_stmt(g, n):
          die(g, n, "only an Int or Long can be stepped", "")
       put(g, n, 7, get(g, d, 7))
    if k == 8:
-      check_test(g, get(g, n, 2))
+      forget_vars(g)
+      test = get(g, n, 2)
+      check_test(g, test)
+      after = flow_save(g)
+      assume(g, test, 1)
       body = get(g, n, 3)
       depth = loop_body(g, body)
       block_value(g, body, 0, 0)
       store64(g + 136, depth - 1)
+      flow_load(g, after)
    if k == 9:
+      forget_vars(g)
+      facts = flow_save(g)
       check_do(g, n)
+      flow_load(g, facts)
    if k == 10:
+      forget_vars(g)
+      facts = flow_save(g)
       check_for(g, n)
+      flow_load(g, facts)
    if k == 11 or k == 12:
       if load64(g + 136) == 0:
          die(g, n, "break and continue only work inside a loop", "")
       if k == 12:
          store64(load64(g + 144) + load64(g + 136) * 8, 1)
       put(g, n, 7, 6)
+      store64(g + 528, 1)
    if k == 13:
       check_return(g, n)
+      store64(g + 528, 1)
    if k == 29:
       e = get(g, n, 2)
       ek = get(g, e, 0)
@@ -646,7 +832,10 @@ fun join(g, n, a, b):
       return b
    if b == 6:
       return a
+   # String, String? and null meet in String?
    if a != b:
+      if (a == 5 or a == 7 or a == 8) and (b == 5 or b == 7 or b == 8):
+         return 7
       die_start(g, n)
       err("the branches give different types: ")
       err(tname(a))
@@ -657,19 +846,25 @@ fun join(g, n, a, b):
    return a
 
 fun check_if(g, n, want, used):
-   check_test(g, get(g, n, 2))
+   test = get(g, n, 2)
+   check_test(g, test)
    yes = get(g, n, 3)
    no = get(g, n, 4)
+   if used == 1 and no == 0:
+      die(g, n, "an if without else has no value", "")
+   before = flow_save(g)
+   assume(g, test, 1)
+   a = block_value(g, yes, want, used)
+   after = flow_save(g)
+   flow_load(g, before)
+   assume(g, test, 0)
+   b = 1
+   if no != 0:
+      b = block_value(g, no, want, used)
+   flow_join(g, after)
    if used == 0:
-      block_value(g, yes, 0, 0)
-      if no != 0:
-         block_value(g, no, 0, 0)
       put(g, n, 7, 1)
       return 1
-   if no == 0:
-      die(g, n, "an if without else has no value", "")
-   a = block_value(g, yes, want, 1)
-   b = block_value(g, no, want, 1)
    t = join(g, n, a, b)
    put(g, n, 7, t)
    return t
@@ -684,7 +879,9 @@ fun check_branch_test(g, test, st):
    if st == 0:
       check_test(g, test)
       return 0
+   inside(g, 1)
    need(g, test, ty(g, test, 0, 1), st)
+   inside(g, 0 - 1)
    return 0
 
 # the range after in, against a value of type t; x is the value's expression,
@@ -816,9 +1013,18 @@ fun check_when(g, n, want, used):
          die(g, subject, "when cannot switch on this", "")
    t = 6
    has_else = 0
+   # the subject, if it is a String? name that a null branch can clear
+   named = 0
+   if subject != 0 and get(g, subject, 0) == 23:
+      if get(g, get(g, subject, 3), 7) == 7:
+         named = get(g, subject, 3)
+   failed = flow_save(g)
+   out = 0
    b = get(g, n, 3)
    cyc b != 0:
+      flow_load(g, failed)
       test = get(g, b, 2)
+      first = test
       if test == 0:
          has_else = 1
          if get(g, b, 6) != 0:
@@ -826,15 +1032,41 @@ fun check_when(g, n, want, used):
       else:
          if st == 0 and get(g, test, 6) != 0:
             die(g, b, "without a subject, join conditions with || instead of a comma", "")
+         null_test = 0
          cyc test != 0:
             check_branch_test(g, test, st)
+            if st != 0 and get(g, test, 0) == 32:
+               null_test = 1
             test = get(g, test, 6)
+         # what holds for the branches after this one
+         flow_load(g, failed)
+         if st == 0:
+            assume(g, first, 0)
+         if null_test == 1 and named != 0:
+            know(g, named, 1)
+         next_failed = flow_save(g)
+         flow_load(g, failed)
+         if st == 0:
+            assume(g, first, 1)
+         failed = next_failed
       body = get(g, b, 3)
       if used == 1:
          t = join(g, b, t, block_value(g, body, want, 1))
       else:
          block_value(g, body, 0, 0)
+      if out == 0:
+         out = flow_save(g)
+      else:
+         flow_join(g, out)
+         out = flow_save(g)
       b = get(g, b, 6)
+   # without else, control can also pass every branch by
+   if has_else == 0:
+      flow_load(g, failed)
+      if out != 0:
+         flow_join(g, out)
+   else:
+      flow_load(g, out)
    if used == 0:
       t = 1
    else:
@@ -848,7 +1080,10 @@ fun check_name(g, n):
    if d == 0:
       die(g, n, "unknown name: ", str(g, get(g, n, 2)))
    put(g, n, 3, d)
-   return get(g, d, 7)
+   t = get(g, d, 7)
+   if t == 7 and load8(load64(g + 520) + d) == 1:
+      t = 5
+   return t
 
 fun check_unary(g, n, want):
    op = get(g, n, 2)
@@ -874,8 +1109,17 @@ fun check_binary(g, n):
    left = get(g, n, 3)
    right = get(g, n, 4)
    if op == 31868 or op == 9766:
+      inside(g, 1)
       need(g, left, ty(g, left, 0, 1), 4)
+      # the right side runs only when the left was true (&&) or false (||)
+      before = flow_save(g)
+      truth = 0
+      if op == 9766:
+         truth = 1
+      assume(g, left, truth)
       need(g, right, ty(g, right, 0, 1), 4)
+      flow_join(g, before)
+      inside(g, 0 - 1)
       return 4
    a = ty(g, left, 0, 1)
    if op >= 1073741828:
@@ -894,8 +1138,13 @@ fun check_binary(g, n):
       need(g, right, b, 2)
       return a
    if op == 15677 or op == 15649:
-      if a != b or printable(a) == 0:
-         die(g, n, "== and != need two values of the same type", "")
+      str_eq = 0
+      if a == 5 or a == 7 or a == 8:
+         if b == 5 or b == 7 or b == 8:
+            str_eq = 1
+      if str_eq == 0:
+         if a != b or printable(a) == 0:
+            die(g, n, "== and != need two values of the same type", "")
       return 4
    if op == 60 or op == 62 or op == 15676 or op == 15678:
       if a == 5 and b == 5:
@@ -903,7 +1152,7 @@ fun check_binary(g, n):
       if numeric(a) == 0 or numeric(b) == 0:
          die(g, n, "these two cannot be compared", "")
       return 4
-   if op == 43 and a == 5:
+   if op == 43 and (a == 5 or a == 7):
       if printable(b) == 0:
          die(g, right, "this cannot be added to a String", "")
       return 5
@@ -1243,6 +1492,20 @@ fun ty(g, n, want, used):
          die(g, n, "this property is not supported yet: ", str(g, get(g, n, 2)))
       need(g, n, ty(g, get(g, n, 3), 0, 1), 5)
       t = 2
+   if k == 32:
+      t = 8
+   if k == 33:
+      lt = ty(g, get(g, n, 2), 0, 1)
+      if lt != 5 and lt != 7 and lt != 8:
+         die(g, n, "?: needs a String or String? left operand", "")
+      before = flow_save(g)
+      rt = ty(g, get(g, n, 3), 0, 1)
+      flow_join(g, before)
+      if rt != 5 and rt != 7 and rt != 8:
+         die(g, n, "?: right operand must be String or String?", "")
+      t = 7
+      if rt == 5:
+         t = 5
    if k == 31:
       v = ty(g, get(g, n, 2), 0, 1)
       if numeric(v) == 0:
@@ -1288,7 +1551,7 @@ fun vsize(vt):
 fun vt_of(g, t):
    if t == 3:
       return 4
-   if t == 5:
+   if t == 5 or t == 7 or t == 8:
       return 1000 + cp_class(g, "java/lang/String")
    return 1
 
@@ -1362,7 +1625,7 @@ fun load_slot(g, s, t):
    op = 21
    if t == 3:
       op = 22
-   if t == 5:
+   if t == 5 or t == 7 or t == 8:
       op = 25
    emit1(g, op, s)
    push(g, vt_of(g, t))
@@ -1372,7 +1635,7 @@ fun store_slot(g, s, t):
    op = 54
    if t == 3:
       op = 55
-   if t == 5:
+   if t == 5 or t == 7 or t == 8:
       op = 58
    emit1(g, op, s)
    pop(g, 1)
@@ -1539,7 +1802,7 @@ fun jump_zero(g, cc, lab):
 # compare the two values on the stack, both of type t, and jump
 # cc: 0 ==, 1 !=, 2 <, 3 >=, 4 >, 5 <=
 fun jump_compare(g, t, cc, lab):
-   if t == 5:
+   if t == 5 or t == 7 or t == 8:
       if cc <= 1:
          call_method(g, 184, "java/util/Objects", "equals", "(Ljava/lang/Object;Ljava/lang/Object;)Z")
          pop(g, 2)
@@ -1988,6 +2251,20 @@ fun gen(g, n):
       call_method(g, 182, "java/lang/String", "length", "()I")
       pop(g, 1)
       push(g, 1)
+   if k == 32:
+      emit(g, 1)
+      push_object(g, "java/lang/String")
+   if k == 33:
+      lab_ok = new_label(g, 5)
+      gen(g, get(g, n, 2))
+      emit(g, 89)
+      push_object(g, "java/lang/String")
+      pop(g, 1)
+      jump(g, 199, lab_ok)
+      emit(g, 87)
+      pop(g, 1)
+      gen(g, get(g, n, 3))
+      place(g, lab_ok)
    if k == 31:
       gen_bool(g, n)
    if k == 7:
@@ -1998,7 +2275,7 @@ fun gen(g, n):
 
 # throw away a value of type t
 fun drop(g, t):
-   if t == 2 or t == 4 or t == 5:
+   if t == 2 or t == 4 or t == 5 or t == 7 or t == 8:
       emit(g, 87)
       pop(g, 1)
    if t == 3:
@@ -2016,7 +2293,7 @@ fun gen_assign(g, n):
    if op == 0:
       gen_as(g, v, t)
    else:
-      if t == 5:
+      if t == 5 or t == 7:
          to_string_builder(g)
          load_slot(g, s, t)
          append(g, 5)
@@ -2173,7 +2450,7 @@ fun emit_return(g, r):
       code = 177
    if r == 3:
       code = 173
-   if r == 5:
+   if r == 5 or r == 7 or r == 8:
       code = 176
    emit(g, code)
    if r != 1:
@@ -2469,6 +2746,8 @@ fun kotlin_name(t):
 # Type { class_name = 6 }
 fun meta_type(g, b, tag, t, scratch):
    breset(scratch)
+   if t == 7:
+      field_int(scratch, 24, 1)
    field_int(scratch, 48, meta_string(g, kotlin_name(t)))
    field_buf(b, tag, scratch)
    return 0
@@ -2794,6 +3073,8 @@ fun setup(g):
    store64(g + 96, alloc(65536))
    store64(g + 144, alloc(4096))
    store64(g + 168, alloc(load64(g + 8) + 4096))
+   store64(g + 520, alloc(load64(g + 8) + 4096))
+   store64(g + 536, alloc((load64(g + 8) + 4096) * 8))
    store64(g + 200, buf_new(1000000))
    store64(g + 240, alloc(8192))
    store64(g + 248, alloc(4096))
@@ -2953,7 +3234,9 @@ fun types_round(g):
             code = (st >> 8) & 255
             if (st & 127) != 0:
                halt("the type checker crashed on ", name)
-            if code >= 11 and code <= 15:
+            if code == 18:
+               die(g, fn, "write the result type of ", name)
+            if code >= 11 and code <= 17:
                out = buf_new(65536)
                text(out, "R ")
                number(out, load64(g + 472))
