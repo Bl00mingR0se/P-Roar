@@ -1891,10 +1891,11 @@ fun expand_plugins(st, name):
    if has_kapt == 1:
       emit(st, "dep kotlinKaptWorkerDependencies maven org.jetbrains.kotlin:kotlin-annotation-processing-gradle:2.2.10")
       emit(st, "dep kotlinKaptWorkerDependencies maven org.jetbrains.kotlin:kotlin-stdlib:2.2.10")
-   kver = find_kotlin_ver(st)
+   if has_kotlin == 1:
+      emit(st, "dep kotlinBuildToolsApiClasspath maven org.jetbrains.kotlin:kotlin-build-tools-impl:-")
+      kver = find_kotlin_ver(st)
       emit(st, cat2(st, "dep api maven org.jetbrains.kotlin:kotlin-stdlib:", kver))
-      if has_kapt == 1:
-         emit(st, "dep kapt maven androidx.databinding:databinding-compiler:9.4.1")
+   kver = find_kotlin_ver(st)
       emit(st, cat2(st, "dep api maven org.jetbrains.kotlin:kotlin-stdlib:", kver))
    if (has_ksp == 1) | (has_kapt == 1) | (has_parcelize == 1) | (has_compose == 1) | (has_serialization == 1) | (has_hilt == 1):
       btypes = load64(st + 192)
