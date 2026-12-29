@@ -1938,6 +1938,8 @@ fun read_module(st, k):
    dir = list_at(load64(st + 104), k)
    store64(st + 128, name)
    store64(st + 80, list_new(st))
+   store64(st + 192, list_new(st))
+   store64(st + 200, list_new(st))
    emit(st, cat2(st, "module ", name))
    emit(st, cat2(st, "dir ", dir))
    script = script_in(st, cat3(st, load64(st + 48), "/", dir), "build")
