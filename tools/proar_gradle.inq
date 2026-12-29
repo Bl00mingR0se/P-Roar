@@ -1836,7 +1836,7 @@ fun expand_plugins(st, name):
       emit(st, cat2(st, "dep debugAndroidTestRuntimeClasspath project ", name))
       emit(st, cat2(st, "dep debugUnitTestCompileClasspath project ", name))
       emit(st, cat2(st, "dep debugUnitTestRuntimeClasspath project ", name))
-return 0
+   return 0
 
 fun read_module(st, k):
    name = list_at(load64(st + 96), k)
