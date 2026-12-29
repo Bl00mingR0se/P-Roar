@@ -1841,11 +1841,10 @@ fun expand_plugins(st, name):
       emit(st, "dep api maven androidx.databinding:databinding-common:9.4.1")
       emit(st, "dep api maven androidx.databinding:databinding-ktx:9.4.1")
       emit(st, "dep api maven androidx.databinding:databinding-runtime:9.4.1")
-      emit(st, "dep annotationProcessor maven androidx.databinding:databinding-compiler:9.4.1")
+   if is_app == 0:
       emit(st, "dep androidTestAnnotationProcessor maven androidx.databinding:databinding-compiler:9.4.1")
-      emit(st, "dep testAnnotationProcessor maven androidx.databinding:databinding-compiler:9.4.1")
-      if has_kapt == 1:
-         emit(st, "dep kapt maven androidx.databinding:databinding-compiler:9.4.1")
+   if has_kapt == 1:
+      emit(st, "dep kapt maven androidx.databinding:databinding-compiler:9.4.1")
    if has_viewbinding == 1:
       emit(st, "dep api maven androidx.databinding:viewbinding:9.4.1")
 
@@ -1879,9 +1878,11 @@ fun expand_plugins(st, name):
    # Inherit api/implementation into test compile classpaths
    if is_android == 1:
       if has_parcelize == 1:
-         emit(st, "dep debugUnitTestRuntimeClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:2.2.10")
-         emit(st, "dep debugAndroidTestRuntimeClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:2.2.10")
+      emit(st, "dep debugUnitTestRuntimeClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:2.2.10")
+      emit(st, "dep debugAndroidTestRuntimeClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:2.2.10")
       emit(st, cat2(st, "dep debugAndroidTestCompileClasspath project ", name))
+      emit(st, "dep debugUnitTestCompileClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:2.2.10")
+      emit(st, "dep debugAndroidTestCompileClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:2.2.10")
       emit(st, cat2(st, "dep debugUnitTestCompileClasspath project ", name))
       emit(st, cat2(st, "dep debugUnitTestRuntimeClasspath project ", name))
       if is_app == 0:
