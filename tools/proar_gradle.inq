@@ -1830,12 +1830,33 @@ fun expand_plugins(st, name):
       emit(st, "dep kotlinKaptWorkerDependencies maven org.jetbrains.kotlin:kotlin-annotation-processing-gradle:2.2.10")
       emit(st, "dep kotlinKaptWorkerDependencies maven org.jetbrains.kotlin:kotlin-stdlib:2.2.10")
 
-   # Self-project edges for test classpaths
+   # Inherit api/implementation into test compile classpaths
    if is_android == 1:
+      if has_parcelize == 1:
+         emit(st, "dep debugUnitTestRuntimeClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:2.2.10")
+         emit(st, "dep debugAndroidTestRuntimeClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:2.2.10")
       emit(st, cat2(st, "dep debugAndroidTestCompileClasspath project ", name))
-      emit(st, cat2(st, "dep debugAndroidTestRuntimeClasspath project ", name))
       emit(st, cat2(st, "dep debugUnitTestCompileClasspath project ", name))
       emit(st, cat2(st, "dep debugUnitTestRuntimeClasspath project ", name))
+      if is_app == 0:
+         emit(st, cat2(st, "dep debugAndroidTestRuntimeClasspath project ", name))
+      n2 = load64(lines)
+      j = 0
+      cyc j < n2:
+         ln = list_at(lines, j)
+         tail = 0
+         if starts(ln, "dep api "):
+            tail = ln + 8
+         if starts(ln, "dep implementation "):
+            tail = ln + 19
+         if starts(ln, "dep debugApi "):
+            tail = ln + 13
+         if starts(ln, "dep debugImplementation "):
+            tail = ln + 24
+         if tail != 0:
+            emit(st, cat2(st, "dep debugUnitTestCompileClasspath ", tail))
+            emit(st, cat2(st, "dep debugAndroidTestCompileClasspath ", tail))
+         j = j + 1
    return 0
 
 fun read_module(st, k):
