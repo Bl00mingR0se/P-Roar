@@ -61,19 +61,19 @@ fun profile_is_valid(p: HardwareProfile) -> int:
 # 1=Linux, 2=Android, 3=Mac, 4=Windows, 0=Unknown, anything else=Unsupported
 fun report_platform(p: HardwareProfile) -> int:
    if p.platform == 1:
-      syscall(64, 1, "PLATFORM: Linux\n", 16)
+      say("PLATFORM: Linux")
       return 1
    if p.platform == 2:
-      syscall(64, 1, "PLATFORM: Android\n", 18)
+      say("PLATFORM: Android")
       return 2
    if p.platform == 3:
-      syscall(64, 1, "PLATFORM: Mac\n", 14)
+      say("PLATFORM: Mac")
       return 3
    if p.platform == 4:
-      syscall(64, 1, "PLATFORM: Windows\n", 18)
+      say("PLATFORM: Windows")
       return 4
    if p.platform == 0:
-      syscall(64, 1, "PLATFORM: Unknown\n", 18)
+      say("PLATFORM: Unknown")
       return 0
-   syscall(64, 1, "PLATFORM: Unsupported\n", 22)
+   say("PLATFORM: Unsupported")
    return -1
