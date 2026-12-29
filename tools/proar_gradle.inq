@@ -1886,8 +1886,8 @@ fun expand_plugins(st, name):
       emit(st, cat2(st, "dep debugAndroidTestCompileClasspath project ", name))
       emit(st, cat2(st, "dep debugUnitTestCompileClasspath project ", name))
       emit(st, cat2(st, "dep debugUnitTestRuntimeClasspath project ", name))
-   if is_app == 0:
-      emit(st, cat2(st, "dep debugAndroidTestRuntimeClasspath project ", name))
+      if is_app == 0:
+         emit(st, cat2(st, "dep debugAndroidTestRuntimeClasspath project ", name))
       n2 = load64(lines)
       j = 0
       cyc j < n2:
