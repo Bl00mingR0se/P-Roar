@@ -10,7 +10,7 @@
 #   proar_gradle read DIR -o OUTDIR [-P name=value ...]
 #
 # read writes OUTDIR/project.pgm (the modules in build order) and one
-# OUTDIR/<module>.pgm a module:
+# OUTDIR/&lt;module&gt;.pgm a module:
 #   module :a:b          dir a/b
 #   plugin ID            namespace NAME            applicationId NAME
 #   feature NAME         source SET KIND FOLDER    manifest SET FILE
@@ -1517,7 +1517,7 @@ fun statement_in(st, s, context):
    android_setting(st, s, context)
    if load64(s + 48) != 0:
       name = block_name(st, s)
-      # extensions.configure<ApplicationExtension> { } is the android block
+      # extensions.configure&lt;ApplicationExtension&gt; { } is the android block
       if (same(name, "extensions") != 0) & (word_at(st, a + 2, "configure") != 0):
          if ends(head_text(st, s), "Extension>") != 0:
             name = "android"
@@ -1817,9 +1817,10 @@ fun find_kotlin_ver(st):
    # Fallback: pull version from any kotlin-stdlib entry in the catalog
    i = 0
    cyc i < load64(cat):
-      val = list_at(cat, i + 1)
-      if starts(val, "org.jetbrains.kotlin:kotlin-stdlib:") != 0:
-         return val + 35
+      if starts(list_at(cat, i), "bundles.") == 0:
+         val = list_at(cat, i + 1)
+         if starts(val, "org.jetbrains.kotlin:kotlin-stdlib:") != 0:
+            return val + 35
       i = i + 2
    return "-"
 
@@ -1893,8 +1894,6 @@ fun expand_plugins(st, name):
       emit(st, "dep kotlinKaptWorkerDependencies maven org.jetbrains.kotlin:kotlin-stdlib:2.2.10")
    if has_kotlin == 1:
       emit(st, "dep kotlinBuildToolsApiClasspath maven org.jetbrains.kotlin:kotlin-build-tools-impl:-")
-      kver = find_kotlin_ver(st)
-      emit(st, cat2(st, "dep api maven org.jetbrains.kotlin:kotlin-stdlib:", kver))
    if (has_ksp == 1) | (has_kapt == 1) | (has_parcelize == 1) | (has_compose == 1) | (has_serialization == 1) | (has_hilt == 1):
       btypes = load64(st + 192)
       flavors = load64(st + 200)
