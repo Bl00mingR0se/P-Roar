@@ -12,7 +12,7 @@ permissions:
 
 env:
   # SHA-256 of the SHA256SUMS.txt published with Inquisition v2.0.0-preview
-  INQ_SUMS: 006fdc0f7c1c520ff354270392df5ba49db51406dfa5eb01535e1e7643f579ab
+  INQ_SUMS: ae5bbdc07db70259284a99d8879e824a59a5c94743555a18b41f72dc1a91ea2a
 
 jobs:
   build-arm64:
