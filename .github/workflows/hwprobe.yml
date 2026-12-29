@@ -45,7 +45,7 @@ jobs:
           path: /tmp/out/
   hwprobe-android-emulator:
     needs: hwprobe-linux-arm64
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 20
     steps:
       - uses: actions/download-artifact@v4
@@ -60,12 +60,12 @@ jobs:
             adb shell "chmod +x /data/local/tmp/live_android && /data/local/tmp/live_android"
   hwprobe-macos-arm64:
     needs: hwprobe-linux-arm64
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@v4
         with: { name: hwprobe-bins, path: out }
-      - run: chmod +x out/live_mac && ./out/live_mac
+      - run: chmod +x out/live_mac && codesign -s - --force out/live_mac && ./out/live_mac
   hwprobe-windows-x86_64:
     needs: hwprobe-linux-arm64
     runs-on: windows-latest
