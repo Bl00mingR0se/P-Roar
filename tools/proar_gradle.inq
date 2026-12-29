@@ -1626,6 +1626,10 @@ fun android_setting(st, s, context):
       feature_setting(st, s, context)
    if (starts(context, "android/sourceSets/") != 0) & (load64(s + 48) == 0):
       source_setting(st, s, context)
+   if (load64(s + 48) != 0) & (ends(context, "android/buildTypes") != 0):
+      list_add_once(st, load64(st + 192), block_name(st, s))
+   if (load64(s + 48) != 0) & (ends(context, "android/productFlavors") != 0):
+      list_add_once(st, load64(st + 200), block_name(st, s))
    return 0
 
 fun feature_setting(st, s, context):
@@ -1768,6 +1772,12 @@ fun file_name(st, module):
    q = dup_n(st, module + 1, n - 1)
    i = 0
    cyc i < n - 1:
+fun cap(st, s):
+   q = dup_n(st, s, slen(s))
+   c = load8(q)
+   if (c >= 97) & (c <= 122):
+      store8(q, c - 32)
+   return q
       if (load8(q + i) == 58) | (load8(q + i) == 47):
          store8(q + i, 46)
       i = i + 1
@@ -1858,23 +1868,40 @@ fun expand_plugins(st, name):
       emit(st, "dep kotlinKaptWorkerDependencies maven org.jetbrains.kotlin:kotlin-stdlib:2.2.10")
    if has_kotlin == 1:
       emit(st, "dep kotlinBuildToolsApiClasspath maven org.jetbrains.kotlin:kotlin-build-tools-impl:-")
+      kver = map_get(load64(st + 72), "versions.kotlin")
+      if kver == 0:
+         kver = "-"
+      emit(st, cat2(st, "dep api maven org.jetbrains.kotlin:kotlin-stdlib:",
 
    if (has_ksp == 1) | (has_kapt == 1) | (has_parcelize == 1) | (has_compose == 1) | (has_serialization == 1) | (has_hilt == 1):
-      emit_variant_plugins(st, "Debug", has_ksp, has_kapt, has_parcelize, has_compose, has_serialization, has_hilt)
+      btypes = load64(st + 192)
+      flavors = load64(st + 200)
+      list_add_once(st, btypes, "debug")
+      list_add_once(st, btypes, "release")
+      variants = list_new(st)
+      if load64(flavors) == 0:
+         vi = 0
+         cyc vi < load64(btypes):
+            list_add_once(st, variants, list_at(btypes, vi))
+            vi = vi + 1
+      else:
+         fi = 0
+         cyc fi < load64(flavors):
+            bi = 0
+            cyc bi < load64(btypes):
+               list_add_once(st, variants, cat2(st, list_at(flavors, fi), cap(st, list_at(btypes, bi))))
+               bi = bi + 1
+            fi = fi + 1
       emit_variant_plugins(st, "DebugAndroidTest", has_ksp, has_kapt, has_parcelize, has_compose, has_serialization, has_hilt)
       emit_variant_plugins(st, "DebugUnitTest", has_ksp, has_kapt, has_parcelize, has_compose, has_serialization, has_hilt)
-      emit_variant_plugins(st, "Dev", has_ksp, has_kapt, has_parcelize, has_compose, has_serialization, has_hilt)
-      emit_variant_plugins(st, "Release", has_ksp, has_kapt, has_parcelize, has_compose, has_serialization, has_hilt)
-      emit_variant_plugins(st, "VlcBundle", has_ksp, has_kapt, has_parcelize, has_compose, has_serialization, has_hilt)
-      if has_parcelize == 1:
-         emit(st, "dep debugCompileClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:2.2.10")
-         emit(st, "dep debugRuntimeClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:2.2.10")
-         emit(st, "dep devCompileClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:2.2.10")
-         emit(st, "dep devRuntimeClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:2.2.10")
-         emit(st, "dep releaseCompileClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:2.2.10")
-         emit(st, "dep releaseRuntimeClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:2.2.10")
-         emit(st, "dep vlcBundleCompileClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:2.2.10")
-         emit(st, "dep vlcBundleRuntimeClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:2.2.10")
+      vi = 0
+      cyc vi < load64(variants):
+         vn = list_at(variants, vi)
+         emit_variant_plugins(st, cap(st, vn), has_ksp, has_kapt, has_parcelize, has_compose, has_serialization, has_hilt)
+         if has_parcelize == 1:
+            emit(st, cat3(st, "dep ", vn, "CompileClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:2.2.10"))
+            emit(st, cat3(st, "dep ", vn, "RuntimeClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:2.2.10"))
+         vi = vi + 1
 
    # Inherit api/implementation into test compile classpaths
    if is_android == 1:
