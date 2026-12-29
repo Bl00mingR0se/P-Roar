@@ -1798,6 +1798,31 @@ fun emit_variant_plugins(st, v, has_ksp, has_kapt, has_parcelize, has_compose, h
       emit(st, cat3(st, "dep hiltAnnotationProcessor", v, " maven com.google.dagger:hilt-compiler:2.55"))
    return 0
 
+fun find_kotlin_ver(st):
+   cat = load64(st + 72)
+   v = map_get(cat, "versions.kotlin")
+   if v == 0:
+      v = map_get(cat, "versions.kotlinVersion")
+   if v == 0:
+      v = map_get(cat, "versions.kotlin.version")
+   if v != 0:
+      return v
+   # Check root ext/extra vars (e.g. kotlin_version / kotlinVersion)
+   names = load64(st + 64)
+   nv = map_get(names, "kotlin_version")
+   if nv == 0:
+      nv = map_get(names, "kotlinVersion")
+   if (nv != 0) & (load64(nv) == 1):
+      return load64(nv + 8)
+   # Fallback: pull version from any kotlin-stdlib entry in the catalog
+   i = 0
+   cyc i < load64(cat):
+      val = list_at(cat, i + 1)
+      if starts(val, "org.jetbrains.kotlin:kotlin-stdlib:") != 0:
+         return val + 35
+      i = i + 2
+   return "-"
+
 fun expand_plugins(st, name):
    lines = load64(st + 80)
    n = load64(lines)
@@ -1866,11 +1891,10 @@ fun expand_plugins(st, name):
    if has_kapt == 1:
       emit(st, "dep kotlinKaptWorkerDependencies maven org.jetbrains.kotlin:kotlin-annotation-processing-gradle:2.2.10")
       emit(st, "dep kotlinKaptWorkerDependencies maven org.jetbrains.kotlin:kotlin-stdlib:2.2.10")
-   if has_kotlin == 1:
-      emit(st, "dep kotlinBuildToolsApiClasspath maven org.jetbrains.kotlin:kotlin-build-tools-impl:-")
-      kver = map_get(load64(st + 72), "versions.kotlin")
-      if kver == 0:
-         kver = "-"
+   kver = find_kotlin_ver(st)
+      emit(st, cat2(st, "dep api maven org.jetbrains.kotlin:kotlin-stdlib:", kver))
+      if has_kapt == 1:
+         emit(st, "dep kapt maven androidx.databinding:databinding-compiler:9.4.1")
       emit(st, cat2(st, "dep api maven org.jetbrains.kotlin:kotlin-stdlib:", kver))
    if (has_ksp == 1) | (has_kapt == 1) | (has_parcelize == 1) | (has_compose == 1) | (has_serialization == 1) | (has_hilt == 1):
       btypes = load64(st + 192)
