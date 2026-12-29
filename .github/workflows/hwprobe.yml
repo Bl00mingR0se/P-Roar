@@ -39,7 +39,7 @@ jobs:
           mk macos probe_macos_arm64 "--emit-mac" out.macho live_mac
           mk windows probe_windows_x86_64 "--emit-win64" out.exe live_windows.exe
           cat $W/common/hwprofile.inq $W/common/hwclassify.inq > in.inq
-          printf '\nfun main:\n   p: HardwareProfile = arena_new(sizeof(HardwareProfile))\n   report_platform(p)\n   return 0\nreturn main()\n' >> in.inq
+          printf '\nfun main:\n   p: HardwareProfile = arena_new(sizeof(HardwareProfile))\n   p.platform = -1\n   report_platform(p)\n   return 0\nreturn main()\n' >> in.inq
           rm -f tok.tmp ir.tmp out.exe
           ./inq_driver --emit-win64 && cp out.exe /tmp/out/win32_guard.exe
       - uses: actions/upload-artifact@v4
@@ -86,4 +86,4 @@ jobs:
       - uses: actions/download-artifact@v4
         with: { name: hwprobe-bins, path: out }
       - shell: bash
-        run: ./out/win32_guard.exe | tee g.txt && grep -qE "Unsupported|Unknown" g.txt
+        run: ./out/win32_guard.exe | tee g.txt && grep -q "PLATFORM: Unsupported" g.txt
