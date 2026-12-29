@@ -1878,13 +1878,13 @@ fun expand_plugins(st, name):
    # Inherit api/implementation into test compile classpaths
    if is_android == 1:
       if has_parcelize == 1:
-      emit(st, "dep debugUnitTestRuntimeClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:2.2.10")
-      emit(st, "dep debugAndroidTestRuntimeClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:2.2.10")
-      emit(st, cat2(st, "dep debugAndroidTestCompileClasspath project ", name))
-      emit(st, "dep debugUnitTestCompileClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:2.2.10")
-      emit(st, "dep debugAndroidTestCompileClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:2.2.10")
-      emit(st, cat2(st, "dep debugUnitTestCompileClasspath project ", name))
-      emit(st, cat2(st, "dep debugUnitTestRuntimeClasspath project ", name))
+         emit(st, "dep debugUnitTestRuntimeClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:2.2.10")
+         emit(st, "dep debugAndroidTestRuntimeClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:2.2.10")
+         emit(st, cat2(st, "dep debugAndroidTestCompileClasspath project ", name))
+         emit(st, "dep debugUnitTestCompileClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:2.2.10")
+         emit(st, "dep debugAndroidTestCompileClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:2.2.10")
+         emit(st, cat2(st, "dep debugUnitTestCompileClasspath project ", name))
+         emit(st, cat2(st, "dep debugUnitTestRuntimeClasspath project ", name))
       if is_app == 0:
          emit(st, cat2(st, "dep debugAndroidTestRuntimeClasspath project ", name))
       n2 = load64(lines)
