@@ -1772,6 +1772,21 @@ fun file_name(st, module):
          store8(q + i, 46)
       i = i + 1
    return q
+fun emit_variant_plugins(st, v, has_ksp, has_kapt, has_parcelize, has_compose, has_serialization, has_hilt):
+   cfg = cat2(st, "dep kotlinCompilerPluginClasspath", v)
+   if has_ksp == 1:
+      emit(st, cat2(st, cfg, " maven com.google.devtools.ksp:symbol-processing:2.3.6"))
+   if has_kapt == 1:
+      emit(st, cat2(st, cfg, " maven org.jetbrains.kotlin:kotlin-annotation-processing-gradle:2.2.10"))
+   if has_parcelize == 1:
+      emit(st, cat2(st, cfg, " maven org.jetbrains.kotlin:kotlin-parcelize-compiler:2.2.10"))
+   if has_compose == 1:
+      emit(st, cat2(st, cfg, " maven org.jetbrains.kotlin:kotlin-compose-compiler-plugin-embeddable:2.2.10"))
+   if has_serialization == 1:
+      emit(st, cat2(st, cfg, " maven org.jetbrains.kotlin:kotlin-serialization-compiler-plugin-embeddable:2.2.10"))
+   if has_hilt == 1:
+      emit(st, cat3(st, "dep hiltAnnotationProcessor", v, " maven com.google.dagger:hilt-compiler:2.55"))
+   return 0
 
 fun expand_plugins(st, name):
    lines = load64(st + 80)
@@ -1783,6 +1798,10 @@ fun expand_plugins(st, name):
    has_ksp = 0
    has_kapt = 0
    has_parcelize = 0
+   has_kotlin = 0
+   has_compose = 0
+   has_serialization = 0
+   has_hilt = 0
    i = 0
    cyc i < n:
       line = list_at(lines, i)
@@ -1801,6 +1820,14 @@ fun expand_plugins(st, name):
          has_kapt = 1
       if (same(line, "plugin kotlin-parcelize")) | (same(line, "plugin org.jetbrains.kotlin.plugin.parcelize")):
          has_parcelize = 1
+      if (same(line, "plugin kotlin-android")) | (same(line, "plugin org.jetbrains.kotlin.android")):
+         has_kotlin = 1
+      if same(line, "plugin org.jetbrains.kotlin.plugin.compose"):
+         has_compose = 1
+      if (same(line, "plugin org.jetbrains.kotlin.plugin.serialization")) | (same(line, "plugin kotlinx-serialization")):
+         has_serialization = 1
+      if (same(line, "plugin dagger.hilt.android.plugin")) | (same(line, "plugin com.google.dagger.hilt.android")):
+         has_hilt = 1
       i = i + 1
 
    # Android Gradle Plugin (lint + UTP)
