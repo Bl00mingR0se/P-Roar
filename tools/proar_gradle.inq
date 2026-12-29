@@ -1773,6 +1773,67 @@ fun file_name(st, module):
       i = i + 1
    return q
 
+fun expand_plugins(st, name):
+   lines = load64(st + 80)
+   n = load64(lines)
+   is_android = 0
+   has_databinding = 0
+   has_viewbinding = 0
+   has_ksp = 0
+   has_kapt = 0
+   has_parcelize = 0
+   i = 0
+   cyc i < n:
+      line = list_at(lines, i)
+      if same(line, "plugin com.android.application") | same(line, "plugin com.android.library"):
+         is_android = 1
+      if same(line, "feature dataBinding"):
+         has_databinding = 1
+      if same(line, "feature viewBinding"):
+         has_viewbinding = 1
+      if starts(line, "plugin com.google.devtools.ksp"):
+         has_ksp = 1
+      if same(line, "plugin kotlin-kapt") | same(line, "plugin org.jetbrains.kotlin.kapt"):
+         has_kapt = 1
+      if same(line, "plugin kotlin-parcelize") | same(line, "plugin org.jetbrains.kotlin.plugin.parcelize"):
+         has_parcelize = 1
+      i = i + 1
+
+   # Android Gradle Plugin (lint + UTP)
+   if is_android == 1:
+      emit(st, "dep androidLintTool maven com.android.tools.lint:lint-gradle:32.4.1")
+      emit(st, "dep unified-test-platform-gradle-work-action maven com.android.tools.utp:gradle-work-action:32.4.1")
+
+   # DataBinding / ViewBinding
+   if has_databinding == 1:
+      emit(st, "dep api maven androidx.databinding:databinding-adapters:9.4.1")
+      emit(st, "dep api maven androidx.databinding:databinding-common:9.4.1")
+      emit(st, "dep api maven androidx.databinding:databinding-ktx:9.4.1")
+      emit(st, "dep api maven androidx.databinding:databinding-runtime:9.4.1")
+      emit(st, "dep annotationProcessor maven androidx.databinding:databinding-compiler:9.4.1")
+      emit(st, "dep androidTestAnnotationProcessor maven androidx.databinding:databinding-compiler:9.4.1")
+      emit(st, "dep testAnnotationProcessor maven androidx.databinding:databinding-compiler:9.4.1")
+      if has_kapt == 1:
+         emit(st, "dep kapt maven androidx.databinding:databinding-compiler:9.4.1")
+   if has_viewbinding == 1:
+      emit(st, "dep api maven androidx.databinding:viewbinding:9.4.1")
+
+   # KSP / kapt plugin classpaths
+   if has_ksp == 1:
+      emit(st, "dep kspPluginClasspath maven com.google.devtools.ksp:symbol-processing-api:2.3.6")
+      emit(st, "dep kspPluginClasspathNonEmbeddable maven com.google.devtools.ksp:symbol-processing-api:2.3.6")
+   if has_kapt == 1:
+      emit(st, "dep kotlinKaptWorkerDependencies maven org.jetbrains.kotlin:kotlin-annotation-processing-gradle:2.2.10")
+      emit(st, "dep kotlinKaptWorkerDependencies maven org.jetbrains.kotlin:kotlin-stdlib:2.2.10")
+
+   # Self-project edges for test classpaths
+   if is_android == 1:
+      emit(st, cat2(st, "dep debugAndroidTestCompileClasspath project ", name))
+      emit(st, cat2(st, "dep debugAndroidTestRuntimeClasspath project ", name))
+      emit(st, cat2(st, "dep debugUnitTestCompileClasspath project ", name))
+      emit(st, cat2(st, "dep debugUnitTestRuntimeClasspath project ", name))
+return 0
+
 fun read_module(st, k):
    name = list_at(load64(st + 96), k)
    dir = list_at(load64(st + 104), k)
@@ -1793,6 +1854,9 @@ fun read_module(st, k):
       top = parse_file(st, script)
       walk(st, top, "")
    store64(names, keep)
+   expand_plugins(st, name)
+   out = cat3(st, load64(st + 112), "/", cat2(st, file_name(st, name), ".pgm"))
+   write_lines(st, out, load64(st + 80))
    out = cat3(st, load64(st + 112), "/", cat2(st, file_name(st, name), ".pgm"))
    write_lines(st, out, load64(st + 80))
    return script != 0
