@@ -1,6 +1,6 @@
 # Copyright 2026 Bl00mingR0se
 # SPDX-License-Identifier: Apache-2.0
-# tools/proar_soong.inq v3.0: reads Android.bp files and writes build.ninja,
+# tools/proar_soong.inq v3.2: reads Android.bp files and writes build.ninja,
 # in pure Inquisition. 64-bit ARM only.
 #
 # usage: proar_soong version | parse Android.bp | emit Android.bp out.ninja
@@ -46,7 +46,7 @@ fun n_err(s):
    return 0
 
 fun n_die(msg, detail):
-   n_err("proar_ninja: error: ")
+   n_err("proar_soong: error: ")
    n_err(msg)
    n_err(detail)
    n_err("\n")
@@ -1138,7 +1138,7 @@ fun dep_module(st, v):
 # ---------------------------------------------------------------- defaults and variants
 
 fun is_cc_type(t):
-   return s_listed("cc_binary cc_test cc_library cc_library_static cc_library_headers", t)
+   return s_listed("cc_binary cc_test cc_library cc_library_static cc_library_shared cc_library_headers", t)
 
 fun is_gen_type(t):
    return s_listed("genrule cc_genrule", t)
@@ -1146,6 +1146,9 @@ fun is_gen_type(t):
 # modules that install one file as it is
 fun is_copy_type(t):
    return s_listed("prebuilt_etc sh_binary", t)
+
+fun is_java_type(t):
+   return s_listed("java_library android_library android_app", t)
 
 fun is_no_output(t):
    return s_listed("package license license_kind soong_namespace", t)
@@ -1252,6 +1255,9 @@ fun check_props(st, m, final):
          if s_listed("src sub_dir filename filename_from_src", key) == 1:
             ok = 1
          if n_eq(t, "prebuilt_etc") == 1 and n_eq(key, "relative_install_path") == 1:
+            ok = 1
+      if is_java_type(t) == 1:
+         if s_listed("srcs exclude_srcs resource_dirs manifest static_libs libs javacflags sdk_version min_sdk_version target_sdk_version platform_apis certificate installable", key) == 1:
             ok = 1
       if ok == 0:
          halt_at(st, p, "property is not supported for this module", key, "remove it, or tell P-Roar's author it is needed")
@@ -1460,7 +1466,10 @@ fun resolve(st, m, from):
       if is_copy_type(load64(m)) == 1:
          resolve_copy(st, m)
       else:
-         resolve_cc(st, m)
+         if is_java_type(load64(m)) == 1:
+            resolve_java(st, m)
+         else:
+            resolve_cc(st, m)
    store64(m + 56, 2)
    store64(st + 176, load64(st + 176) - 1)
    return 0
@@ -1711,15 +1720,16 @@ fun none_of(st, m, key, why):
    return 0
 
 fun has_link_objects(t):
-   return s_listed("cc_binary cc_test", t)
+   return s_listed("cc_binary cc_test cc_library_shared", t)
 
 fun resolve_cc(st, m):
    t = load64(m)
    dir = load64(m + 48)
    name = load64(m + 40)
-   none_of(st, m, "shared_libs", "shared libraries cannot be linked yet")
-   none_of(st, m, "system_shared_libs", "shared libraries cannot be linked yet")
-   none_of(st, m, "ldflags", "linker flags are not supported yet")
+   sh_libs = cc_libs(st, m, "shared_libs", "cc_library cc_library_shared")
+   none_of(st, m, "system_shared_libs", "system_shared_libs are not supported yet")
+   ldflags = v_new(st)
+   check_flags(st, m, "ldflags", ldflags)
    if n_eq(text_of(st, m, "compile_multilib", "64"), "32") == 1:
       halt_at(st, prop(m, "compile_multilib"), "32-bit builds are not supported, by design", "", "use 64")
    if n_eq(t, "cc_test") == 1:
@@ -1781,6 +1791,8 @@ fun resolve_cc(st, m):
       i = i + 1
    check_flags(st, m, "cflags", flags)
    check_flags(st, m, "conlyflags", flags)
+   cxxflags = v_new(st)
+   check_flags(st, m, "cppflags", cxxflags)
    # sources
    items = expand_list(st, m, strs(st, m, "srcs"), strs(st, m, "exclude_srcs"), 1, 0)
    i = 0
@@ -1798,25 +1810,33 @@ fun resolve_cc(st, m):
       gen = load64(v_at(items, i) + 8)
       if gen != 0:
          push_once(st, order, path)
-      if s_ends(path, ".c") == 1:
+      is_c = s_ends(path, ".c")
+      is_cxx = 0
+      if s_ends(path, ".cpp") == 1 or s_ends(path, ".cc") == 1 or s_ends(path, ".cxx") == 1:
+         is_cxx = 1
+      if is_c == 1 or is_cxx == 1:
          rel = path
          if gen != 0:
             rel = path + 10
          obj = s_cat(st, s_cat3(st, "out_soong/obj/", name, "/"), s_cat(st, rel, ".o"))
          if push_once(st, load64(m + 88), obj) == 0:
             halt_at(st, m, "source file is listed twice", path, "")
-         c = n_alloc(st, 16)
+         c = n_alloc(st, 24)
          store64(c, obj)
          store64(c + 8, path)
+         store64(c + 16, is_cxx)
          v_push(st, compiles, c)
       else:
-         if s_ends(path, ".h") == 0:
-            halt_at(st, m, "this kind of source is not supported yet", path, "only C (.c) sources compile for now")
+         if s_ends(path, ".h") == 0 and s_ends(path, ".hpp") == 0:
+            halt_at(st, m, "this kind of source is not supported yet", path, "only C/C++ (.c/.cpp/.cc/.cxx) sources compile for now")
       i = i + 1
    edge = v_new(st)
    v_push(st, edge, compiles)
    v_push(st, edge, flags)
    v_push(st, edge, order)
+   v_push(st, edge, cxxflags)
+   v_push(st, edge, ldflags)
+   v_push(st, edge, sh_libs)
    # libraries to link: direct ones and everything they need
    closure = load64(m + 104)
    i = 0
@@ -1842,6 +1862,10 @@ fun output_name(st, m):
    if s_has(stem, 47) == 1 or load8(stem) == 0:
       halt_at(st, m, "stem and suffix must make a plain file name", stem, "")
    check_rel(st, stem, m)
+   if n_eq(load64(m), "cc_library_shared") == 1:
+      if s_starts(stem, "lib") == 0:
+         stem = s_cat(st, "lib", stem)
+      return s_cat3(st, "out_soong/lib/", stem, ".so")
    return s_cat(st, "out_soong/bin/", stem)
 
 # ---------------------------------------------------------------- output
@@ -1915,19 +1939,33 @@ fun emit_cc(st, sb, m):
    compiles = v_at(edge, 0)
    flags = v_at(edge, 1)
    order = v_at(edge, 2)
+   cxxflags = v_at(edge, 3)
+   ldflags = v_at(edge, 4)
+   sh_libs = v_at(edge, 5)
    line2(st, sb, s_cat3(st, "\n# ", load64(m), " "), load64(m + 40))
    all_flags = sb_new(st)
    words(st, all_flags, flags)
+   all_cxx = sb_new(st)
+   words(st, all_cxx, flags)
+   if v_len(cxxflags) > 0:
+      sb_str(st, all_cxx, " ")
+      words(st, all_cxx, cxxflags)
    i = 0
    cyc i < v_len(compiles):
       c = v_at(compiles, i)
       sb_str(st, sb, "build ")
       sb_str(st, sb, ninja_path(st, load64(c)))
-      sb_str(st, sb, ": cc ")
+      if load64(c + 16) == 1:
+         sb_str(st, sb, ": cxx ")
+      else:
+         sb_str(st, sb, ": cc ")
       sb_str(st, sb, ninja_path(st, load64(c + 8)))
       paths_after(st, sb, " ||", order)
       sb_byte(st, sb, 10)
-      line2(st, sb, "  cflags = ", sb_cstr(all_flags))
+      if load64(c + 16) == 1:
+         line2(st, sb, "  cxxflags = ", sb_cstr(all_cxx))
+      else:
+         line2(st, sb, "  cflags = ", sb_cstr(all_flags))
       i = i + 1
    made = load64(m + 88)
    if has_link_objects(load64(m)) == 1:
@@ -1943,16 +1981,87 @@ fun emit_cc(st, sb, m):
       if h_get(load64(st + 160), target) != 0:
          halt_at(st, m, "two modules write the same file", target, "give one a different stem")
       h_set(st, load64(st + 160), target, m)
+      sh_deps = v_new(st)
+      i = 0
+      cyc i < v_len(sh_libs):
+         v_push(st, sh_deps, output_name(st, v_at(sh_libs, i)))
+         i = i + 1
       sb_str(st, sb, "build ")
       sb_str(st, sb, ninja_path(st, target))
-      sb_str(st, sb, ": link")
+      if n_eq(load64(m), "cc_library_shared") == 1:
+         sb_str(st, sb, ": link_shared")
+      else:
+         sb_str(st, sb, ": link")
       paths_after(st, sb, "", objs)
+      paths_after(st, sb, " |", sh_deps)
       sb_byte(st, sb, 10)
+      if v_len(ldflags) > 0 or v_len(sh_deps) > 0:
+         ld_sb = sb_new(st)
+         words(st, ld_sb, ldflags)
+         if v_len(sh_deps) > 0:
+            i = 0
+            cyc i < v_len(sh_deps):
+               if sb_len(ld_sb) > 0:
+                  sb_str(st, ld_sb, " ")
+               sb_str(st, ld_sb, ninja_path(st, v_at(sh_deps, i)))
+               i = i + 1
+         line2(st, sb, "  ldflags = ", sb_cstr(ld_sb))
       made = v_new(st)
       v_push(st, made, target)
    if v_len(made) == 0:
       made = order
    return name_target(st, sb, m, made)
+
+fun resolve_java(st, m):
+   items = expand_list(st, m, strs(st, m, "srcs"), strs(st, m, "exclude_srcs"), 1, 0)
+   srcs = v_new(st)
+   i = 0
+   cyc i < v_len(items):
+      path = load64(v_at(items, i))
+      if s_ends(path, ".java") == 1 or s_ends(path, ".kt") == 1:
+         v_push(st, srcs, path)
+      else:
+         halt_at(st, m, "unsupported source for java/android module", path, "use .java or .kt files")
+      i = i + 1
+   deps = cc_libs(st, m, "static_libs", "java_library android_library")
+   libs = cc_libs(st, m, "libs", "java_library android_library")
+   mf = text_of(st, m, "manifest", "")
+   edge = v_new(st)
+   v_push(st, edge, srcs)
+   v_push(st, edge, deps)
+   v_push(st, edge, libs)
+   v_push(st, edge, mf)
+   store64(m + 96, edge)
+   name = load64(m + 40)
+   if n_eq(load64(m), "android_app") == 1:
+      out = s_cat3(st, "out_soong/apk/", name, ".apk")
+   else:
+      out = s_cat3(st, "out_soong/java/", name, ".dex")
+   v_push(st, load64(m + 88), out)
+   v_push(st, load64(m + 80), out)
+   return 0
+
+fun emit_java(st, sb, m):
+   edge = load64(m + 96)
+   srcs = v_at(edge, 0)
+   deps = v_at(edge, 1)
+   out = v_at(load64(m + 88), 0)
+   dep_outs = v_new(st)
+   i = 0
+   cyc i < v_len(deps):
+      push_all(st, dep_outs, load64(v_at(deps, i) + 88))
+      i = i + 1
+   line2(st, sb, s_cat3(st, "\n# ", load64(m), " "), load64(m + 40))
+   sb_str(st, sb, "build ")
+   sb_str(st, sb, ninja_path(st, out))
+   if n_eq(load64(m), "android_app") == 1:
+      sb_str(st, sb, ": proar_apk")
+   else:
+      sb_str(st, sb, ": proar_dex")
+   paths_after(st, sb, "", srcs)
+   paths_after(st, sb, " |", dep_outs)
+   sb_byte(st, sb, 10)
+   return name_target(st, sb, m, load64(m + 88))
 
 # the folder this program is in
 fun own_folder(st):
@@ -2074,12 +2183,10 @@ fun check_all(st):
       m = v_at(mods, i)
       t = load64(m)
       known = is_cc_type(t) == 1 or is_gen_type(t) == 1 or n_eq(t, "filegroup") == 1
-      if is_copy_type(t) == 1:
+      if is_copy_type(t) == 1 or is_java_type(t) == 1:
          known = 1
       if known == 0:
          if s_ends(t, "_defaults") == 0 and is_no_output(t) == 0:
-            if n_eq(t, "cc_library_shared") == 1:
-               halt_at(st, m, "shared libraries are not supported yet", load64(m + 40), "use cc_library_static")
             halt_at(st, m, "module type is not supported yet", t, "")
       store64(m + 120, 1)
       if known == 1:
@@ -2091,7 +2198,7 @@ fun check_all(st):
    cyc i < v_len(mods):
       m = v_at(mods, i)
       t = load64(m)
-      if is_cc_type(t) == 1 or is_gen_type(t) == 1 or is_copy_type(t) == 1:
+      if is_cc_type(t) == 1 or is_gen_type(t) == 1 or is_copy_type(t) == 1 or is_java_type(t) == 1:
          if load64(m + 120) == 1:
             resolve(st, m, m)
       if n_eq(t, "filegroup") == 1 and load64(m + 120) == 1:
@@ -2104,22 +2211,45 @@ fun build_text(st):
    sb = sb_new(st)
    line2(st, sb, "# written by proar_soong; static libraries link all their objects", "")
    line2(st, sb, "proar_cc1 = ", cc)
+   cxx = s_cat(st, own_folder(st), "proar_cxx")
+   line2(st, sb, "proar_cxx = ", cxx)
    line2(st, sb, "rule cc", "")
    line2(st, sb, "  command = $proar_cc1 -c -MD -MF $out.d $cflags -o $out $in", "")
    line2(st, sb, "  depfile = $out.d", "")
    line2(st, sb, "  deps = gcc", "")
    line2(st, sb, "  description = CC $out", "")
+   line2(st, sb, "rule cxx", "")
+   line2(st, sb, "  command = $proar_cxx -c -MD -MF $out.d $cxxflags -o $out $in", "")
+   line2(st, sb, "  depfile = $out.d", "")
+   line2(st, sb, "  deps = gcc", "")
+   line2(st, sb, "  description = CXX $out", "")
    line2(st, sb, "rule link", "")
-   line2(st, sb, "  command = $proar_cc1 -o $out @$out.rsp", "")
+   line2(st, sb, "  command = $proar_cc1 -o $out @$out.rsp $ldflags", "")
    line2(st, sb, "  rspfile = $out.rsp", "")
    line2(st, sb, "  rspfile_content = $in", "")
    line2(st, sb, "  description = LINK $out", "")
+   line2(st, sb, "rule link_shared", "")
+   line2(st, sb, "  command = $proar_cc1 -shared -fPIC -o $out @$out.rsp $ldflags", "")
+   line2(st, sb, "  rspfile = $out.rsp", "")
+   line2(st, sb, "  rspfile_content = $in", "")
+   line2(st, sb, "  description = LINK_SO $out", "")
    line2(st, sb, "rule copy", "")
    line2(st, sb, "  command = cp -f $in $out && chmod 644 $out", "")
    line2(st, sb, "  description = COPY $out", "")
    line2(st, sb, "rule copyx", "")
    line2(st, sb, "  command = cp -f $in $out && chmod 755 $out", "")
    line2(st, sb, "  description = COPY $out", "")
+   jdir = own_folder(st)
+   line2(st, sb, "proar_jc = ", s_cat(st, jdir, "proar_jc"))
+   line2(st, sb, "proar_dex = ", s_cat(st, jdir, "proar_dex"))
+   line2(st, sb, "proar_aapt = ", s_cat(st, jdir, "proar_aapt"))
+   line2(st, sb, "proar_sign = ", s_cat(st, jdir, "proar_sign"))
+   line2(st, sb, "rule proar_dex", "")
+   line2(st, sb, "  command = $proar_jc -o $out.cls $in && $proar_dex -o $out $out.cls", "")
+   line2(st, sb, "  description = DEX $out", "")
+   line2(st, sb, "rule proar_apk", "")
+   line2(st, sb, "  command = $proar_jc -o $out.cls $in && $proar_dex -o $out.dex $out.cls && $proar_aapt -o $out.u $out.dex && $proar_sign -o $out $out.u", "")
+   line2(st, sb, "  description = APK $out", "")
    mods = load64(st + 40)
    defaults = v_new(st)
    i = 0
@@ -2131,6 +2261,8 @@ fun build_text(st):
             push_all(st, defaults, emit_gen(st, sb, m))
          if is_copy_type(t) == 1:
             push_all(st, defaults, emit_copy(st, sb, m))
+         if is_java_type(t) == 1:
+            push_all(st, defaults, emit_java(st, sb, m))
          if is_cc_type(t) == 1:
             got = emit_cc(st, sb, m)
             if n_eq(t, "cc_library_headers") == 0:
@@ -2157,7 +2289,7 @@ fun run(st, argc):
       return usage()
    cmd = arg(st, 1)
    if n_eq(cmd, "version") == 1 or n_eq(cmd, "--version") == 1:
-      n_out("proar_soong 3.0 (Apache-2.0)\n")
+      n_out("proar_soong 3.2 (Apache-2.0)\n")
       return 0
    emit = n_eq(cmd, "emit")
    if emit == 0 and n_eq(cmd, "parse") == 0:
