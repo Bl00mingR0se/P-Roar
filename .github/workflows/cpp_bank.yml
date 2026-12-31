@@ -5,18 +5,18 @@ on:
 permissions:
   contents: read
 env:
-  INQ_SUMS: 084a91cd5aee6b601a079f15067f8355f966aca12997ae18084351c1f5057258
+  INQ_SUMS: 75a73b8b7325928e25e5bf8f689b42e139fb910d1921e43a19b3ca65e4c13a86
 jobs:
   bench:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
-      - name: Get inq v2.0.1-preview, checked against the pinned sum file
+      - name: Get inq v2.0.2-preview, checked against the pinned sum file
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir seed && cd seed
-          gh release download v2.0.1-preview -R Bl00mingR0se/Inquisition-language -p 'inq-arm64-*' -p SHA256SUMS.txt
+          gh release download v2.0.2-preview -R Bl00mingR0se/Inquisition-language -p 'inq-arm64-*' -p SHA256SUMS.txt
           echo "$INQ_SUMS  SHA256SUMS.txt" | sha256sum -c
           diff <(grep "  inq-arm64-" SHA256SUMS.txt | sort -k2) <(sha256sum inq-arm64-* | sort -k2)
           for k in checker lex parse driver; do mv "inq-arm64-$k" "inq_$k"; done
