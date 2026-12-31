@@ -400,6 +400,14 @@ fun encode(st, m, n):
       return rrr(st, 505415680)
    if is_word(m, n, "fdiv"):
       return rrr(st, 505419776)
+   if is_word(m, n, "fmadd"):
+      need(st, 4)
+      d = reg_in(st, 0, 3, 4)
+      k = d / 100
+      a = reg_in(st, 1, k, k)
+      b = reg_in(st, 2, k, k)
+      c = reg_in(st, 3, k, k)
+      return 520093696 + dbit(d) + num(b) * 65536 + num(c) * 1024 + num(a) * 32 + num(d)
    if is_word(m, n, "fneg"):
       need(st, 2)
       d = reg_in(st, 0, 3, 4)
