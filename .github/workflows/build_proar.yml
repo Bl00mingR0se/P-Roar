@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 env:
-  # SHA-256 of the SHA256SUMS.txt published with Inquisition v2.0.0-preview
-  INQ_SUMS: 3a9a7178180c24941eb45d350fdb04123cd8eec148ab9aa7c3588a9c46237e4a
+  # SHA-256 of the SHA256SUMS.txt published with Inquisition v2.0.1-preview
+  INQ_SUMS: 084a91cd5aee6b601a079f15067f8355f966aca12997ae18084351c1f5057258
 
 jobs:
   build-arm64:
@@ -22,13 +22,13 @@ jobs:
         uses: actions/checkout@v4
 
       # the sum file is pinned here, so a changed release asset stops the build
-      - name: Get inq v2.0.0-preview
+      - name: Get inq v2.0.1-preview
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh release download v2.0.0-preview -R Bl00mingR0se/Inquisition-language -p 'inq-arm64-*' -p SHA256SUMS.txt
+          gh release download v2.0.1-preview -R Bl00mingR0se/Inquisition-language -p 'inq-arm64-*' -p SHA256SUMS.txt
           echo "$INQ_SUMS  SHA256SUMS.txt" | sha256sum -c
           diff <(grep "  inq-arm64-" SHA256SUMS.txt | sort -k2) <(sha256sum inq-arm64-* | sort -k2)
           for k in checker lex parse driver; do mv "inq-arm64-$k" "inq_$k"; done
@@ -389,14 +389,14 @@ jobs:
     steps:
       - name: Checkout P-Roar
         uses: actions/checkout@v4
-      - name: Get inq v2.0.0-preview
+      - name: Get inq v2.0.1-preview
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p sh_work inq-new
-          gh release download v2.0.0-preview -R Bl00mingR0se/Inquisition-language -p 'inq-arm64-*' -p SHA256SUMS.txt -D sh_work
+          gh release download v2.0.1-preview -R Bl00mingR0se/Inquisition-language -p 'inq-arm64-*' -p SHA256SUMS.txt -D sh_work
           cd sh_work
           echo "$INQ_SUMS  SHA256SUMS.txt" | sha256sum -c
           diff <(grep "  inq-arm64-" SHA256SUMS.txt | sort -k2) <(sha256sum inq-arm64-* | sort -k2)
@@ -501,14 +501,14 @@ jobs:
     steps:
       - name: Checkout P-Roar
         uses: actions/checkout@v4
-      - name: Get inq v2.0.0-preview
+      - name: Get inq v2.0.1-preview
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p sh_work inq-new
-          gh release download v2.0.0-preview -R Bl00mingR0se/Inquisition-language -p 'inq-arm64-*' -p SHA256SUMS.txt -D sh_work
+          gh release download v2.0.1-preview -R Bl00mingR0se/Inquisition-language -p 'inq-arm64-*' -p SHA256SUMS.txt -D sh_work
           cd sh_work
           echo "$INQ_SUMS  SHA256SUMS.txt" | sha256sum -c
           diff <(grep "  inq-arm64-" SHA256SUMS.txt | sort -k2) <(sha256sum inq-arm64-* | sort -k2)
