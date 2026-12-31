@@ -2382,6 +2382,17 @@ fun c_atom(st):
          if match_kw(nptr, nlen, "fdiv"):
             emit_sse2_op(st, 94)
             return 0
+         if match_kw(nptr, nlen, "fmadd"):
+            emit_pop(st, 2)
+            emit_pop(st, 1)
+            emit_pop(st, 0)
+            emit_insn(st, 2657550336)
+            emit_insn(st, 2657550369)
+            emit_insn(st, 2657550402)
+            emit_insn(st, 524355584)
+            emit_insn(st, 2657484800)
+            emit_push(st, 0)
+            return 0
          sp_extra = 0
          if nargs <= 8:
             pi = nargs
