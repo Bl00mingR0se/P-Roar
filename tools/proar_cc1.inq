@@ -6100,10 +6100,11 @@ fun emit_adjust_sp(cc, n, down):
 
 # x<r> = x29 - off
 fun emit_local_addr(cc, r, off):
+   br = load64(cc + 1040)
    if off < 4096:
-      return emit(cc, 3506439072 | (off << 10) | r)
+      return emit(cc, 3506438144 | (off << 10) | (br << 5) | r)
    emit_imm(cc, 16, off)
-   return emit(cc, 3406824352 | r)
+   return emit(cc, 3406823424 | (br << 5) | r)
 
 # load/store opcodes with an unsigned scaled offset
 fun load_op(size, signed):
@@ -6190,14 +6191,14 @@ fun emit_load_local(cc, rt, off, ty):
    size = load64(ty + 8)
    signed = is_signed_type(ty)
    if off <= 256:
-      return emit(cc, loadu_op(size, signed) | (((0 - off) & 511) << 12) | (29 << 5) | rt)
+      return emit(cc, loadu_op(size, signed) | (((0 - off) & 511) << 12) | (load64(cc + 1040) << 5) | rt)
    emit_local_addr(cc, rt, off)
    return emit_mem(cc, load_op(size, signed), rt, rt, 0, size)
 
 # store x<r> into the local at x29 - off (may clobber x17)
 fun emit_store_local(cc, r, off, size):
    if off <= 256:
-      return emit(cc, storeu_op(size) | (((0 - off) & 511) << 12) | (29 << 5) | r)
+      return emit(cc, storeu_op(size) | (((0 - off) & 511) << 12) | (load64(cc + 1040) << 5) | r)
    emit_local_addr(cc, 17, off)
    return emit_store(cc, r, 17, size)
 
@@ -7391,6 +7392,7 @@ fun gen_return_record(cc, ret):
 # frame offsets for every local of the current function; returns the frame size
 fun assign_locals(cc):
    off = 0
+   mal = 16
    o = load64(cc + 80)
    cyc o != 0:
       ty = load64(o + 8)
@@ -7399,14 +7401,21 @@ fun assign_locals(cc):
          al = load64(o + 104)
       if al < 1:
          al = 1
-      if al > 16:
-         die("locals aligned above 16 bytes are not supported yet")
+      if al > 4096:
+         die("locals aligned above 4096 bytes are not supported yet")
+      if al > mal:
+         mal = al
       size = load64(ty + 8)
       if size < 0:
          die("internal: local of unknown size")
       off = align_to(off + align_to(size, 8), al)
       store64(o + 24, off)
       o = load64(o + 72)
+   store64(cc + 1032, mal)
+   br = 29
+   if mal > 16:
+      br = 28
+   store64(cc + 1040, br)
    return align_to(off, 16)
 
 # first pass: register parameters only, using no argument register as scratch
@@ -7500,6 +7509,13 @@ fun gen_function(cc, o, body):
    store64(o + 80, start)
    emit(cc, 2847898621)
    emit(cc, 2432697341)
+   if load64(cc + 1032) > 16:
+      emit_push(cc, 28)
+      emit(cc, 2432697321)
+      emit_imm(cc, 10, load64(cc + 1032) - 1)
+      emit(cc, 2318008617)
+      emit(cc, 2432696639)
+      emit(cc, 2432697340)
    if frame > 0:
       emit_adjust_sp(cc, frame, 1)
    hidden = load64(cc + 664)
@@ -7513,6 +7529,8 @@ fun gen_function(cc, o, body):
    if seq(load64(load64(o)), "main") == 1:
       emit_imm(cc, 0, 0)
    place_label(cc, load64(cc + 336))
+   if load64(cc + 1032) > 16:
+      emit(cc, 4166976444)
    emit(cc, 2432697279)
    emit(cc, 2831252477)
    emit(cc, 3596551104)
