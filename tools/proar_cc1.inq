@@ -413,6 +413,10 @@ fun init_keywords2(cc):
    kw(cc, "__atomic_exchange_n", 126)
    kw(cc, "__builtin_fma", 127)
    kw(cc, "__builtin_fmaf", 128)
+   kw(cc, "__c11_atomic_thread_fence", 129)
+   kw(cc, "__c11_atomic_signal_fence", 129)
+   kw(cc, "__atomic_thread_fence", 129)
+   kw(cc, "__atomic_signal_fence", 129)
    kw(cc, "vdupq_n_u8", 130)
    kw(cc, "vdupq_n_u16", 131)
    kw(cc, "vdupq_n_u64", 132)
@@ -1622,7 +1626,7 @@ fun pp_step(cc, ps):
    return 0
 
 fun predef_text():
-   return "#define __aarch64__ 1\n#define __ARM_ARCH 8\n#define __LP64__ 1\n#define _LP64 1\n#define __linux__ 1\n#define __linux 1\n#define __unix__ 1\n#define __STDC__ 1\n#define __STDC_VERSION__ 201112L\n#define __STDC_HOSTED__ 1\n#define __ELF__ 1\n#define __gnu_linux__ 1\n#define __USER_LABEL_PREFIX__\n#define __REGISTER_PREFIX__\n#define __SCHAR_MAX__ 127\n#define __SHRT_MAX__ 32767\n#define __LONG_LONG_MAX__ 9223372036854775807LL\n#define __SIZE_MAX__ 18446744073709551615UL\n#define __WCHAR_MAX__ 4294967295U\n#define __SIZEOF_SHORT__ 2\n#define __SIZEOF_LONG_LONG__ 8\n#define __SIZEOF_SIZE_T__ 8\n#define __SIZEOF_PTRDIFF_T__ 8\n#define __INT8_TYPE__ signed char\n#define __UINT8_TYPE__ unsigned char\n#define __INT16_TYPE__ short\n#define __UINT16_TYPE__ unsigned short\n#define __INT32_TYPE__ int\n#define __UINT32_TYPE__ unsigned int\n#define __INT64_TYPE__ long\n#define __UINT64_TYPE__ unsigned long\n#define __INTPTR_TYPE__ long\n#define __UINTPTR_TYPE__ unsigned long\n#define __INTMAX_TYPE__ long\n#define __UINTMAX_TYPE__ unsigned long\n#define __WINT_TYPE__ unsigned int\n#define __PROAR__ 1\n#define __GNUC__ 4\n#define __GNUC_MINOR__ 2\n#define __GNUC_PATCHLEVEL__ 1\n#define __SIZE_TYPE__ unsigned long\n#define __PTRDIFF_TYPE__ long\n#define __WCHAR_TYPE__ unsigned int\n#define __INT_MAX__ 2147483647\n#define __LONG_MAX__ 9223372036854775807L\n#define __SIZEOF_INT__ 4\n#define __SIZEOF_LONG__ 8\n#define __SIZEOF_POINTER__ 8\n#define __CHAR_BIT__ 8\n#define __CHAR_UNSIGNED__ 1\n#define __ORDER_LITTLE_ENDIAN__ 1234\n#define __ORDER_BIG_ENDIAN__ 4321\n#define __BYTE_ORDER__ 1234\ntypedef struct __va_list { void *__stack; void *__gr_top; void *__vr_top; int __gr_offs; int __vr_offs; } __builtin_va_list;\ntypedef __int128 __int128_t;\ntypedef unsigned __int128 __uint128_t;\n"
+   return "#define __aarch64__ 1\n#define __ARM_ARCH 8\n#define __LP64__ 1\n#define _LP64 1\n#define __linux__ 1\n#define __linux 1\n#define __unix__ 1\n#define __STDC__ 1\n#define __STDC_VERSION__ 201112L\n#define __STDC_HOSTED__ 1\n#define __ELF__ 1\n#define __gnu_linux__ 1\n#define __USER_LABEL_PREFIX__\n#define __REGISTER_PREFIX__\n#define __SCHAR_MAX__ 127\n#define __SHRT_MAX__ 32767\n#define __LONG_LONG_MAX__ 9223372036854775807LL\n#define __SIZE_MAX__ 18446744073709551615UL\n#define __WCHAR_MAX__ 4294967295U\n#define __SIZEOF_SHORT__ 2\n#define __SIZEOF_LONG_LONG__ 8\n#define __SIZEOF_SIZE_T__ 8\n#define __SIZEOF_PTRDIFF_T__ 8\n#define __INT8_TYPE__ signed char\n#define __UINT8_TYPE__ unsigned char\n#define __INT16_TYPE__ short\n#define __UINT16_TYPE__ unsigned short\n#define __INT32_TYPE__ int\n#define __UINT32_TYPE__ unsigned int\n#define __INT64_TYPE__ long\n#define __UINT64_TYPE__ unsigned long\n#define __INTPTR_TYPE__ long\n#define __UINTPTR_TYPE__ unsigned long\n#define __INTMAX_TYPE__ long\n#define __UINTMAX_TYPE__ unsigned long\n#define __WINT_TYPE__ unsigned int\n#define __PROAR__ 1\n#define __CHAR16_TYPE__ unsigned short\n#define __CHAR32_TYPE__ unsigned int\n#define __ATOMIC_RELAXED 0\n#define __ATOMIC_CONSUME 1\n#define __ATOMIC_ACQUIRE 2\n#define __ATOMIC_RELEASE 3\n#define __ATOMIC_ACQ_REL 4\n#define __ATOMIC_SEQ_CST 5\n#define __ARM_NEON 1\n#define __builtin_memset memset\n#define __builtin_memmove memmove\n#define __builtin_memcpy memcpy\n#define __builtin_ffs(x) ((x)?__builtin_ctz((unsigned)(x))+1:0)\n#define __builtin_ffsl(x) ((x)?__builtin_ctzl((unsigned long)(x))+1:0)\n#define __builtin_ffsll(x) ((x)?__builtin_ctzll((unsigned long long)(x))+1:0)\n#define __GNUC__ 4\n#define __GNUC_MINOR__ 2\n#define __GNUC_PATCHLEVEL__ 1\n#define __SIZE_TYPE__ unsigned long\n#define __PTRDIFF_TYPE__ long\n#define __WCHAR_TYPE__ unsigned int\n#define __INT_MAX__ 2147483647\n#define __LONG_MAX__ 9223372036854775807L\n#define __SIZEOF_INT__ 4\n#define __SIZEOF_LONG__ 8\n#define __SIZEOF_POINTER__ 8\n#define __CHAR_BIT__ 8\n#define __CHAR_UNSIGNED__ 1\n#define __ORDER_LITTLE_ENDIAN__ 1234\n#define __ORDER_BIG_ENDIAN__ 4321\n#define __BYTE_ORDER__ 1234\ntypedef struct __va_list { void *__stack; void *__gr_top; void *__vr_top; int __gr_offs; int __vr_offs; } __builtin_va_list;\ntypedef __int128 __int128_t;\ntypedef unsigned __int128 __uint128_t;\n"
 
 # ---------------------------------------------------------------- types and names
 # type:   0 kind, 8 size, 16 align, 24 unsigned, 32 base or return type, 40 array length,
@@ -4945,9 +4949,15 @@ fun builtin_fma(cc, w, t):
 fun builtin_af(cc, w, t):
    if (w == 127) | (w == 128):
       return builtin_fma(cc, w, t)
+   if w == 129:
+      assign(cc)
+      n = new_node(cc, 46, t)
+      store64(n + 8, load64(cc + 512))
+      store64(n + 32, 129)
+      return n
    p = assign(cc)
    pt = load64(p + 8)
-   if (load64(pt) != 11) & (load64(pt) != 12):
+   if (load64(pt) != 10) & (load64(pt) != 12):
       die_at(cc, t, "atomic builtin expects pointer")
    bt = load64(pt + 32)
    sz = load64(bt + 8)
@@ -5056,7 +5066,7 @@ fun builtin_call(cc, w, t):
       return new_int(cc, same_type(a, b), t)
    if w == 100:
       return builtin_choose(cc, t)
-   if (w >= 120) & (w <= 128):
+   if (w >= 120) & (w <= 129):
       return builtin_af(cc, w, t)
    if (w >= 130) & (w <= 150):
       return builtin_neon(cc, w, t)
@@ -6933,6 +6943,8 @@ fun gen_af(cc, n):
    w = load64(n + 32)
    if (w == 127) | (w == 128):
       return gen_fma(cc, n, w)
+   if w == 129:
+      return emit(cc, 3573758911)
    sb = atom_sz(load64(n + 48)) << 30
    if w == 121:
       gen_expr(cc, load64(n + 16))
