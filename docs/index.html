@@ -1,0 +1,23 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Phoenix Roar (P-Roar) Findings</title><style>
+body{margin:0;background:#0b1220;color:#e5e7eb;font-family:system-ui,sans-serif;line-height:1.5}
+main{max-width:960px;margin:0 auto;padding:24px 16px 48px}
+h1{margin:0 0 8px;font-size:28px;color:#fff}
+.sub{color:#94a3b8;margin:0 0 20px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin:0 0 24px}
+.card{background:#131f33;border:1px solid #243656;border-radius:10px;padding:14px}
+.k{font-size:12px;color:#38bdf8;text-transform:uppercase;font-weight:700}
+.v{font-size:22px;font-weight:800;color:#fff;margin:4px 0}
+.page{width:100%;height:auto;display:block;border-radius:8px;margin:0 0 18px;box-shadow:0 8px 24px rgba(0,0,0,.45)}
+</style></head><body><main>
+<h1>Phoenix Roar (P-Roar) &amp; Inquisition</h1>
+<p class="sub">Real-silicon ARM64 findings on Moto G Power 5G (2024) / Dimensity 7020.</p>
+<div class="grid">
+<div class="card"><div class="k">P-Roar C11</div><div class="v">258.8 ms</div><div>2.34x faster; 11,416 B</div></div>
+<div class="card"><div class="k">Inq NEON twin8</div><div class="v">6.19 ms</div><div>2.66x faster than -O2</div></div>
+<div class="card"><div class="k">Bell-Curve -O2</div><div class="v">725.7 MB/s</div><div>982 MB/s peak (60.8 MB)</div></div>
+</div>
+<img class="page" src="assets/findings/page-01.png" alt="Page 1">
+<img class="page" src="assets/findings/page-02.png" alt="Page 2">
+<img class="page" src="assets/findings/page-03.png" alt="Page 3">
+<img class="page" src="assets/findings/page-04.png" alt="Page 4">
+</main></body></html>
