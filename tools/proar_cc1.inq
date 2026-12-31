@@ -386,6 +386,27 @@ fun init_keywords2(cc):
    kw(cc, "__atomic_exchange_n", 126)
    kw(cc, "__builtin_fma", 127)
    kw(cc, "__builtin_fmaf", 128)
+   kw(cc, "vdupq_n_u8", 130)
+   kw(cc, "vdupq_n_u16", 131)
+   kw(cc, "vdupq_n_u64", 132)
+   kw(cc, "vdup_n_u8", 133)
+   kw(cc, "vld1q_u8", 134)
+   kw(cc, "vld1q_u16", 135)
+   kw(cc, "vld1_u8", 136)
+   kw(cc, "vget_low_u8", 137)
+   kw(cc, "vget_high_u8", 138)
+   kw(cc, "vgetq_lane_u64", 139)
+   kw(cc, "vreinterpretq_u64_u8", 140)
+   kw(cc, "vcgtq_u8", 141)
+   kw(cc, "vmaxvq_u8", 142)
+   kw(cc, "vmull_u8", 143)
+   kw(cc, "vmovl_u8", 144)
+   kw(cc, "veorq_u16", 145)
+   kw(cc, "veorq_u64", 146)
+   kw(cc, "vaddq_u16", 147)
+   kw(cc, "vaddvq_u16", 148)
+   kw(cc, "vfmaq_f32", 149)
+   kw(cc, "vfmaq_f64", 150)
    return 0
 
 # read a whole file into the arena; adds a trailing newline and NULs. 0 if it cannot be opened.
@@ -1289,10 +1310,20 @@ fun include_name(cc, t, out, deep):
    store64(out, load64(rest))
    return name
 
+fun builtin_arm_neon(cc, rest):
+   u = tokenize_text(cc, "<arm_neon.h>", "#ifndef _PROAR_NEON_H\n#define _PROAR_NEON_H\ntypedef struct{unsigned char b[16];}__attribute__((aligned(16)))uint8x16_t;\ntypedef struct{unsigned char b[8];}__attribute__((aligned(8)))uint8x8_t;\ntypedef struct{unsigned short h[8];}__attribute__((aligned(16)))uint16x8_t;\ntypedef struct{unsigned long lo;unsigned long hi;}__attribute__((aligned(16)))uint64x2_t;\ntypedef struct{float f[4];}__attribute__((aligned(16)))float32x4_t;\ntypedef struct{double d[2];}__attribute__((aligned(16)))float64x2_t;\n#endif\n")
+   last = u
+   cyc load64(load64(last + 32)) != 0:
+      last = load64(last + 32)
+   store64(last + 32, rest)
+   return u
+
 fun do_include(cc, t):
    out = alloc(cc, 16)
    name = include_name(cc, t, out, 0)
    rest = load64(out)
+   if seq(name, "arm_neon.h") == 1:
+      return builtin_arm_neon(cc, rest)
    path = search_include(cc, name, load64(out + 8), t)
    if path == 0:
       die_loc(cc, t)
@@ -4615,7 +4646,7 @@ fun primary(cc):
    if w == 48:
       advance(cc)
       return generic_selection(cc, t)
-   if ((w >= 80) & (w <= 101)) | ((w >= 120) & (w <= 128)):
+   if ((w >= 80) & (w <= 101)) | ((w >= 120) & (w <= 150)):
       if w == 101:
          return func_name_node(cc, t)
       advance(cc)
@@ -4850,6 +4881,60 @@ fun builtin_af(cc, w, t):
    store64(n + 48, sz)
    return n
 
+fun neon_ty(cc, name):
+   e = intern(cc, name, slen(name))
+   b = load64(e + 32)
+   if b == 0:
+      die("arm_neon.h not included")
+   if load64(b) != 2:
+      die("arm_neon.h not included")
+   return load64(b + 8)
+
+fun neon_ret_ty(cc, w):
+   if (w == 130) | (w == 134) | (w == 141):
+      return neon_ty(cc, "uint8x16_t")
+   if (w == 133) | (w == 136) | (w == 137) | (w == 138):
+      return neon_ty(cc, "uint8x8_t")
+   if (w == 131) | (w == 135) | (w == 143) | (w == 144) | (w == 145) | (w == 147):
+      return neon_ty(cc, "uint16x8_t")
+   if (w == 132) | (w == 140) | (w == 146):
+      return neon_ty(cc, "uint64x2_t")
+   if w == 149:
+      return neon_ty(cc, "float32x4_t")
+   if w == 150:
+      return neon_ty(cc, "float64x2_t")
+   if w == 139:
+      return ty_ulong(cc)
+   if w == 142:
+      return load64(cc + 544)
+   return load64(cc + 560)
+
+fun builtin_neon(cc, w, t):
+   rt = neon_ret_ty(cc, w)
+   a0 = assign(cc)
+   a1 = 0
+   a2 = 0
+   extra = 0
+   if w == 139:
+      expect(cc, 44)
+      extra = const_expr(cc)
+   if (w == 141) | (w == 143) | (w == 145) | (w == 146) | (w == 147) | (w == 149) | (w == 150):
+      expect(cc, 44)
+      a1 = assign(cc)
+   if (w == 149) | (w == 150):
+      expect(cc, 44)
+      a2 = assign(cc)
+   if is_record(rt):
+      extra = temp_local(cc, rt)
+   n = new_node(cc, 47, t)
+   store64(n + 8, rt)
+   store64(n + 16, a0)
+   store64(n + 24, a1)
+   store64(n + 32, w)
+   store64(n + 40, a2)
+   store64(n + 48, extra)
+   return n
+
 fun builtin_call(cc, w, t):
    if (w >= 80) & (w <= 83):
       return builtin_va(cc, w, t)
@@ -4876,6 +4961,8 @@ fun builtin_call(cc, w, t):
       return builtin_choose(cc, t)
    if (w >= 120) & (w <= 128):
       return builtin_af(cc, w, t)
+   if (w >= 130) & (w <= 150):
+      return builtin_neon(cc, w, t)
    return builtin_unary(cc, w, t)
 # ---------------------------------------------------------------- initializers
 # An initializer is flattened into entries in source order:
@@ -6783,6 +6870,92 @@ fun gen_af(cc, n):
    emit_branch(cc, 3 + 1, lp)
    return emit_extend(cc, load64(n + 8))
 
+fun gen_neon_ret(cc, n, is8):
+   emit_local_addr(cc, 0, local_off(load64(n + 48)))
+   if is8 == 1:
+      return emit(cc, 4244635648)
+   return emit(cc, 1031798784)
+
+fun gen_neon_u(cc, n, w):
+   gen_expr(cc, load64(n + 16))
+   if w == 130:
+      emit(cc, 1308691456)
+      return gen_neon_ret(cc, n, 0)
+   if w == 131:
+      emit(cc, 1308756992)
+      return gen_neon_ret(cc, n, 0)
+   if w == 132:
+      emit(cc, 1309150208)
+      return gen_neon_ret(cc, n, 0)
+   if w == 133:
+      emit(cc, 234949632)
+      return gen_neon_ret(cc, n, 1)
+   if (w == 134) | (w == 135) | (w == 140):
+      emit(cc, 1035993088)
+      return gen_neon_ret(cc, n, 0)
+   if (w == 136) | (w == 137):
+      emit(cc, 4248829952)
+      return gen_neon_ret(cc, n, 1)
+   if w == 138:
+      emit(cc, 4248830976)
+      return gen_neon_ret(cc, n, 1)
+   if w == 139:
+      if load64(n + 48) == 0:
+         return emit(cc, 4181721088)
+      return emit(cc, 4181722112)
+   if w == 142:
+      emit(cc, 1035993088)
+      emit(cc, 1848682496)
+      return emit(cc, 234961920)
+   if w == 144:
+      emit(cc, 4248829952)
+      emit(cc, 789095424)
+      return gen_neon_ret(cc, n, 0)
+   emit(cc, 1035993088)
+   emit(cc, 1316075520)
+   return emit(cc, 235027456)
+
+fun gen_neon(cc, n):
+   w = load64(n + 32)
+   if (w <= 140) | (w == 142) | (w == 144) | (w == 148):
+      return gen_neon_u(cc, n, w)
+   if (w == 149) | (w == 150):
+      gen_expr(cc, load64(n + 16))
+      emit_push(cc, 0)
+      gen_expr(cc, load64(n + 24))
+      emit_push(cc, 0)
+      gen_expr(cc, load64(n + 40))
+      emit_mov(cc, 2, 0)
+      emit_pop(cc, 1)
+      emit_pop(cc, 0)
+      emit(cc, 1035993088)
+      emit(cc, 1035993121)
+      emit(cc, 1035993154)
+      if w == 149:
+         emit(cc, 1310903328)
+      else:
+         emit(cc, 1315097632)
+      return gen_neon_ret(cc, n, 0)
+   gen_expr(cc, load64(n + 16))
+   emit_push(cc, 0)
+   gen_expr(cc, load64(n + 24))
+   emit_mov(cc, 1, 0)
+   emit_pop(cc, 0)
+   if w == 143:
+      emit(cc, 4248829952)
+      emit(cc, 4248829985)
+      emit(cc, 773963776)
+      return gen_neon_ret(cc, n, 0)
+   emit(cc, 1035993088)
+   emit(cc, 1035993121)
+   if w == 141:
+      emit(cc, 1847669760)
+   if (w == 145) | (w == 146):
+      emit(cc, 1847663616)
+   if w == 147:
+      emit(cc, 1315013632)
+   return gen_neon_ret(cc, n, 0)
+
 fun gen_other(cc, n):
    k = load64(n)
    if k == 29:
@@ -6814,6 +6987,8 @@ fun gen_other(cc, n):
       return gen_expr(cc, load64(n + 16))
    if k == 46:
       return gen_af(cc, n)
+   if k == 47:
+      return gen_neon(cc, n)
    die_at(cc, load64(n + 64), "internal: unknown expression")
    return 0
 # ---------------------------------------------------------------- calls (AAPCS64)
