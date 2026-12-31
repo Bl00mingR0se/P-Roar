@@ -13,12 +13,12 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Get v2.0.0-preview toolchain
+      - name: Get v2.0.2-preview toolchain
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p /tmp/inq /tmp/out
-          gh release download v2.0.0-preview -R Bl00mingR0se/Inquisition-language -p 'inq-arm64-*' -p inq_mac_arm64 -p inq_win64 -p SHA256SUMS.txt -D /tmp/inq
+          gh release download v2.0.2-preview -R Bl00mingR0se/Inquisition-language -p 'inq-arm64-*' -p inq_mac_arm64 -p inq_win64 -p SHA256SUMS.txt -D /tmp/inq
           cd /tmp/inq && sha256sum -c --ignore-missing SHA256SUMS.txt
           for k in checker lex parse driver; do cp "inq-arm64-$k" "inq_$k"; done
           cp inq-arm64-emit inq_arm64 && chmod +x inq_*
