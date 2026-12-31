@@ -141,6 +141,34 @@ fun get_label(st, p, n):
 
 # ---------------------------------------------------------------- operands
 # register: kind * 100 + number; kind 1 x, 2 w, 3 d, 4 s; 0 = not a register
+fun vreg_tail(p, n, v, i):
+   if (i == 1) | (v > 31):
+      return 0
+   if is_word(p, n, ".4s"):
+      return 500 + v
+   if is_word(p, n, ".2d"):
+      return 600 + v
+   if is_word(p, n, ".16b"):
+      return 700 + v
+   if is_word(p, n, ".8h"):
+      return 800 + v
+   return 0
+
+fun vreg_of(st, p, n):
+   if load64(st + 64) == 1:
+      fail(st, "vector register used with --general-regs-only")
+   i = 1
+   v = 0
+   cyc i < n:
+      c = load8(p + i)
+      if c == 46:
+         return vreg_tail(p + i, n - i, v, i)
+      if (c < 48) | (c > 57):
+         return 0
+      v = v * 10 + (c - 48)
+      i = i + 1
+   return 0
+
 fun reg_of(st, p, n):
    if n < 2:
       return 0
@@ -154,6 +182,8 @@ fun reg_of(st, p, n):
       k = 3
    if c == 115:
       k = 4
+   if c == 118:
+      return vreg_of(st, p, n)
    if k == 0:
       return 0
    if (k == 3) | (k == 4):
@@ -408,6 +438,15 @@ fun encode(st, m, n):
       b = reg_in(st, 2, k, k)
       c = reg_in(st, 3, k, k)
       return 520093696 + dbit(d) + num(b) * 65536 + num(c) * 1024 + num(a) * 32 + num(d)
+   if is_word(m, n, "fmla"):
+      need(st, 3)
+      d = reg_in(st, 0, 5, 6)
+      a = reg_in(st, 1, d / 100, d / 100)
+      b = reg_in(st, 2, d / 100, d / 100)
+      base = 1310772224
+      if (d / 100) == 6:
+         base = 1314966528
+      return base + num(b) * 65536 + num(a) * 32 + num(d)
    if is_word(m, n, "fneg"):
       need(st, 2)
       d = reg_in(st, 0, 3, 4)
