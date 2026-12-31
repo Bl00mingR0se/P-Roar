@@ -100,13 +100,13 @@ def project(name, files):
 # ---- halts: each must say where and why, and write nothing -----------------
 A = 'cc_binary { name: "a", srcs: ["a.c"], %s }\n'
 HALTS = [
-    ("unknown module type", 'java_library { name: "j" }\n', "module type is not supported", 1),
+    ("unknown module type", 'rust_ffi_shared { name: "r" }\n', "module type is not supported", 1),
     ("unknown property", A % "vndk: {}", "property is not supported", 1),
     ("unknown dependency", A % 'static_libs: ["libx"]', "unknown module", 1),
     ("missing source", 'cc_binary { name: "a",\n  srcs: ["gone.c"] }\n', "source file not found", 2),
-    ("shared library dependency", A % 'shared_libs: ["libc"]', "shared libraries cannot", 1),
-    ("shared library module", 'cc_library_shared { name: "s" }\n', "shared libraries are not", 1),
-    ("C++ source", 'cc_binary { name: "a", srcs: ["a.cpp"] }\n', "this kind of source", 1),
+    ("shared library dependency", A % 'shared_libs: ["libc"]', "unknown module", 1),
+    ("shared library module", 'cc_library_shared { name: "s" }\n', "nothing to link", 1),
+    ("C++ source", 'cc_binary { name: "a", srcs: ["a.go"] }\n', "this kind of source", 1),
     ("library circle", 'cc_library_static { name: "x", static_libs: ["y"] }\n'
      'cc_library_static { name: "y", static_libs: ["x"] }\n', "in a circle", 2),
     ("defaults circle", 'cc_defaults { name: "x_defaults", defaults: ["y_defaults"] }\n'
@@ -146,7 +146,7 @@ HALTS = [
     ("installable false", 'sh_binary { name: "p", src: "a.c", installable: false }\n', "not supported for this module", 1),
 ]
 for k, (what, bp, say, line) in enumerate(HALTS):
-    d = project(f"halt{k}", {"Android.bp": bp, "a.c": "int main(void){return 0;}\n", "a.cpp": ""})
+    d = project(f"halt{k}", {"Android.bp": bp, "a.c": "int main(void){return 0;}\n", "a.cpp": "", "a.go": ""})
     r = soong(d, "emit", "Android.bp", "out.ninja")
     left = [n for n in os.listdir(d) if n.startswith("out")]
     if r.returncode != 1 or "proar_soong halt!" not in r.stderr or say not in r.stderr \
