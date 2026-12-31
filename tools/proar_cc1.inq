@@ -321,6 +321,15 @@ fun init_keywords2(cc):
    kw(cc, "once", 73)
    kw(cc, "pack", 74)
    kw(cc, "include_next", 75)
+   kw(cc, "__has_include", 76)
+   kw(cc, "__has_include_next", 77)
+   kw(cc, "__has_builtin", 78)
+   kw(cc, "__has_feature", 79)
+   kw(cc, "__has_extension", 79)
+   kw(cc, "__has_attribute", 77)
+   kw(cc, "__has_c_attribute", 77)
+   kw(cc, "__has_declspec_attribute", 77)
+   kw(cc, "__has_warning", 77)
    kw(cc, "__builtin_va_start", 80)
    kw(cc, "__builtin_va_arg", 81)
    kw(cc, "__builtin_va_end", 82)
@@ -1192,10 +1201,23 @@ fun eval_pp(cc, t, out):
          store64(cur + 32, n)
          cur = n
       else:
-         c = copy_tok(cc, u)
-         store64(cur + 32, c)
-         cur = c
-         u = load64(u + 32)
+         k0 = tk_kw(u)
+         if (k0 >= 76) & (k0 <= 79):
+            site = u
+            out = alloc(cc, 8)
+            if k0 == 76:
+               v = pp_has_inc(cc, load64(u + 32), site, out)
+            else:
+               v = pp_has_other(cc, load64(u + 32), k0, out)
+            u = load64(out)
+            n = num_token(cc, v, site)
+            store64(cur + 32, n)
+            cur = n
+         else:
+            c = copy_tok(cc, u)
+            store64(cur + 32, c)
+            cur = c
+            u = load64(u + 32)
    store64(cur + 32, u)
    x = preprocess_tokens(cc, load64(head + 32))
    u = x
@@ -1206,6 +1228,55 @@ fun eval_pp(cc, t, out):
          store64(u + 24, 1)
       u = load64(u + 32)
    return const_from_tokens(cc, x)
+
+fun pp_has_inc(cc, u, site, out):
+   u = expect_punct_tok(cc, u, 40, "expected '('")
+   q = 0
+   name = ""
+   if load64(u) == 5:
+      q = 1
+      name = dup_n(cc, load64(u + 16) + 1, load64(u + 24) - 2)
+      u = load64(u + 32)
+   else:
+      u = expect_punct_tok(cc, u, 60, "expected '<'")
+      v = u
+      tot = 0
+      cyc (tk_is(v, 62) == 0) & (load64(v) != 0):
+         tot = tot + load64(v + 24)
+         v = load64(v + 32)
+      buf = alloc(cc, tot + 1)
+      j = 0
+      cyc u != v:
+         mcpy(buf + j, load64(u + 16), load64(u + 24))
+         j = j + load64(u + 24)
+         u = load64(u + 32)
+      name = buf
+      u = expect_punct_tok(cc, u, 62, "expected '>'")
+   u = expect_punct_tok(cc, u, 41, "expected ')'")
+   store64(out, u)
+   if seq(name, "arm_neon.h") == 1:
+      return 1
+   return search_include(cc, name, q, site) != 0
+
+fun pp_has_other(cc, u, k, out):
+   u = expect_punct_tok(cc, u, 40, "expected '('")
+   v = 0
+   if (k == 78) & (load64(u) == 1):
+      w = tk_kw(u)
+      if ((w >= 80) & (w <= 101)) | ((w >= 120) & (w <= 150)):
+         v = 1
+   if (k == 79) & (load64(u) == 1):
+      if seq(load64(load64(u + 8)), "c_atomic") == 1:
+         v = 1
+   dep = 1
+   cyc (load64(u) != 0) & (dep > 0):
+      if tk_is(u, 40):
+         dep = dep + 1
+      if tk_is(u, 41):
+         dep = dep - 1
+      u = load64(u + 32)
+   store64(out, u)
+   return v
 
 fun dir_list_add(cc, slot, path):
    n = alloc(cc, 16)
@@ -1311,7 +1382,8 @@ fun include_name(cc, t, out, deep):
    return name
 
 fun builtin_arm_neon(cc, rest):
-   u = tokenize_text(cc, "<arm_neon.h>", "#ifndef _PROAR_NEON_H\n#define _PROAR_NEON_H\ntypedef struct{unsigned char b[16];}__attribute__((aligned(16)))uint8x16_t;\ntypedef struct{unsigned char b[8];}__attribute__((aligned(8)))uint8x8_t;\ntypedef struct{unsigned short h[8];}__attribute__((aligned(16)))uint16x8_t;\ntypedef struct{unsigned long lo;unsigned long hi;}__attribute__((aligned(16)))uint64x2_t;\ntypedef struct{float f[4];}__attribute__((aligned(16)))float32x4_t;\ntypedef struct{double d[2];}__attribute__((aligned(16)))float64x2_t;\n#endif\n")
+   t = "#ifndef _PROAR_NEON_H\n#define _PROAR_NEON_H\ntypedef struct{unsigned char b[16];}__attribute__((aligned(16)))uint8x16_t;\ntypedef struct{unsigned char b[8];}__attribute__((aligned(8)))uint8x8_t;\ntypedef struct{unsigned short h[8];}__attribute__((aligned(16)))uint16x8_t;\ntypedef struct{unsigned long lo;unsigned long hi;}__attribute__((aligned(16)))uint64x2_t;\ntypedef struct{float f[4];}__attribute__((aligned(16)))float32x4_t;\ntypedef struct{double d[2];}__attribute__((aligned(16)))float64x2_t;\n#endif\n"
+   u = tokenize_text(cc, "<arm_neon.h>", dup_n(cc, t, slen(t)))
    last = u
    cyc load64(load64(last + 32)) != 0:
       last = load64(last + 32)
