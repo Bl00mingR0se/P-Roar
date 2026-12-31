@@ -370,6 +370,22 @@ fun init_keywords2(cc):
    kw(cc, "__cleanup__", 112)
    kw(cc, "ifunc", 112)
    kw(cc, "__ifunc__", 112)
+   kw(cc, "__c11_atomic_init", 120)
+   kw(cc, "__c11_atomic_load", 121)
+   kw(cc, "__atomic_load_n", 121)
+   kw(cc, "__c11_atomic_store", 122)
+   kw(cc, "__atomic_store_n", 122)
+   kw(cc, "__c11_atomic_compare_exchange_weak", 123)
+   kw(cc, "__c11_atomic_compare_exchange_strong", 123)
+   kw(cc, "__atomic_compare_exchange_n", 123)
+   kw(cc, "__c11_atomic_fetch_add", 124)
+   kw(cc, "__atomic_fetch_add", 124)
+   kw(cc, "__c11_atomic_fetch_sub", 125)
+   kw(cc, "__atomic_fetch_sub", 125)
+   kw(cc, "__c11_atomic_exchange", 126)
+   kw(cc, "__atomic_exchange_n", 126)
+   kw(cc, "__builtin_fma", 127)
+   kw(cc, "__builtin_fmaf", 128)
    return 0
 
 # read a whole file into the arena; adds a trailing newline and NULs. 0 if it cannot be opened.
@@ -1922,7 +1938,13 @@ fun declspec_one(cc, attr, st):
       advance(cc)
       return 1
    if k == 25:
-      unsupported(cc, t, "_Atomic")
+      advance(cc)
+      if consume(cc, 40) == 1:
+         at = typename(cc)
+         expect(cc, 41)
+         store64(st, at)
+         store64(st + 8, 65536)
+      return 1
    if k == 49:
       unsupported(cc, t, "_Complex")
    if k == 50:
@@ -2358,7 +2380,7 @@ fun pointers(cc, ty):
       advance(cc)
       ty = pointer_to(cc, ty)
       k = cur_kw(cc)
-      cyc (k == 18) | (k == 19) | (k == 22) | (k == 45):
+      cyc (k == 18) | (k == 19) | (k == 22) | (k == 25) | (k == 45):
          if k == 45:
             attributes(cc, 0)
          else:
@@ -2404,7 +2426,7 @@ fun type_suffix(cc, ty):
 
 fun array_dims(cc, ty):
    k = cur_kw(cc)
-   cyc (k == 15) | (k == 18) | (k == 19) | (k == 22):
+   cyc (k == 15) | (k == 18) | (k == 19) | (k == 22) | (k == 25):
       advance(cc)
       k = cur_kw(cc)
    len = 0 - 1
@@ -4593,7 +4615,7 @@ fun primary(cc):
    if w == 48:
       advance(cc)
       return generic_selection(cc, t)
-   if (w >= 80) & (w <= 101):
+   if ((w >= 80) & (w <= 101)) | ((w >= 120) & (w <= 128)):
       if w == 101:
          return func_name_node(cc, t)
       advance(cc)
@@ -4774,6 +4796,60 @@ fun builtin_choose(cc, t):
       return a
    return b
 
+fun builtin_fma(cc, w, t):
+   ft = load64(cc + 608)
+   if w == 128:
+      ft = load64(cc + 600)
+   fp_guard(cc, ft, t)
+   a = convert(cc, assign(cc), ft, t)
+   expect(cc, 44)
+   b = convert(cc, assign(cc), ft, t)
+   expect(cc, 44)
+   c = convert(cc, assign(cc), ft, t)
+   n = new_node(cc, 46, t)
+   store64(n + 8, ft)
+   store64(n + 16, a)
+   store64(n + 24, b)
+   store64(n + 32, w)
+   store64(n + 40, c)
+   return n
+
+fun builtin_af(cc, w, t):
+   if (w == 127) | (w == 128):
+      return builtin_fma(cc, w, t)
+   p = assign(cc)
+   pt = load64(p + 8)
+   if (load64(pt) != 11) & (load64(pt) != 12):
+      die_at(cc, t, "atomic builtin expects pointer")
+   bt = load64(pt + 32)
+   sz = load64(bt + 8)
+   if (sz != 1) & (sz != 2) & (sz != 4) & (sz != 8):
+      die_at(cc, t, "unsupported atomic size")
+   a1 = 0
+   a2 = 0
+   rt = bt
+   if (w == 120) | (w == 122) | (w == 124) | (w == 125) | (w == 126):
+      expect(cc, 44)
+      a1 = convert(cc, assign(cc), bt, t)
+      if (w == 120) | (w == 122):
+         rt = load64(cc + 512)
+   if w == 123:
+      expect(cc, 44)
+      a1 = assign(cc)
+      expect(cc, 44)
+      a2 = convert(cc, assign(cc), bt, t)
+      rt = load64(cc + 520)
+   cyc consume(cc, 44) == 1:
+      assign(cc)
+   n = new_node(cc, 46, t)
+   store64(n + 8, rt)
+   store64(n + 16, p)
+   store64(n + 24, a1)
+   store64(n + 32, w)
+   store64(n + 40, a2)
+   store64(n + 48, sz)
+   return n
+
 fun builtin_call(cc, w, t):
    if (w >= 80) & (w <= 83):
       return builtin_va(cc, w, t)
@@ -4798,6 +4874,8 @@ fun builtin_call(cc, w, t):
       return new_int(cc, same_type(a, b), t)
    if w == 100:
       return builtin_choose(cc, t)
+   if (w >= 120) & (w <= 128):
+      return builtin_af(cc, w, t)
    return builtin_unary(cc, w, t)
 # ---------------------------------------------------------------- initializers
 # An initializer is flattened into entries in source order:
@@ -6608,6 +6686,103 @@ fun gen_expr(cc, n):
       return gen_binary(cc, n)
    return gen_other(cc, n)
 
+fun atom_sz(sz):
+   if sz == 1:
+      return 0
+   if sz == 2:
+      return 1
+   if sz == 4:
+      return 2
+   return 3
+
+fun gen_fma(cc, n, w):
+   gen_expr(cc, load64(n + 16))
+   emit_push(cc, 0)
+   gen_expr(cc, load64(n + 24))
+   emit_push(cc, 0)
+   gen_expr(cc, load64(n + 40))
+   emit_mov(cc, 2, 0)
+   emit_pop(cc, 1)
+   emit_pop(cc, 0)
+   if w == 127:
+      emit(cc, 2657550336)
+      emit(cc, 2657550369)
+      emit(cc, 2657550402)
+      emit(cc, 524355584)
+      return emit(cc, 2657484800)
+   emit(cc, 505872384)
+   emit(cc, 505872417)
+   emit(cc, 505872450)
+   emit(cc, 520161280)
+   return emit(cc, 505806848)
+
+fun gen_cas(cc, n, sb):
+   sz = load64(n + 48)
+   gen_expr(cc, load64(n + 16))
+   emit_push(cc, 0)
+   gen_expr(cc, load64(n + 24))
+   emit_push(cc, 0)
+   gen_expr(cc, load64(n + 40))
+   emit_mov(cc, 3, 0)
+   emit_pop(cc, 2)
+   emit_pop(cc, 1)
+   emit(cc, sb | 960495685)
+   lp = new_label(cc)
+   fl = new_label(cc)
+   dn = new_label(cc)
+   place_label(cc, lp)
+   emit(cc, sb | 140508192)
+   emit(cc, 3942973471)
+   emit_branch(cc, 3 + 1, fl)
+   emit(cc, sb | 134544419)
+   emit(cc, 1895825567)
+   emit_branch(cc, 3 + 1, lp)
+   emit(cc, 3531604000)
+   emit_branch(cc, 0, dn)
+   place_label(cc, fl)
+   emit(cc, 3573759839)
+   emit_store(cc, 0, 2, sz)
+   emit(cc, 3531603968)
+   return place_label(cc, dn)
+
+fun gen_af(cc, n):
+   w = load64(n + 32)
+   if (w == 127) | (w == 128):
+      return gen_fma(cc, n, w)
+   sb = atom_sz(load64(n + 48)) << 30
+   if w == 121:
+      gen_expr(cc, load64(n + 16))
+      emit_mov(cc, 1, 0)
+      emit(cc, sb | 148896800)
+      return emit_extend(cc, load64(n + 8))
+   if (w == 120) | (w == 122):
+      gen_expr(cc, load64(n + 16))
+      emit_push(cc, 0)
+      gen_expr(cc, load64(n + 24))
+      emit_mov(cc, 2, 0)
+      emit_pop(cc, 1)
+      return emit(cc, sb | 144702498)
+   if w == 123:
+      return gen_cas(cc, n, sb)
+   gen_expr(cc, load64(n + 16))
+   emit_push(cc, 0)
+   gen_expr(cc, load64(n + 24))
+   emit_mov(cc, 2, 0)
+   emit_pop(cc, 1)
+   lp = new_label(cc)
+   place_label(cc, lp)
+   emit(cc, sb | 140508192)
+   if w == 124:
+      emit(cc, 2332164099)
+   if w == 125:
+      emit(cc, 3405905923)
+   if w == 126:
+      emit_mov(cc, 3, 2)
+   emit(cc, sb | 134544419)
+   emit(cc, 1895825567)
+   emit_branch(cc, 3 + 1, lp)
+   return emit_extend(cc, load64(n + 8))
+
 fun gen_other(cc, n):
    k = load64(n)
    if k == 29:
@@ -6637,6 +6812,8 @@ fun gen_other(cc, n):
    if k == 45:
       gen_list(cc, load64(n + 32))
       return gen_expr(cc, load64(n + 16))
+   if k == 46:
+      return gen_af(cc, n)
    die_at(cc, load64(n + 64), "internal: unknown expression")
    return 0
 # ---------------------------------------------------------------- calls (AAPCS64)
@@ -7707,7 +7884,7 @@ fun harmless_f(a):
       return 1
    if starts(a, "-funroll-") | starts(a, "-fno-unroll-") | starts(a, "-finline") | starts(a, "-fno-inline"):
       return 1
-   if starts(a, "-fno-sanitize") | starts(a, "-fno-builtin-"):
+   if starts(a, "-fno-sanitize") | starts(a, "-fno-builtin-") | starts(a, "-ffp-contract="):
       return 1
    if in_words(" -fno-builtin -fbuiltin -fno-common -fcommon -fno-strict-aliasing -fstrict-aliasing -fno-strict-overflow -fstrict-overflow -fwrapv -fno-delete-null-pointer-checks -fdelete-null-pointer-checks -fomit-frame-pointer -fno-omit-frame-pointer", a):
       return 1
