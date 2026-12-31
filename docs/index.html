@@ -20,4 +20,13 @@ h1{margin:0 0 8px;font-size:28px;color:#fff}
 <img class="page" src="assets/findings/page-02.png" alt="Page 2">
 <img class="page" src="assets/findings/page-03.png" alt="Page 3">
 <img class="page" src="assets/findings/page-04.png" alt="Page 4">
+<section class="card" style="margin:24px 0"><style>#rt{width:100%;border-collapse:collapse;font-size:14px}#rt td,#rt th{padding:6px 4px;text-align:right}#rt td:first-child,#rt th:first-child{text-align:left}</style>
+<div class="k">Reserve RAM Last — 60.8 MB SurfaceFlinger.cpp (rc=48)</div>
+<p>Deferring allocation beat eager 32 MB RAM by +29.8% (11.2x less RSS), and non-optimizing Inquisition beat eager Clang -O2.</p>
+<table id="rt"><tr><th>Mode</th><th>Min</th><th>Med</th><th>MB/s</th><th>RSS</th></tr>
+<tr><td><b>lazy_last</b> (-O2, RAM last)</td><td>69.62ms</td><td><b>86.74ms</b></td><td><b>700.9</b></td><td><b>3,212 KB</b></td></tr>
+<tr><td><b>inq_bell</b> (Inq, no opt)</td><td>78.49ms</td><td><b>100.17ms</b></td><td><b>607.0</b></td><td><b>3,132 KB</b></td></tr>
+<tr><td>eager_32M (-O2, 32MB first)</td><td>93.64ms</td><td>112.61ms</td><td>539.9</td><td>35,944 KB</td></tr>
+</table></section>
+
 </main></body></html>
