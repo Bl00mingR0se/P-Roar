@@ -18,10 +18,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p /tmp/inq /tmp/out
-          gh release download v2.0.2-preview -R Bl00mingR0se/Inquisition-language -p 'inq-arm64-*' -p inq_mac_arm64 -p inq_win64 -p SHA256SUMS.txt -D /tmp/inq
+          gh release download v2.0.2-preview -R Bl00mingR0se/Inquisition-language -p 'inq-arm64-*' -p SHA256SUMS.txt -D /tmp/inq
           cd /tmp/inq && sha256sum -c --ignore-missing SHA256SUMS.txt
           for k in checker lex parse driver; do cp "inq-arm64-$k" "inq_$k"; done
           cp inq-arm64-emit inq_arm64 && chmod +x inq_*
+          for e in inq_mac_arm64 inq_win64; do gh api -H "Accept: application/vnd.github.raw" repos/Bl00mingR0se/Inquisition-language/contents/selfhost/$e.inq?ref=v2.0.2-preview > $e.inq && ./inq_driver --emit-arm64 $e.inq $e && chmod +x $e; done
       - name: Build all probes + run Linux
         run: |
           set -euo pipefail
