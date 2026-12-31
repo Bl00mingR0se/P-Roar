@@ -2432,6 +2432,9 @@ fun enum_decl(cc):
    tag = 0
    if tk_ident(cur_tok(cc)) == 1:
       tag = load64(advance(cc) + 8)
+   base = 0
+   if consume(cc, 58) == 1:
+      base = typename(cc)
    if (tag != 0) & (is_p(cc, 123) == 0):
       b = load64(tag + 40)
       if b == 0:
@@ -2473,6 +2476,10 @@ fun enum_decl(cc):
    else:
       if hi > 2147483647:
          store64(ty + 24, 1)
+   if base != 0:
+      store64(ty + 8, load64(base + 8))
+      store64(ty + 16, load64(base + 16))
+      store64(ty + 24, load64(base + 24))
    attributes(cc, a)
    if tag != 0:
       store64(ty + 72, tag)
