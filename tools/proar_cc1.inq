@@ -6664,7 +6664,7 @@ fun emit_cset(cc, cond):
 # branch to label when the value of n is zero (want 0) or non-zero (want 1)
 fun gen_branch_on(cc, n, want, label):
    k = load64(n)
-   if k >= 25:
+   if (k >= 25) & (k <= 28):
       lt = load64(load64(n + 16) + 8)
       if is_flonum(lt) == 0:
          gen_operands(cc, n)
