@@ -1988,7 +1988,7 @@ fun jc_build(boot, argv):
    jc_say("proar_jc built ", nfiles - nrefused, "")
    jc_say(" of ", nfiles, " files")
    if java_only == 0:
-      jc_say(", peak RAM ", load64(peak_own) / 1024, " MB")
+      jc_say(", peak RAM ", load64(peak_own), " KB")
       jc_say(", ", t1 - t0, " ms")
    j_eput("\n")
    if nrefused == 0:

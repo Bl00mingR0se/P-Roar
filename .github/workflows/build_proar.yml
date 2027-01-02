@@ -90,6 +90,7 @@ jobs:
           python3 tests/check_precedence.py tools/proar_jc.inq
           python3 tests/cc1/check_names.py tools/proar_jc.inq
           python3 tests/core/check_jc.py "$PWD/inq_driver --emit-arm64"
+          python3 tests/core/check_jc_build.py "$PWD/inq_driver --emit-arm64"
 
       - name: DEX writer against dexdump, and save the files for Android
         run: |
