@@ -243,6 +243,31 @@ def main():
             got = run("extract", path, j("fzout%d" % i))
             if got.returncode not in (0, 1):
                 fail("damaged input %d: rc=%d %r" % (i, got.returncode, got.stderr[:100]))
+        # an Android library: only the 64-bit ARM folder under jni/ is written
+        def library(name, names):
+            with open(j(name), "wb") as f:
+                with zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED) as z:
+                    for n in names:
+                        z.writestr(n, n * 50)
+            return j(name)
+
+        aar = library("fat.aar", ["classes.jar", "jni/arm64-v8a/a.so", "jni/armeabi-v7a/a.so",
+                                  "jni/x86/a.so", "jni/x86_64/a.so", "assets/x86/kept.txt"])
+        got = run("extract-arm64", aar, j("fat"))
+        files = sorted(k for k, v in tree(j("fat")).items() if v is not None)
+        if got.returncode != 0 or files != ["assets/x86/kept.txt", "classes.jar", "jni/arm64-v8a/a.so"]:
+            fail("extract-arm64: rc=%d %r %r" % (got.returncode, got.stderr[:200], files))
+        got = run("extract-arm64", library("old.aar", ["jni/armeabi-v7a/a.so"]), j("old"))
+        if got.returncode != 1 or "no arm64 native code" not in got.stderr:
+            fail("a 32-bit only library: rc=%d %r" % (got.returncode, got.stderr[:200]))
+        got = run("extract-arm64", library("plain.aar", ["classes.jar"]), j("plain"))
+        if got.returncode != 0:
+            fail("a library with no native code: %r" % got.stderr[:200])
+        with open(j("notzip.aar"), "wb") as f:
+            f.write(g)
+        got = run("extract-arm64", j("notzip.aar"), j("notzip"))
+        if got.returncode != 1 or "not an Android library" not in got.stderr:
+            fail("a tar.gz as a library: rc=%d %r" % (got.returncode, got.stderr[:200]))
         os.mkdir(j("there"))
         got = run("extract", j("s.zip"), j("there"))
         if got.returncode != 1 or "must be new" not in got.stderr:

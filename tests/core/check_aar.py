@@ -243,6 +243,20 @@ for name, modules in [("many", None), ("manyjvm", "manifest, res, jvm, java, dex
         got = set(zipfile.ZipFile(os.path.join(d, "out.apk")).namelist())
         check("many/0.txt" in got and "many/559.txt" in got, name + ": library files missing from the APK")
 
+# only the 64-bit ARM code of a library is even written to disk
+fat = zipped({"AndroidManifest.xml": manifest, "jni/arm64-v8a/libfat.so": so,
+              "jni/armeabi-v7a/libfat.so": so, "jni/x86/libfat.so": so, "jni/x86_64/libfat.so": so})
+d = app("appfat", {"mylib.aar": aar, "tool.jar": zipped(tool_entries), "fat.aar": fat})
+r = build(d)
+check(r.returncode == 0, "fat library build failed:\n" + r.stdout[-700:] + r.stderr[-1200:])
+if r.returncode == 0:
+    on_disk = sorted(os.path.basename(root) for root, _, files in os.walk(os.path.join(d, "Compile"))
+                     if os.path.basename(os.path.dirname(root)) == "jni" and files)
+    check(set(on_disk) == {"arm64-v8a"}, "CPU types unpacked: %r" % on_disk)
+    packed = [n for n in zipfile.ZipFile(os.path.join(d, "out.apk")).namelist() if n.startswith("lib/")]
+    check("lib/arm64-v8a/libfat.so" in packed and all(n.startswith("lib/arm64-v8a/") for n in packed),
+          "CPU types packed: %r" % packed)
+
 # a library with only 32-bit native code is refused
 r = build(app("app32", {"old.aar": zipped({"AndroidManifest.xml": manifest, "jni/armeabi-v7a/libold.so": so})}))
 check(r.returncode != 0 and "no arm64 native code" in r.stdout + r.stderr, "32-bit only library: " + r.stdout + r.stderr)

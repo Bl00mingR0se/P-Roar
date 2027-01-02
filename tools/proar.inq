@@ -1078,7 +1078,7 @@ fun p_cut_line(s):
 
 fun p_unpack(st, file, dir):
    av = p_args(p_module(st, "proar_unpack"))
-   p_add2(av, "extract", file)
+   p_add2(av, "extract-arm64", file)
    p_add(av, dir)
    if p_run(st, av, 0) != 0:
       p_halt("cannot unpack the library ", file, "the message above says why")

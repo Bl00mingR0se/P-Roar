@@ -3,6 +3,7 @@
 # proar_unpack: checks and unpacks source archives, in pure Inquisition.
 #
 #   proar_unpack sha256 FILE        prints "HASH  FILE"
+#   proar_unpack extract-arm64 FILE DIR   an .aar, without other CPUs' code
 #   proar_unpack extract FILE DIR   unpacks a .zip, .tar.gz or .tar into the
 #                                   new folder DIR
 #
@@ -632,7 +633,24 @@ fun create_in(dir, name, mode):
    return fd
 
 # ---------------------------------------------------------------- zip
-fun unzip(p, size, dir):
+fun begins(s, pre):
+   i = 0
+   cyc load8(pre + i) != 0:
+      if load8(s + i) != load8(pre + i):
+         return 0
+      i = i + 1
+   return 1
+
+fun finishes(s, suf):
+   n = slen(s)
+   m = slen(suf)
+   if m > n:
+      return 0
+   return begins(s + n - m, suf)
+
+# only64: an Android library keeps native code for several CPU types under
+# jni/; only the 64-bit ARM folder is written out
+fun unzip(p, size, dir, only64):
    z = z_new()
    e = 0 - 1
    i = size - 22
@@ -650,6 +668,8 @@ fun unzip(p, size, dir):
    if count == 65535 or q == 4294967295:
       halt("zip64 archives are not supported yet", "")
    k = 0
+   native = 0
+   arm = 0
    cyc k < count:
       if q + 46 > size:
          halt("the zip central directory is damaged", "")
@@ -678,38 +698,49 @@ fun unzip(p, size, dir):
          halt("a path in the archive is too long", "")
       mcopy(name, p + q + 46, nlen)
       check_name(name)
-      unix = 0
-      if (made >> 8) == 3:
-         unix = attrs >> 16
-      if load8(name + nlen - 1) == 47:
-         syscall(215, make_dirs(dir, name, 1), 8192)
-      else:
-         perm = 420
-         if (unix & 73) != 0 and (unix & 61440) != 40960:
-            perm = 493
-         fd = create_in(dir, name, perm)
-         if method == 0:
-            if csize != usize:
-               halt("a stored entry has the wrong size: ", name)
-            write_all(fd, p + data, csize)
-            c = 4294967295
-            t = load64(z + 88)
-            j = 0
-            cyc j < csize:
-               c = load64(t + ((c ^ load8(p + data + j)) & 255) * 8) ^ (c >> 8)
-               j = j + 1
-            if (c ^ 4294967295) != crc:
-               halt("checksum mismatch in ", name)
+      drop = 0
+      if only64 == 1 and begins(name, "jni/") == 1:
+         if finishes(name, ".so") == 1:
+            native = 1
+         if begins(name, "jni/arm64-v8a/") == 0:
+            drop = 1
+         elif finishes(name, ".so") == 1:
+            arm = 1
+      if drop == 0:
+         unix = 0
+         if (made >> 8) == 3:
+            unix = attrs >> 16
+         if load8(name + nlen - 1) == 47:
+            syscall(215, make_dirs(dir, name, 1), 8192)
          else:
-            if method != 8:
-               halt("unsupported compression in the zip: ", name)
-            inflate(z, p + data, csize, fd)
-            if load64(z + 80) != crc or load64(z + 64) != usize:
-               halt("checksum mismatch in ", name)
-         syscall(57, fd)
+            perm = 420
+            if (unix & 73) != 0 and (unix & 61440) != 40960:
+               perm = 493
+            fd = create_in(dir, name, perm)
+            if method == 0:
+               if csize != usize:
+                  halt("a stored entry has the wrong size: ", name)
+               write_all(fd, p + data, csize)
+               c = 4294967295
+               t = load64(z + 88)
+               j = 0
+               cyc j < csize:
+                  c = load64(t + ((c ^ load8(p + data + j)) & 255) * 8) ^ (c >> 8)
+                  j = j + 1
+               if (c ^ 4294967295) != crc:
+                  halt("checksum mismatch in ", name)
+            else:
+               if method != 8:
+                  halt("unsupported compression in the zip: ", name)
+               inflate(z, p + data, csize, fd)
+               if load64(z + 80) != crc or load64(z + 64) != usize:
+                  halt("checksum mismatch in ", name)
+            syscall(57, fd)
       syscall(215, name, 8192)
       q = q + 46 + nlen + u16(p + q + 30) + u16(p + q + 32)
       k = k + 1
+   if native == 1 and arm == 0:
+      halt("this library has no arm64 native code", "")
    return count
 
 # ---------------------------------------------------------------- tar
@@ -942,7 +973,7 @@ fun gunzip(p, size, tar):
    syscall(57, fd)
    return 0
 
-fun extract(file, dir):
+fun extract(file, dir, only64):
    sizep = alloc(4096)
    p = map_file(file, sizep)
    size = load64(sizep)
@@ -951,8 +982,10 @@ fun extract(file, dir):
    if syscall(34, 0 - 100, dir, 493) < 0:
       halt("the folder must be new: ", dir)
    if load8(p) == 80 and load8(p + 1) == 75:
-      unzip(p, size, dir)
+      unzip(p, size, dir, only64)
       return 0
+   if only64 == 1:
+      halt("not an Android library: ", file)
    if load8(p) == 31 and load8(p + 1) == 139:
       tar = cat(dir, ".tar.tmp", "")
       syscall(35, 0 - 100, tar, 0)
@@ -982,9 +1015,12 @@ fun run(argc, argv):
          return 0
    if argc == 4:
       if same(load64(argv + 8), "extract") == 1:
-         extract(load64(argv + 16), load64(argv + 24))
+         extract(load64(argv + 16), load64(argv + 24), 0)
          return 0
-   err("usage: proar_unpack sha256 FILE\n       proar_unpack extract ARCHIVE NEWDIR\n")
+      if same(load64(argv + 8), "extract-arm64") == 1:
+         extract(load64(argv + 16), load64(argv + 24), 1)
+         return 0
+   err("usage: proar_unpack sha256 FILE\n       proar_unpack extract ARCHIVE NEWDIR\n       proar_unpack extract-arm64 LIBRARY.aar NEWDIR\n")
    return 2
 
 fun main_entry():
