@@ -284,6 +284,11 @@ jobs:
       - name: Build an app with .aar and .jar libraries, with the real d8
         run: python3 tests/core/check_aar.py "$HOME/proar-bin"
 
+      # EVLC's rebuilt libvlc, fetched from its release by --need and checked
+      # against the SHA-256 EVLC pins; the real d8 makes its DEX here
+      - name: Build an app around the rebuilt libvlc, fetched by --need
+        run: python3 tests/core/check_need_libvlc.py "$HOME/proar-bin"
+
       # The emulator needs hardware virtualization; the job's user may not use it by default.
       - name: Allow the job to use KVM
         run: |
