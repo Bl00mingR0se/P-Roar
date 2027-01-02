@@ -19,6 +19,12 @@
 #
 # Usage:
 #   proar_jc INPUT.java [-o OUTDIR]
+#   proar_jc --build OUTDIR [--core DIR] [--fetch SCRIPT] [--java-only] [--no-lean] FILE.java...
+#
+# --build compiles each file with this compiler in its own child process. Files
+# it refuses (exit 1) go to javac from the Java runtime kept in DIR (default
+# Compile/core/java), which SCRIPT fetches the first time it is needed. A crash
+# of this compiler stops the build: javac must never hide a compiler fault.
 #
 # NOTE: in Inquisition, & and | evaluate BOTH sides; guards use and/or.
 
@@ -1806,29 +1812,7 @@ fun compile_and_emit(st, in_path, out_len):
 # 12. CLI Entry Point
 # =====================================================================
 
-fun jc_main():
-   # the argument list needs memory before the input's size is known
-   boot = j_map(1048576)
-   store64(boot + 0, boot + 256)
-   store64(boot + 8, boot + 1048576)
-   argv = j_argv(boot)
-   in_path = load64(argv + 8)
-   if in_path == 0:
-      j_eput("usage: proar_jc INPUT.java [-o OUTDIR]\n")
-      return 2
-   out_dir = "."
-   i = 2
-   cyc load64(argv + i * 8) != 0:
-      a = load64(argv + i * 8)
-      if j_same(a, "-o") != 0:
-         nxt = load64(argv + i * 8 + 8)
-         if nxt == 0:
-            j_halt("missing argument after -o", 0)
-         out_dir = nxt
-         i = i + 2
-      else:
-         j_halt_s("unknown option ", a, 0)
-
+fun jc_one(boot, in_path, out_dir):
    len_box = j_alloc(boot, 16)
    src = j_read_file(in_path, len_box)
    slen = load64(len_box)
@@ -1855,5 +1839,242 @@ fun jc_main():
    out_path = j_join(st, j_join(st, j_join(st, out_dir, "/"), load64(st + 80)), ".class")
    j_write_file(st, out_path, out, load64(out_len))
    return 0
+
+
+# =====================================================================
+# 13. Build mode: this compiler first, javac only for what it refuses
+# =====================================================================
+
+fun jc_now_ms(buf):
+   syscall(113, 1, buf)
+   return load64(buf) * 1000 + load64(buf + 8) / 1000000
+
+fun jc_environ(st):
+   fd = syscall(56, 0 - 100, "/proc/self/environ", 0, 0)
+   if fd < 0:
+      j_halt("cannot read the environment", 0)
+   data = j_alloc(st, 131072)
+   n = 0
+   done = 0
+   cyc done == 0:
+      r = syscall(63, fd, data + n, 131071 - n)
+      if r <= 0:
+         done = 1
+      else:
+         n = n + r
+   syscall(57, fd)
+   list = j_alloc(st, 8192)
+   cnt = 0
+   i = 0
+   cyc i < n:
+      if cnt >= 1000:
+         j_halt("environment too large", 0)
+      store64(list + cnt * 8, data + i)
+      cnt = cnt + 1
+      cyc load8(data + i) != 0:
+         i = i + 1
+      i = i + 1
+   store64(list + cnt * 8, 0)
+   return list
+
+fun jc_exists(path):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      return 0
+   syscall(57, fd)
+   return 1
+
+# wait for one child; returns its exit code (128 + signal if it was killed)
+# and raises peak[0] to its peak resident memory in KB
+fun jc_wait(pid, info, peak):
+   r = syscall(260, pid, info, 0, info + 64)
+   if r != pid:
+      j_halt("wait failed", 0)
+   kb = load64(info + 96)
+   if kb > load64(peak):
+      store64(peak, kb)
+   low = load8(info)
+   if low == 0:
+      return load8(info + 1)
+   return 128 + (low & 127)
+
+fun jc_spawn(argv, envp):
+   pid = syscall(220, 17, 0, 0, 0, 0)
+   if pid < 0:
+      j_halt("cannot start a child process", 0)
+   if pid == 0:
+      syscall(221, load64(argv), argv, envp)
+      j_halt_s("cannot run ", load64(argv), 0)
+   return pid
+
+fun jc_say(label, value, unit):
+   j_eput(label)
+   j_put_num(value)
+   j_eput(unit)
+   return 0
+
+fun jc_build(boot, argv):
+   out_dir = load64(argv + 16)
+   if out_dir == 0:
+      j_halt("missing output folder after --build", 0)
+   core = "Compile/core/java"
+   fetch = 0
+   java_only = 0
+   lean = 1
+   files = j_alloc(boot, 8192)
+   nfiles = 0
+   i = 3
+   cyc load64(argv + i * 8) != 0:
+      a = load64(argv + i * 8)
+      used = 1
+      if j_same(a, "--core") != 0:
+         core = load64(argv + i * 8 + 8)
+         used = 2
+      else:
+         if j_same(a, "--fetch") != 0:
+            fetch = load64(argv + i * 8 + 8)
+            used = 2
+         else:
+            if j_same(a, "--java-only") != 0:
+               java_only = 1
+            else:
+               if j_same(a, "--no-lean") != 0:
+                  lean = 0
+               else:
+                  if load8(a) == 45:
+                     j_halt_s("unknown option ", a, 0)
+                  store64(files + nfiles * 8, a)
+                  nfiles = nfiles + 1
+      if used == 2:
+         if load64(argv + i * 8 + 8) == 0:
+            j_halt_s("missing value after ", a, 0)
+      i = i + used
+   if nfiles == 0:
+      j_halt("--build needs at least one .java file", 0)
+   syscall(34, 0 - 100, out_dir, 493)
+
+   info = j_alloc(boot, 512)
+   peak_own = j_alloc(boot, 16)
+   peak_java = j_alloc(boot, 16)
+   store64(peak_own, 0)
+   store64(peak_java, 0)
+   refused = j_alloc(boot, 8192)
+   nrefused = 0
+   t0 = jc_now_ms(info)
+   i = 0
+   cyc i < nfiles:
+      f = load64(files + i * 8)
+      take = 1
+      if java_only == 0:
+         pid = syscall(220, 17, 0, 0, 0, 0)
+         if pid < 0:
+            j_halt("cannot start a child process", 0)
+         if pid == 0:
+            syscall(94, jc_one(boot, f, out_dir))
+         code = jc_wait(pid, info, peak_own)
+         if code == 0:
+            take = 0
+         else:
+            if code != 1:
+               jc_say("proar_jc crashed (code ", code, ") on ")
+               j_eput(f)
+               j_eput("\n")
+               syscall(94, 1)
+      if take != 0:
+         store64(refused + nrefused * 8, f)
+         nrefused = nrefused + 1
+      i = i + 1
+   t1 = jc_now_ms(info)
+   jc_say("proar_jc built ", nfiles - nrefused, "")
+   jc_say(" of ", nfiles, " files")
+   if java_only == 0:
+      jc_say(", peak RAM ", load64(peak_own) / 1024, " MB")
+      jc_say(", ", t1 - t0, " ms")
+   j_eput("\n")
+   if nrefused == 0:
+      j_eput("java was not started\n")
+      return 0
+
+   envp = jc_environ(boot)
+   launcher = j_join(boot, core, "/javac-run")
+   if jc_exists(launcher) == 0:
+      if fetch == 0:
+         j_halt_s("no Java in ", core, 0)
+      fargs = j_alloc(boot, 64)
+      store64(fargs, fetch)
+      store64(fargs + 8, core)
+      store64(fargs + 16, 0)
+      scratch = j_alloc(boot, 16)
+      store64(scratch, 0)
+      code = jc_wait(jc_spawn(fargs, envp), info, scratch)
+      if code != 0:
+         jc_say("fetching Java failed (code ", code, ")\n")
+         return 1
+      if jc_exists(launcher) == 0:
+         j_halt_s("fetch finished but there is no ", launcher, 0)
+
+   jargs = j_alloc(boot, (nrefused + 16) * 8)
+   n = 0
+   store64(jargs + n * 8, launcher)
+   n = n + 1
+   if lean != 0:
+      store64(jargs + n * 8, "-XX:+UseSerialGC")
+      store64(jargs + n * 8 + 8, "-XX:TieredStopAtLevel=1")
+      store64(jargs + n * 8 + 16, "-Xms4m")
+      store64(jargs + n * 8 + 24, "-XX:MinHeapFreeRatio=5")
+      store64(jargs + n * 8 + 32, "-XX:MaxHeapFreeRatio=10")
+      n = n + 5
+   store64(jargs + n * 8, "-m")
+   store64(jargs + n * 8 + 8, "jdk.compiler/com.sun.tools.javac.Main")
+   store64(jargs + n * 8 + 16, "-d")
+   store64(jargs + n * 8 + 24, out_dir)
+   store64(jargs + n * 8 + 32, "-cp")
+   store64(jargs + n * 8 + 40, out_dir)
+   n = n + 6
+   i = 0
+   cyc i < nrefused:
+      store64(jargs + n * 8, load64(refused + i * 8))
+      n = n + 1
+      i = i + 1
+   store64(jargs + n * 8, 0)
+   t0 = jc_now_ms(info)
+   code = jc_wait(jc_spawn(jargs, envp), info, peak_java)
+   t1 = jc_now_ms(info)
+   jc_say("javac built ", nrefused, " files")
+   jc_say(", peak RAM ", load64(peak_java) / 1024, " MB")
+   jc_say(", ", t1 - t0, " ms")
+   jc_say(", exit ", code, "\n")
+   return code
+
+# =====================================================================
+# 14. Entry
+# =====================================================================
+
+fun jc_main():
+   # the argument list needs memory before the input's size is known
+   boot = j_map(1048576)
+   store64(boot + 0, boot + 256)
+   store64(boot + 8, boot + 1048576)
+   argv = j_argv(boot)
+   in_path = load64(argv + 8)
+   if in_path == 0:
+      j_eput("usage: proar_jc INPUT.java [-o OUTDIR]\n")
+      return 2
+   if j_same(in_path, "--build") != 0:
+      return jc_build(boot, argv)
+   out_dir = "."
+   i = 2
+   cyc load64(argv + i * 8) != 0:
+      a = load64(argv + i * 8)
+      if j_same(a, "-o") != 0:
+         nxt = load64(argv + i * 8 + 8)
+         if nxt == 0:
+            j_halt("missing argument after -o", 0)
+         out_dir = nxt
+         i = i + 2
+      else:
+         j_halt_s("unknown option ", a, 0)
+
+   return jc_one(boot, in_path, out_dir)
 
 syscall(94, jc_main())
