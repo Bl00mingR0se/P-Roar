@@ -80,10 +80,165 @@ fun ptool_set_span(buf, eoff, data_off, data_len):
 fun ptool_calc_total(data_bytes, entry_count):
    return 16 + data_bytes + entry_count * 16
 
-# No command line yet: only the functions above. Running it is a failure, so
-# that nothing can take it for a step that worked.
-fun main():
-   syscall(64, 2, "ptool_pack: not written yet, nothing was done\n", 46)
-   return 2
+# ---- command line ----
+# usage: ptool_pack OUT.ptool MODID:KIND:FILE...
+# MODID is 1 to 65535, KIND is 1 (.inq source) or 2 (native slice). Payloads are
+# streamed, the directory follows them, and the header is stamped last. The file
+# appears under its own name only when all of it was written.
+fun k_len(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
 
-syscall(94, main())
+fun k_say(s):
+   syscall(64, 2, s, k_len(s))
+   return 0
+
+# k_tmp holds the unfinished file, removed on any failure
+fun k_halt(tmp, why, detail):
+   k_say("ptool_pack halt! ")
+   k_say(why)
+   k_say(detail)
+   k_say("\n  nothing was written\n")
+   if tmp != 0:
+      syscall(35, 0 - 100, tmp, 0)
+   syscall(94, 1)
+   return 0
+
+fun k_alloc(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if p < 0:
+      k_halt(0, "out of memory", "")
+   return p
+
+fun k_write(tmp, fd, buf, n):
+   done = 0
+   cyc done < n:
+      w = syscall(64, fd, buf + done, n - done)
+      if w <= 0:
+         k_halt(tmp, "cannot write ", tmp)
+      done = done + w
+   return 0
+
+# decimal number at s ending in ':'; returns the place after the ':' or 0
+fun k_number(s, outp, most):
+   i = 0
+   v = 0
+   cyc load8(s + i) >= 48 and load8(s + i) <= 57:
+      v = v * 10 + load8(s + i) - 48
+      if v > most:
+         return 0
+      i = i + 1
+   if i == 0 or load8(s + i) != 58:
+      return 0
+   store64(outp, v)
+   return s + i + 1
+
+fun k_main():
+   cmd = k_alloc(1048576)
+   fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
+   if fd < 0:
+      k_halt(0, "cannot read the command line", "")
+   total = 0
+   done = 0
+   cyc done == 0:
+      r = syscall(63, fd, cmd + total, 1048575 - total)
+      if r <= 0:
+         done = 1
+      else:
+         total = total + r
+   syscall(57, fd)
+   if total >= 1048575:
+      k_halt(0, "too many arguments", "")
+   args = k_alloc(524288)
+   argc = 0
+   i = 0
+   cyc i < total:
+      if argc >= 65000:
+         k_halt(0, "too many entries", "")
+      store64(args + argc * 8, cmd + i)
+      argc = argc + 1
+      cyc i < total and load8(cmd + i) != 0:
+         i = i + 1
+      i = i + 1
+   if argc < 3:
+      k_say("usage: ptool_pack OUT.ptool MODID:KIND:FILE...\n")
+      return 2
+   out = load64(args + 8)
+   n = k_len(out)
+   if n == 0 or n > 4000:
+      k_halt(0, "bad output name", "")
+   tmp = k_alloc(8192)
+   copy_bytes(tmp, out, n)
+   copy_bytes(tmp + n, ".tmp", 5)
+   count = argc - 2
+   cap = 16 + count * 16
+   table = k_alloc(cap)
+   ids = k_alloc(count * 16)
+   ofd = syscall(56, 0 - 100, tmp, 577, 420)
+   if ofd < 0:
+      k_halt(0, "cannot create ", tmp)
+   buf = k_alloc(65536)
+   hdr = k_alloc(4096)
+   k_write(tmp, ofd, hdr, 16)
+   at = 16
+   e = 0
+   cyc e < count:
+      item = load64(args + (e + 2) * 8)
+      num = k_alloc(4096)
+      rest = k_number(item, num, 65535)
+      if rest == 0 or load64(num) == 0:
+         k_halt(tmp, "entry must be MODID:KIND:FILE with MODID 1 to 65535: ", item)
+      mid = load64(num)
+      rest = k_number(rest, num, 2)
+      if rest == 0 or load64(num) == 0:
+         k_halt(tmp, "KIND must be 1 (source) or 2 (native): ", item)
+      kind = load64(num)
+      syscall(215, num, 4096)
+      j = 0
+      cyc j < e:
+         if load64(ids + j * 16) == mid and load64(ids + j * 16 + 8) == kind:
+            k_halt(tmp, "the same module and kind twice: ", item)
+         j = j + 1
+      store64(ids + e * 16, mid)
+      store64(ids + e * 16 + 8, kind)
+      ifd = syscall(56, 0 - 100, rest, 0, 0)
+      if ifd < 0:
+         k_halt(tmp, "cannot open ", rest)
+      start = at
+      more = 1
+      cyc more == 1:
+         r = syscall(63, ifd, buf, 65536)
+         if r < 0:
+            k_halt(tmp, "cannot read ", rest)
+         if r == 0:
+            more = 0
+         else:
+            k_write(tmp, ofd, buf, r)
+            at = at + r
+            if at > 4294000000:
+               k_halt(tmp, "the archive would pass 4 GB at ", rest)
+      syscall(57, ifd)
+      if at == start:
+         k_halt(tmp, "empty payload: ", rest)
+      eoff = ptool_write_entry(table, cap, 16, e)
+      if eoff == 0:
+         k_halt(tmp, "directory overflow", "")
+      ptool_set_entry(table, eoff, mid, kind)
+      ptool_set_span(table, eoff, start, at - start)
+      e = e + 1
+   k_write(tmp, ofd, table + 16, count * 16)
+   if ptool_write_header(hdr, 16, count, at) != 16:
+      k_halt(tmp, "cannot make the header", "")
+   if syscall(62, ofd, 0, 0) != 0:
+      k_halt(tmp, "cannot seek in ", tmp)
+   k_write(tmp, ofd, hdr, 16)
+   if syscall(82, ofd) != 0:
+      k_halt(tmp, "cannot flush ", tmp)
+   syscall(57, ofd)
+   if syscall(38, 0 - 100, tmp, 0 - 100, out) < 0:
+      k_halt(tmp, "cannot rename onto ", out)
+   return 0
+
+syscall(94, k_main())

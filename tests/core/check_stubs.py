@@ -5,8 +5,8 @@
 usage: check_stubs.py BINDIR SUFFIX [--runner CMD]"""
 import os, subprocess, sys
 
-STUBS = """proar_aidl proar_apex proar_avb proar_fetch proar_fs proar_hidl proar_iso
-proar_mod proar_pe proar_pkg proar_proto proar_rust proar_secsign proar_stage ptool_pack""".split()
+STUBS = """proar_aidl proar_apex proar_avb proar_fs proar_hidl proar_iso
+proar_pe proar_pkg proar_proto proar_rust proar_secsign""".split()
 
 
 def main():

@@ -82,6 +82,9 @@ jobs:
           chmod +x out/*-arm64
           python3 tests/core/check_stubs.py out -arm64
           python3 tests/core/check_java_dex.py "$PWD/inq_driver --emit-arm64"
+          python3 tests/check_precedence.py tools/proar_fetch.inq tools/proar_stage.inq tools/ptool_pack.inq tools/proar_mod.inq
+          python3 tests/cc1/check_names.py tools/proar_fetch.inq tools/proar_stage.inq tools/ptool_pack.inq tools/proar_mod.inq
+          python3 tests/core/check_glue.py "$PWD/inq_driver --emit-arm64"
           python3 tests/core/check_dropins.py out -arm64 --fetch
 
       - name: Java compiler against javac and java -Xverify:all

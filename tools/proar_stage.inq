@@ -36,10 +36,10 @@ fun stage_url_none():
 fun stage_url_local():
    return 1
 
-fun stage_url_git():
+fun stage_url_http():
    return 2
 
-fun stage_url_http():
+fun stage_url_git():
    return 3
 
 # --- Little-Endian u32 Helpers ---
@@ -128,63 +128,30 @@ fun stage_strip_u_prefix(buf, start, end):
    return start
 
 # --- Classify URL After Optional "-u:" Prefix ---
-# Returns: 0=none, 1=local, 2=git://, 3=http:// or https://
+# Returns: 0=none or refused, 1=local, 2=https://, 3=git://
+fun stage_at(buf, p, end, lit):
+   i = 0
+   cyc load8(lit + i) != 0:
+      if p + i >= end:
+         return 0
+      if load8(buf + p + i) != load8(lit + i):
+         return 0
+      i = i + 1
+   return 1
+
 fun stage_classify_url(buf, start, end):
    p = stage_strip_u_prefix(buf, start, end)
-   slen = end - p
-   if slen <= 0:
+   if end - p <= 0:
       return 0
-   # Check "git://" (6 bytes: 103,105,116,58,47,47)
-   if slen >= 6:
-      g0 = load8(buf + p)
-      g1 = load8(buf + p + 1)
-      g2 = load8(buf + p + 2)
-      g3 = load8(buf + p + 3)
-      g4 = load8(buf + p + 4)
-      g5 = load8(buf + p + 5)
-      if g0 == 103:
-         if g1 == 105:
-            if g2 == 116:
-               if g3 == 58:
-                  if g4 == 47:
-                     if g5 == 47:
-                        return 2
-   # Check "http://" (7 bytes)
-   if slen >= 7:
-      h0 = load8(buf + p)
-      h1 = load8(buf + p + 1)
-      h2 = load8(buf + p + 2)
-      h3 = load8(buf + p + 3)
-      h4 = load8(buf + p + 4)
-      h5 = load8(buf + p + 5)
-      h6 = load8(buf + p + 6)
-      if h0 == 104:
-         if h1 == 116:
-            if h2 == 116:
-               if h3 == 112:
-                  if h4 == 58:
-                     if h5 == 47:
-                        if h6 == 47:
-                           return 3
-   # Check "https://" (8 bytes)
-   if slen >= 8:
-      s0 = load8(buf + p)
-      s1 = load8(buf + p + 1)
-      s2 = load8(buf + p + 2)
-      s3 = load8(buf + p + 3)
-      s4 = load8(buf + p + 4)
-      s5 = load8(buf + p + 5)
-      s6 = load8(buf + p + 6)
-      s7 = load8(buf + p + 7)
-      if s0 == 104:
-         if s1 == 116:
-            if s2 == 116:
-               if s3 == 112:
-                  if s4 == 115:
-                     if s5 == 58:
-                        if s6 == 47:
-                           if s7 == 47:
-                              return 3
+   if stage_at(buf, p, end, "https://") == 1:
+      return 2
+   if stage_at(buf, p, end, "git://") == 1:
+      return 3
+   i = p
+   cyc i < end:
+      if stage_at(buf, i, end, "://") == 1:
+         return 0
+      i = i + 1
    return 1
 
 fun stage_bind_url(ctx, buf, start, end):
@@ -280,10 +247,460 @@ fun stage_is_done(ctx):
       return 1
    return 0
 
-# No command line yet: only the functions above. Running it is a failure, so
-# that nothing can take it for a step that worked.
-fun main():
-   syscall(64, 2, "proar_stage: not written yet, nothing was done\n", 47)
+# ---- command line ----
+# usage: proar_stage start DIR LIST    DIR/source, artifacts, assembly and state
+#        proar_stage next DIR          idle -> fetching, prints the item
+#        proar_stage staged DIR        fetching -> staged, a download is hashed
+#        proar_stage compiling DIR     staged -> compiling
+#        proar_stage chunked DIR NAME  artifacts/NAME moves to assembly/NAME
+#        proar_stage drop DIR          the download is deleted, on to the next
+#        proar_stage fail DIR          mark a failure, every file is kept
+#        proar_stage retry DIR         drop the bad download, do the item again
+#        proar_stage status DIR
+# LIST has one item per line: "-u:PATH" or "-u:https://... SHA256". The caller
+# downloads and compiles; a local source file is never deleted.
+fun t_len(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
+
+fun t_out(fd, s):
+   syscall(64, fd, s, t_len(s))
+   return 0
+
+fun t_halt(why, detail):
+   t_out(2, "proar_stage halt! ")
+   t_out(2, why)
+   t_out(2, detail)
+   t_out(2, "\n")
+   syscall(94, 1)
+   return 0
+
+fun t_alloc(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if p < 0:
+      t_halt("out of memory", "")
+   return p
+
+fun t_cat(a, b, c):
+   na = t_len(a)
+   nb = t_len(b)
+   nc = t_len(c)
+   out = t_alloc(na + nb + nc + 1)
+   stage_copy_line(out, a, 0, na)
+   stage_copy_line(out + na, b, 0, nb)
+   stage_copy_line(out + na + nb, c, 0, nc)
+   return out
+
+fun t_same(a, b):
+   i = 0
+   cyc load8(a + i) != 0 or load8(b + i) != 0:
+      if load8(a + i) != load8(b + i):
+         return 0
+      i = i + 1
+   return 1
+
+fun t_num(n):
+   out = t_alloc(32)
+   i = 30
+   v = n
+   done = 0
+   cyc done == 0:
+      q = v / 10
+      store8(out + i, 48 + v - q * 10)
+      v = q
+      i = i - 1
+      if v == 0:
+         done = 1
+   return out + i + 1
+
+fun t_exists(path):
+   if syscall(48, 0 - 100, path, 0) == 0:
+      return 1
+   return 0
+
+fun t_mkdir(path):
+   if syscall(34, 0 - 100, path, 493) < 0:
+      fd = syscall(56, 0 - 100, path, 49152, 0)
+      if fd < 0:
+         t_halt("cannot make folder ", path)
+      syscall(57, fd)
+   return 0
+
+# whole file, NUL padded; length to lenp
+fun t_read(path, cap, lenp):
+   buf = t_alloc(cap + 1)
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      t_halt("cannot open ", path)
+   total = 0
+   done = 0
+   cyc done == 0:
+      r = syscall(63, fd, buf + total, cap - total)
+      if r <= 0:
+         done = 1
+      else:
+         total = total + r
+   syscall(57, fd)
+   if total >= cap:
+      t_halt("file is too long: ", path)
+   store64(lenp, total)
+   return buf
+
+# written beside, flushed, renamed, and the folder flushed: a power cut leaves
+# the old file or the new one, never half of one
+fun t_save(dir, name, buf, n):
+   final = t_cat(dir, "/", name)
+   tmp = t_cat(final, ".tmp", "")
+   fd = syscall(56, 0 - 100, tmp, 577, 420)
+   if fd < 0:
+      t_halt("cannot create ", tmp)
+   done = 0
+   cyc done < n:
+      w = syscall(64, fd, buf + done, n - done)
+      if w <= 0:
+         t_halt("cannot write ", tmp)
+      done = done + w
+   if syscall(82, fd) != 0:
+      t_halt("cannot flush ", tmp)
+   syscall(57, fd)
+   if syscall(38, 0 - 100, tmp, 0 - 100, final) < 0:
+      t_halt("cannot rename onto ", final)
+   d = syscall(56, 0 - 100, dir, 16384, 0)
+   if d >= 0:
+      syscall(82, d)
+      syscall(57, d)
+   return 0
+
+# start of item idx (0-based); its end goes to endp
+fun t_item(list, len, idx, endp):
+   at = stage_skip_newlines(list, len, 0)
+   n = 0
+   cyc at < len:
+      stop_at = stage_next_line_end(list, len, at)
+      if n == idx:
+         store64(endp, stop_at)
+         return at
+      n = n + 1
+      at = stage_skip_newlines(list, len, stop_at)
+   return 0 - 1
+
+# check one line; returns its kind, path to pathp, hash (or 0) to hashp
+fun t_parse(line, pathp, hashp):
+   n = t_len(line)
+   if stage_has_u_prefix(line, 0, n) == 0:
+      t_halt("a line must start with -u: ", line)
+   i = 0
+   cyc i < n:
+      if load8(line + i) < 32 or load8(line + i) == 127:
+         t_halt("control character in: ", line)
+      i = i + 1
+   kind = stage_classify_url(line, 0, n)
+   if kind == 0:
+      t_halt("not a local path or https address: ", line)
+   if kind == 3:
+      t_halt("a git source is fetched whole, not file by file: ", line)
+   path = line + 3
+   hash = 0
+   if kind == 2:
+      i = 3
+      cyc i < n and load8(line + i) != 32:
+         i = i + 1
+      if n - i - 1 != 64:
+         t_halt("a download needs its SHA-256 after one space: ", line)
+      store8(line + i, 0)
+      hash = line + i + 1
+      i = 0
+      cyc i < 64:
+         c = load8(hash + i)
+         if c >= 65 and c <= 70:
+            c = c + 32
+            store8(hash + i, c)
+         if (c < 48 or c > 57) and (c < 97 or c > 102):
+            t_halt("not a SHA-256: ", hash)
+         i = i + 1
+   store64(pathp, path)
+   store64(hashp, hash)
+   return kind
+
+# the file name a download is saved under: letters, digits, . _ - only
+fun t_name(url):
+   n = 0
+   cyc load8(url + n) != 0 and load8(url + n) != 63 and load8(url + n) != 35:
+      n = n + 1
+   a = n
+   cyc a > 0 and load8(url + a - 1) != 47:
+      a = a - 1
+   k = n - a
+   if k == 0 or k > 200 or a <= 8:
+      t_halt("the address does not end in a file name: ", url)
+   out = t_alloc(k + 1)
+   i = 0
+   cyc i < k:
+      c = load8(url + a + i)
+      ok = 0
+      if (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57):
+         ok = 1
+      if c == 95:
+         ok = 1
+      if (c == 46 or c == 45) and i > 0:
+         ok = 1
+      if ok == 0:
+         t_halt("the file name in this address is not allowed: ", url)
+      store8(out + i, c)
+      i = i + 1
+   store8(out + k, 0)
+   return out
+
+# SHA-256 of a file, from proar_unpack beside this program
+fun t_sha(dir, file):
+   self = t_alloc(8192)
+   n = syscall(78, 0 - 100, "/proc/self/exe", self, 4096)
+   if n <= 0:
+      t_halt("cannot find my own folder", "")
+   cyc n > 0 and load8(self + n - 1) != 47:
+      n = n - 1
+   store8(self + n, 0)
+   tool = t_cat(self, "proar_unpack", "")
+   if syscall(48, 0 - 100, tool, 1) != 0:
+      t_halt("proar_unpack must be installed beside proar_stage: ", tool)
+   out = t_cat(dir, "/", "hash.out")
+   av = t_alloc(4096)
+   store64(av, tool)
+   store64(av + 8, "sha256")
+   store64(av + 16, file)
+   store64(av + 24, 0)
+   env = t_alloc(16)
+   status = t_alloc(4096)
+   pid = syscall(220, 17, 0, 0, 0, 0)
+   if pid == 0:
+      fd = syscall(56, 0 - 100, out, 577, 384)
+      syscall(24, fd, 1, 0)
+      syscall(221, tool, av, env)
+      syscall(94, 127)
+   if pid < 0:
+      t_halt("cannot start ", tool)
+   syscall(260, pid, status, 0, 0)
+   if load64(status) != 0:
+      t_halt("cannot hash ", file)
+   lenp = t_alloc(16)
+   text = t_read(out, 65536, lenp)
+   if load64(lenp) < 64:
+      t_halt("no hash for ", file)
+   store8(text + 64, 0)
+   syscall(35, 0 - 100, out, 0)
+   return text
+
+fun t_state_name(v):
+   if v == 0:
+      return "idle"
+   if v == 1:
+      return "fetching"
+   if v == 2:
+      return "staged"
+   if v == 3:
+      return "compiling"
+   if v == 4:
+      return "chunked"
+   if v == 6:
+      return "error"
+   return "unknown"
+
+fun t_need(ctx, want):
+   cur = stage_get_state(ctx)
+   if cur != want:
+      t_out(2, "proar_stage halt! the stage is ")
+      t_out(2, t_state_name(cur))
+      t_halt(", this step needs ", t_state_name(want))
+   return 0
+
+fun t_start(dir, listfile):
+   lenp = t_alloc(16)
+   list = t_read(listfile, 1048575, lenp)
+   len = load64(lenp)
+   endp = t_alloc(16)
+   count = 0
+   done = 0
+   cyc done == 0:
+      at = t_item(list, len, count, endp)
+      if at < 0:
+         done = 1
+      else:
+         line = t_alloc(load64(endp) - at + 1)
+         stage_copy_line(line, list, at, load64(endp))
+         pathp = t_alloc(16)
+         hashp = t_alloc(16)
+         kind = t_parse(line, pathp, hashp)
+         if kind == 2:
+            t_name(load64(pathp))
+         else:
+            if t_exists(load64(pathp)) == 0:
+               t_halt("no such file: ", load64(pathp))
+         count = count + 1
+   if count == 0:
+      t_halt("the list is empty: ", listfile)
+   if t_exists(dir) == 1 and t_exists(t_cat(dir, "/.proar-compile", "")) == 0:
+      t_halt("this folder was not made by P-Roar: ", dir)
+   if t_exists(t_cat(dir, "/stage.state", "")) == 1:
+      t_halt("a build is already under way here; finish it or clean it: ", dir)
+   t_mkdir(dir)
+   t_save(dir, ".proar-compile", "", 0)
+   t_mkdir(t_cat(dir, "/source", ""))
+   t_mkdir(t_cat(dir, "/artifacts", ""))
+   t_mkdir(t_cat(dir, "/assembly", ""))
+   t_save(dir, "stage.list", list, len)
+   ctx = t_alloc(64)
+   stage_init(ctx, 1, count)
+   t_save(dir, "stage.state", ctx, 64)
+   return 0
+
+fun t_step(cmd, dir, name):
+   lenp = t_alloc(16)
+   ctx = t_read(t_cat(dir, "/stage.state", ""), 65, lenp)
+   if load64(lenp) != 64:
+      t_halt("the saved state is damaged in ", dir)
+   list = t_read(t_cat(dir, "/stage.list", ""), 1048576, lenp)
+   len = load64(lenp)
+   state = stage_get_state(ctx)
+   idx = stage_get_queue_idx(ctx)
+   if t_same(cmd, "status") == 1:
+      t_out(1, t_state_name(state))
+      t_out(1, " ")
+      t_out(1, t_num(idx))
+      t_out(1, " of ")
+      t_out(1, t_num(stg_get_u32(ctx, 20)))
+      t_out(1, " done\n")
+      return 0
+   if t_same(cmd, "next") == 1:
+      t_need(ctx, 0)
+      if stage_is_done(ctx) == 1:
+         t_out(1, "done\n")
+         return 0
+   endp = t_alloc(16)
+   at = t_item(list, len, idx, endp)
+   if at < 0:
+      t_halt("no item is current; all are done in ", dir)
+   line = t_alloc(load64(endp) - at + 1)
+   stage_copy_line(line, list, at, load64(endp))
+   pathp = t_alloc(16)
+   hashp = t_alloc(16)
+   kind = t_parse(line, pathp, hashp)
+   path = load64(pathp)
+   file = path
+   if kind == 2:
+      file = t_cat(dir, "/source/", t_name(path))
+   if t_same(cmd, "next") == 1:
+      stage_transition(ctx, 0, 1)
+      stg_put_u32(ctx, 8, kind)
+      t_save(dir, "stage.state", ctx, 64)
+      if kind == 2:
+         t_out(1, "https ")
+      else:
+         t_out(1, "local ")
+      t_out(1, path)
+      t_out(1, " ")
+      t_out(1, file)
+      t_out(1, "\n")
+      return 0
+   if t_same(cmd, "staged") == 1:
+      t_need(ctx, 1)
+      if t_exists(file) == 0:
+         t_halt("the file is not there: ", file)
+      if kind == 2:
+         got = t_sha(dir, file)
+         if t_same(got, load64(hashp)) == 0:
+            stg_put_u32(ctx, 0, 6)
+            t_save(dir, "stage.state", ctx, 64)
+            t_halt("SHA-256 does not match, the file is kept for you to look at: ", file)
+      stage_transition(ctx, 1, 2)
+      t_save(dir, "stage.state", ctx, 64)
+      return 0
+   if t_same(cmd, "compiling") == 1:
+      t_need(ctx, 2)
+      stage_transition(ctx, 2, 3)
+      t_save(dir, "stage.state", ctx, 64)
+      return 0
+   if t_same(cmd, "chunked") == 1:
+      t_need(ctx, 3)
+      n = t_len(name)
+      i = 0
+      cyc i < n:
+         if load8(name + i) == 47:
+            t_halt("give the artifact's name, not a path: ", name)
+         i = i + 1
+      if n == 0 or t_same(name, ".") == 1 or t_same(name, "..") == 1:
+         t_halt("bad artifact name: ", name)
+      from = t_cat(dir, "/artifacts/", name)
+      to = t_cat(dir, "/assembly/", name)
+      if t_exists(from) == 0:
+         t_halt("no such artifact: ", from)
+      if syscall(276, 0 - 100, from, 0 - 100, to, 1) != 0:
+         t_halt("cannot move it; is there already one with that name? ", to)
+      stage_transition(ctx, 3, 4)
+      t_save(dir, "stage.state", ctx, 64)
+      return 0
+   if t_same(cmd, "drop") == 1:
+      t_need(ctx, 4)
+      if kind == 2 and t_exists(file) == 1:
+         if syscall(35, 0 - 100, file, 0) != 0:
+            t_halt("cannot delete ", file)
+      stage_drop_current(ctx)
+      t_save(dir, "stage.state", ctx, 64)
+      return 0
+   if t_same(cmd, "fail") == 1:
+      if state == 0:
+         t_halt("nothing is in progress in ", dir)
+      stg_put_u32(ctx, 0, 6)
+      t_save(dir, "stage.state", ctx, 64)
+      return 0
+   if t_same(cmd, "retry") == 1:
+      t_need(ctx, 6)
+      if kind == 2 and t_exists(file) == 1:
+         if syscall(35, 0 - 100, file, 0) != 0:
+            t_halt("cannot delete ", file)
+      stg_put_u32(ctx, 0, 0)
+      t_save(dir, "stage.state", ctx, 64)
+      return 0
+   t_halt("unknown step: ", cmd)
+   return 1
+
+fun t_main():
+   buf = t_alloc(65536)
+   fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
+   if fd < 0:
+      t_halt("cannot read the command line", "")
+   total = 0
+   done = 0
+   cyc done == 0:
+      r = syscall(63, fd, buf + total, 65535 - total)
+      if r <= 0:
+         done = 1
+      else:
+         total = total + r
+   syscall(57, fd)
+   if total >= 65535:
+      t_halt("arguments are too long", "")
+   args = t_alloc(524288)
+   argc = 0
+   i = 0
+   cyc i < total:
+      store64(args + argc * 8, buf + i)
+      argc = argc + 1
+      cyc i < total and load8(buf + i) != 0:
+         i = i + 1
+      i = i + 1
+   if argc >= 3:
+      cmd = load64(args + 8)
+      dir = load64(args + 16)
+      if t_same(cmd, "start") == 1 and argc == 4:
+         return t_start(dir, load64(args + 24))
+      if t_same(cmd, "chunked") == 1 and argc == 4:
+         return t_step(cmd, dir, load64(args + 24))
+      if argc == 3 and t_same(cmd, "start") == 0 and t_same(cmd, "chunked") == 0:
+         return t_step(cmd, dir, 0)
+   t_out(2, "usage: proar_stage start DIR LIST | chunked DIR NAME\n")
+   t_out(2, "       proar_stage next|staged|compiling|drop|fail|retry|status DIR\n")
    return 2
 
-syscall(94, main())
+syscall(94, t_main())

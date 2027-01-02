@@ -46,36 +46,52 @@ fun has_u_prefix(buf, start, end):
    return 0
 
 # --- Classify Target After "-u:" (Zero Allocation) ---
-# Returns: 0=invalid, 1=local path, 2=http(s)://, 3=git://
+# Returns: 0=invalid, 1=local path, 2=https://, 3=git://
+# Any other scheme, plain http included, is invalid: nothing is ever taken as a
+# local path just because it was not recognised.
+fun fetch_at(buf, p, end, lit):
+   i = 0
+   cyc load8(lit + i) != 0:
+      if p + i >= end:
+         return 0
+      if load8(buf + p + i) != load8(lit + i):
+         return 0
+      i = i + 1
+   return 1
+
 fun classify_source(buf, start, end):
-   ok = has_u_prefix(buf, start, end)
-   if ok == 0:
+   if has_u_prefix(buf, start, end) == 0:
       return 0
    p = start + 3
-   rem = end - p
-   if rem <= 0:
+   if p >= end:
       return 0
-   c0 = load8(buf + p)
-   # Check "git://" (6 bytes)
-   if rem >= 6:
-      if c0 == 103:
-         c1 = load8(buf + p + 1)
-         c2 = load8(buf + p + 2)
-         c3 = load8(buf + p + 3)
-         if c1 == 105:
-            if c2 == 116:
-               if c3 == 58:
-                  return 3
-   # Check "http://" or "https://"
-   if rem >= 7:
-      if c0 == 104:
-         c1 = load8(buf + p + 1)
-         c2 = load8(buf + p + 2)
-         c3 = load8(buf + p + 3)
-         if c1 == 116:
-            if c2 == 116:
-               if c3 == 112:
-                  return 2
+   i = p
+   cyc i < end:
+      c = load8(buf + i)
+      if c < 32 or c == 127:
+         return 0
+      i = i + 1
+   kind = 1
+   if fetch_at(buf, p, end, "https://") == 1:
+      kind = 2
+      if p + 8 >= end:
+         return 0
+   if fetch_at(buf, p, end, "git://") == 1:
+      kind = 3
+      if p + 6 >= end:
+         return 0
+   if kind != 1:
+      i = p
+      cyc i < end:
+         if load8(buf + i) == 32:
+            return 0
+         i = i + 1
+      return kind
+   i = p
+   cyc i < end:
+      if fetch_at(buf, i, end, "://") == 1:
+         return 0
+      i = i + 1
    return 1
 
 # --- Sequential Pull-Compile-Drop State Gate ---
@@ -164,10 +180,77 @@ fun fetch_is_passthrough_blob(buf, start, end):
       return 1
    return 0
 
-# No command line yet: only the functions above. Running it is a failure, so
-# that nothing can take it for a step that worked.
-fun main():
-   syscall(64, 2, "proar_fetch: not written yet, nothing was done\n", 47)
-   return 2
+# ---- command line ----
+# usage: proar_fetch -u:SOURCE
+# prints one line, "local PATH", "https URL" or "git URL". It downloads nothing:
+# the caller runs the transfer for https and git, and checks the hash.
+fun f_len(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
 
-syscall(94, main())
+fun f_say(fd, s):
+   n = f_len(s)
+   done = 0
+   cyc done < n:
+      w = syscall(64, fd, s + done, n - done)
+      if w <= 0:
+         syscall(94, 1)
+      done = done + w
+   return 0
+
+fun f_halt(why, detail):
+   f_say(2, "proar_fetch halt! ")
+   f_say(2, why)
+   f_say(2, detail)
+   f_say(2, "\n")
+   return 1
+
+fun f_main():
+   cmd = syscall(222, 0, 65536, 3, 34, 0 - 1, 0)
+   fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
+   if fd < 0:
+      return f_halt("cannot read the command line", "")
+   total = 0
+   done = 0
+   cyc done == 0:
+      r = syscall(63, fd, cmd + total, 65535 - total)
+      if r <= 0:
+         done = 1
+      else:
+         total = total + r
+   syscall(57, fd)
+   if total >= 65535:
+      return f_halt("the source is too long", "")
+   args = 0
+   arg1 = 0
+   i = 0
+   cyc i < total:
+      if args == 1:
+         arg1 = cmd + i
+      args = args + 1
+      cyc i < total and load8(cmd + i) != 0:
+         i = i + 1
+      i = i + 1
+   if args != 2:
+      f_say(2, "usage: proar_fetch -u:SOURCE\n")
+      return 2
+   n = f_len(arg1)
+   kind = classify_source(arg1, 0, n)
+   if kind == 0:
+      return f_halt("not a source I accept (a local path, https:// or git://): ", arg1)
+   path = arg1 + 3
+   if kind == 1:
+      if syscall(48, 0 - 100, path, 0) != 0:
+         return f_halt("no such file or folder: ", path)
+      f_say(1, "local ")
+   if kind == 2:
+      f_say(1, "https ")
+   if kind == 3:
+      f_say(1, "git ")
+   f_say(1, path)
+   f_say(1, "\n")
+   return 0
+
+syscall(94, f_main())

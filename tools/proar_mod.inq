@@ -328,9 +328,9 @@ fun parse_mod_list(buf, start, end):
          if comma >= 0:
             tok_end = comma
          bit_val = match_mod_name(buf, pos, tok_end)
-         if bit_val > 0:
-            bidx = mod_bit_index(bit_val)
-            mask = bit_or(mask, bit_val, bidx)
+         if bit_val == 0:
+            return 0 - 1
+         mask = bit_or(mask, bit_val, mod_bit_index(bit_val))
          if comma >= 0:
             pos = comma + 1
          else:
@@ -436,10 +436,331 @@ fun apply_secure_os_mods(mod_mask, enabled):
    m = bit_or(m, 4096, 12)
    return m
 
-# No command line yet: only the functions above. Running it is a failure, so
-# that nothing can take it for a step that worked.
-fun main():
-   syscall(64, 2, "proar_mod: not written yet, nothing was done\n", 45)
+# ---- command line ----
+# usage: proar_mod check FILE.ptool
+#        proar_mod pack OUT.ptool MODID:KIND:FILE...
+#        proar_mod comp --apk --NAME,NAME[=enabled] [-s] -source:FOLDER_OR_URL
+#        proar_mod clean [FOLDER]            (FOLDER defaults to Compile)
+# Builds run one module after another (-s). -p is refused until there is a
+# parallel runner.
+fun m_len(s):
+   n = 0
+   cyc load8(s + n) != 0:
+      n = n + 1
+   return n
+
+fun m_err(s):
+   syscall(64, 2, s, m_len(s))
+   return 0
+
+fun m_halt(why, detail):
+   m_err("proar_mod halt! ")
+   m_err(why)
+   m_err(detail)
+   m_err("\n")
+   syscall(94, 1)
+   return 0
+
+fun m_alloc(n):
+   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   if p < 0:
+      m_halt("out of memory", "")
+   return p
+
+# a new string made of a, b and c
+fun m_cat(a, b, c):
+   na = m_len(a)
+   nb = m_len(b)
+   nc = m_len(c)
+   out = m_alloc(na + nb + nc + 1)
+   i = 0
+   cyc i < na:
+      store8(out + i, load8(a + i))
+      i = i + 1
+   i = 0
+   cyc i < nb:
+      store8(out + na + i, load8(b + i))
+      i = i + 1
+   i = 0
+   cyc i < nc:
+      store8(out + na + nb + i, load8(c + i))
+      i = i + 1
+   store8(out + na + nb + nc, 0)
+   return out
+
+fun m_same(a, b):
+   i = 0
+   cyc load8(a + i) != 0 or load8(b + i) != 0:
+      if load8(a + i) != load8(b + i):
+         return 0
+      i = i + 1
+   return 1
+
+fun m_starts(s, lit):
+   i = 0
+   cyc load8(lit + i) != 0:
+      if load8(s + i) != load8(lit + i):
+         return 0
+      i = i + 1
+   return 1
+
+# NUL separated file into a 0-terminated pointer list; count at out
+fun m_vector(path, countp):
+   buf = m_alloc(1048576)
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      m_halt("cannot read ", path)
+   total = 0
+   done = 0
+   cyc done == 0:
+      r = syscall(63, fd, buf + total, 1048575 - total)
+      if r <= 0:
+         done = 1
+      else:
+         total = total + r
+   syscall(57, fd)
+   if total >= 1048575:
+      m_halt("too long: ", path)
+   list = m_alloc(524288)
+   n = 0
+   i = 0
+   cyc i < total:
+      if n >= 65000:
+         m_halt("too many entries in ", path)
+      store64(list + n * 8, buf + i)
+      n = n + 1
+      cyc i < total and load8(buf + i) != 0:
+         i = i + 1
+      i = i + 1
+   store64(list + n * 8, 0)
+   store64(countp, n)
+   return list
+
+# a program installed beside this one, else one on PATH
+fun m_find(envp, name):
+   self = m_alloc(8192)
+   n = syscall(78, 0 - 100, "/proc/self/exe", self, 4096)
+   if n > 0:
+      cyc n > 0 and load8(self + n - 1) != 47:
+         n = n - 1
+      store8(self + n, 0)
+      found = m_cat(self, name, "")
+      if syscall(48, 0 - 100, found, 1) == 0:
+         return found
+   e = 0
+   cyc load64(envp + e * 8) != 0:
+      s = load64(envp + e * 8)
+      if m_starts(s, "PATH=") == 1:
+         s = s + 5
+         cyc load8(s) != 0:
+            k = 0
+            cyc load8(s + k) != 0 and load8(s + k) != 58:
+               k = k + 1
+            if k > 0 and k < 4000:
+               dir = m_alloc(8192)
+               i = 0
+               cyc i < k:
+                  store8(dir + i, load8(s + i))
+                  i = i + 1
+               found = m_cat(dir, "/", name)
+               if syscall(48, 0 - 100, found, 1) == 0:
+                  return found
+            s = s + k
+            if load8(s) == 58:
+               s = s + 1
+      e = e + 1
+   m_halt("not installed: ", name)
+   return 0
+
+# --- check: every field of a .ptool file must agree with its size
+fun m_check(path):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      m_halt("cannot open ", path)
+   size = syscall(62, fd, 0, 2)
+   if size < 16:
+      m_halt("too small for a .ptool file: ", path)
+   p = syscall(222, 0, size, 1, 2, fd, 0)
+   if p < 0:
+      m_halt("cannot map ", path)
+   syscall(57, fd)
+   if is_ptool_magic(p, size) == 0:
+      m_halt("not a .ptool version 1 file: ", path)
+   count = read_u16_le(p, 6)
+   dir_off = read_u32_le(p, 8)
+   if count == 0:
+      m_halt("no entries in ", path)
+   if dir_off < 16 or dir_off + count * 16 != size:
+      m_halt("the directory does not end where the file ends: ", path)
+   at = 16
+   i = 0
+   cyc i < count:
+      eoff = dir_off + i * 16
+      kind = read_u32_le(p, eoff + 4)
+      off = read_u32_le(p, eoff + 8)
+      span = read_u32_le(p, eoff + 12)
+      if read_u32_le(p, eoff) == 0 or (kind != 1 and kind != 2):
+         m_halt("bad module id or kind in ", path)
+      if off != at or span == 0 or off + span > dir_off:
+         m_halt("payloads must follow each other without gaps: ", path)
+      at = at + span
+      i = i + 1
+   if at != dir_off:
+      m_halt("unused bytes before the directory in ", path)
+   say("PROAR_MOD CHECK_OK")
+   return 0
+
+# --- clean: only a folder P-Roar marked is ever emptied; links are not followed
+fun m_rmtree(path, depth):
+   if depth > 40:
+      m_halt("folders nest too deeply: ", path)
+   buf = m_alloc(65536)
+   done = 0
+   passes = 0
+   cyc done == 0:
+      fd = syscall(56, 0 - 100, path, 49152, 0)
+      if fd < 0:
+         m_halt("cannot open ", path)
+      r = syscall(61, fd, buf, 65536)
+      syscall(57, fd)
+      removed = 0
+      at = 0
+      cyc at < r:
+         d = buf + at
+         name = d + 19
+         if m_same(name, ".") == 0 and m_same(name, "..") == 0:
+            child = m_cat(path, "/", name)
+            if load8(d + 18) == 4:
+               m_rmtree(child, depth + 1)
+            else:
+               if syscall(35, 0 - 100, child, 0) < 0:
+                  m_rmtree(child, depth + 1)
+            removed = removed + 1
+         at = at + load8(d + 16) + load8(d + 17) * 256
+      if removed == 0:
+         done = 1
+      passes = passes + 1
+      if passes > 100000:
+         m_halt("cannot empty ", path)
+   syscall(215, buf, 65536)
+   if syscall(35, 0 - 100, path, 512) < 0:
+      m_halt("cannot remove ", path)
+   return 0
+
+fun m_clean(dir):
+   sb = m_alloc(4096)
+   if syscall(79, 0 - 100, dir, sb, 256) != 0:
+      say("PROAR_MOD NOTHING_TO_CLEAN")
+      return 0
+   if syscall(48, 0 - 100, m_cat(dir, "/.proar-compile", ""), 0) != 0:
+      m_halt("P-Roar did not make this folder, so it is not removed: ", dir)
+   m_rmtree(dir, 0)
+   say("PROAR_MOD CLEANED")
+   return 0
+
+# --- comp: check the plan, then hand it to the front end
+fun m_names(mask):
+   out = "manifest, res"
+   bit = 0
+   cyc bit < 12:
+      if bit_at(mask, bit) == 1:
+         name = 0
+         if bit == 2:
+            name = "java"
+         if bit == 3:
+            name = "dex"
+         if bit == 4:
+            name = "kotlin"
+         if bit == 6:
+            name = "zip"
+         if bit == 10:
+            name = "sign"
+         if name == 0:
+            m_halt("an apk build takes only java, kotlin, dex, zip and sign", "")
+         out = m_cat(out, ", ", name)
+      bit = bit + 1
+   return out
+
+fun m_comp(argc, args, envp):
+   fmt = 0
+   mask = 0
+   source = 0
+   i = 2
+   cyc i < argc:
+      a = load64(args + i * 8)
+      used = 0
+      if m_same(a, "--apk") == 1:
+         fmt = 2
+         used = 1
+      if m_same(a, "--img") == 1 or m_same(a, "--deb") == 1 or m_same(a, "--pkg") == 1 or m_same(a, "--exe") == 1 or m_same(a, "--iso") == 1:
+         m_halt("only --apk can be built so far, not ", a)
+      if m_same(a, "-s") == 1:
+         used = 1
+      if m_same(a, "-p") == 1:
+         m_halt("-p is not available yet; builds run one module at a time", "")
+      if m_same(a, "-secure_os") == 1:
+         m_halt("-secure_os needs the avb and secsign tools, which are not written yet", "")
+      if used == 0 and m_starts(a, "-source:") == 1:
+         source = a
+         used = 1
+      if used == 0 and m_starts(a, "--") == 1:
+         eq = find_byte(a, 2, m_len(a), 61)
+         if eq >= 0 and m_same(a + eq, "=enabled") == 0:
+            m_halt("only =enabled may follow the module names: ", a)
+         got = parse_mod_list(a, 2, m_len(a))
+         if got < 0:
+            m_halt("unknown module name in ", a)
+         mask = got
+         used = 1
+      if used == 0:
+         m_halt("unknown argument: ", a)
+      i = i + 1
+   if fmt == 0 or mask == 0 or source == 0:
+      m_halt("comp needs --apk, the module names and -source:", "")
+   names = m_names(mask)
+   if check_min_plan(fmt, mask) != 0:
+      return 1
+   proar = m_find(envp, "proar")
+   av = m_alloc(4096)
+   store64(av, proar)
+   store64(av + 8, "-apk")
+   store64(av + 16, "-comp")
+   store64(av + 24, m_cat("-module:", names, ""))
+   store64(av + 32, source)
+   store64(av + 40, 0)
+   syscall(221, proar, av, envp)
+   m_halt("cannot run ", proar)
+   return 1
+
+fun m_usage():
+   m_err("usage: proar_mod check FILE.ptool\n")
+   m_err("       proar_mod pack OUT.ptool MODID:KIND:FILE...\n")
+   m_err("       proar_mod comp --apk --NAME,NAME [-s] -source:FOLDER_OR_URL\n")
+   m_err("       proar_mod clean [FOLDER]\n")
    return 2
 
-syscall(94, main())
+fun m_main():
+   countp = m_alloc(4096)
+   args = m_vector("/proc/self/cmdline", countp)
+   argc = load64(countp)
+   if argc < 2:
+      return m_usage()
+   cmd = load64(args + 8)
+   if m_same(cmd, "check") == 1 and argc == 3:
+      return m_check(load64(args + 16))
+   if m_same(cmd, "clean") == 1 and argc <= 3:
+      if argc == 3:
+         return m_clean(load64(args + 16))
+      return m_clean("Compile")
+   envc = m_alloc(4096)
+   envp = m_vector("/proc/self/environ", envc)
+   if m_same(cmd, "pack") == 1 and argc >= 4:
+      tool = m_find(envp, "ptool_pack")
+      store64(args + 8, tool)
+      syscall(221, tool, args + 8, envp)
+      m_halt("cannot run ", tool)
+   if m_same(cmd, "comp") == 1:
+      return m_comp(argc, args, envp)
+   return m_usage()
+
+syscall(94, m_main())
