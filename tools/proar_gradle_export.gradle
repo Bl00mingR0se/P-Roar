@@ -14,6 +14,13 @@ gradle.allprojects { p ->
             out.mkdirs()
             def wanted = System.getProperty('proar.classpath')
             def lines = []
+            // The Kotlin plugin adds its standard library only when a class path is
+            // first resolved, so what a module lists depends on whether another
+            // module happened to resolve it before. -Dproar.settle resolves this
+            // module's class path first, as compiling it would.
+            if (System.getProperty('proar.settle') != null && wanted != null) {
+                p.configurations.findByName(wanted)?.incoming?.resolutionResult?.root
+            }
             p.configurations.each { c ->
                 c.dependencies.each { d ->
                     if (d instanceof org.gradle.api.artifacts.ProjectDependency) {

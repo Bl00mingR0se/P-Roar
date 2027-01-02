@@ -672,6 +672,15 @@ jobs:
           out="$RUNNER_TEMP/explain"; mkdir -p "$out/files"
           ./gradlew -I "$GITHUB_WORKSPACE/tools/proar_gradle_export.gradle" -Dproar.out="$out/gradle-unresolved" \
             -PforceVlc4=true --no-configuration-cache --console=plain proarExport
+          ./gradlew -I "$GITHUB_WORKSPACE/tools/proar_gradle_export.gradle" -Dproar.out="$out/gradle-settled" \
+            -Dproar.classpath=debugCompileClasspath -Dproar.settle=true \
+            -PforceVlc4=true --no-configuration-cache --console=plain proarExport
+          for kind in gradle-unresolved gradle-settled; do
+            echo "=== ours compared with $kind"
+            python3 -I "$GITHUB_WORKSPACE/tests/gradle/compare.py" "$RUNNER_TEMP/ours" "$out/$kind" || true
+          done
+          echo "=== libvlcjni/libvlc build file"
+          cat libvlcjni/libvlc/build.gradle* || true
           cp -r "$RUNNER_TEMP/gradle" "$out/gradle"
           cp -r "$RUNNER_TEMP/ours" "$out/ours"
           rm -f "$out"/gradle/*.classpath.pgm
