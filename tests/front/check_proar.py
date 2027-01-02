@@ -155,7 +155,8 @@ with tempfile.TemporaryDirectory() as t:
     def run(*args, extra=None, cwd=t):
         e = dict(env, **(extra or {}))
         e = {k: v for k, v in e.items() if v is not None}
-        return subprocess.run([os.path.join(mods, "proar")] + list(args), capture_output=True, text=True, cwd=cwd, env=e, timeout=900)
+        return subprocess.run([os.path.join(mods, "proar")] + list(args), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              cwd=cwd, env=e, timeout=900)
 
     def apk_ok(path, want):
         v = subprocess.run(["apksigner", "verify", "--min-sdk-version", "24", path], capture_output=True, text=True, env=env)
@@ -560,6 +561,65 @@ public class Main extends Activity {
     # a git repository may take its commit from a SHA file too
     write(t, "commits.txt", "# pinned\n%s  demo\n" % ("ab12" * 10))
     built("git with a SHA file", run(url, "-hash:commits.txt", "-out:from-git", extra=fake), "from-git", "source verified, commit " + "ab12" * 10)
+    # outside dependencies: --need takes files and https links, each checked
+    dep = os.path.join(t, "deps")
+    os.makedirs(dep)
+    for name in ("one.jar", "two.jar"):
+        with zipfile.ZipFile(os.path.join(dep, name), "w") as z:
+            z.writestr("org/x/%s.txt" % name, name)
+    h = {n: hashlib.sha256(open(os.path.join(dep, n), "rb").read()).hexdigest() for n in ("one.jar", "two.jar")}
+    write(dep, "one.jar.sha256", h["one.jar"] + "  one.jar\n")
+    shutil.copy(os.path.join(dep, "two.jar"), os.path.join(web, "far.jar"))
+    write(web, "far.jar.sha256", h["two.jar"] + "  far.jar\n")
+    link = "https://example.invalid/rel/far.jar"
+
+    def needs(label, value, want, extra=None, short=False):
+        args = ["-apk", "-comp", "-source:jv", "-out:need-out", "-need:" + value] if short else ["--apk", "jv", "--need", value]
+        r = run(*args, extra=extra)
+        if want is None:
+            if r.returncode or r.stdout.count("dependency verified") < 1:
+                fail("need, %s: rc=%d %s %s" % (label, r.returncode, r.stdout[-400:], r.stderr[-300:]))
+        elif r.returncode != 1 or "proar halt!" not in r.stderr or want not in r.stderr:
+            fail("need, %s: rc=%d wanted %r, got %r" % (label, r.returncode, want, r.stderr[-400:]))
+        return r
+
+    r = needs("a file with its SHA file", "deps/one.jar", None)
+    r = needs("a list with spaces, #hash and a link", "deps/one.jar , deps/two.jar#" + h["two.jar"].upper(), None)
+    if r.stdout.count("dependency verified") != 2:
+        fail("need: both entries of the list: " + r.stdout[-400:])
+    needs("a link with the publisher's SHA file", link, None, extra=web_env)
+    needs("a link with its hash", link + "#" + h["two.jar"], None, extra=web_env)
+    needs("quotes kept by a script", '"deps/one.jar"', None)
+    needs("the short form", "deps/one.jar", None, short=True)
+    write(t, "good.list", '"deps/one.jar,\n deps/two.jar#%s"\n' % h["two.jar"])
+    needs("a list file", "@good.list", None)
+    for label, text in (("no closing quote", '"deps/one.jar'), ("no opening quote", 'deps/one.jar"'), ("no quotes", "deps/one.jar")):
+        write(t, "bad.list", text + "\n")
+        needs("list file with " + label, "@bad.list", "missing quote")
+    needs("one quote on the command line", '"deps/one.jar', "missing quote")
+    needs("wrong hash", "deps/two.jar#" + "0" * 64, "does not match its SHA-256")
+    needs("wrong hash for a link", link + "#" + "0" * 64, "does not match its SHA-256", extra=web_env)
+    needs("no hash anywhere", "deps/two.jar", "no SHA-256 for")
+    needs("a doubled comma", "deps/one.jar,,deps/two.jar", "empty entry")
+    needs("a trailing comma", "deps/one.jar,", "empty entry")
+    needs("http", "http://example.invalid/a.jar", "only https")
+    needs("not a library", "https://github.com/NAME/APP", "a .jar or .aar file")
+    needs("no such file", "deps/none.jar", "no such dependency file")
+    needs("the same name twice", "deps/one.jar,deps/one.jar", "same file name")
+    # asked in a terminal, and only there
+    for label, typed, rc, want in (("an answer", '"deps/one.jar"\n', 0, "dependency verified"),
+                                   ("none", "\n", 0, "Any outside dependencies"),
+                                   ("unquoted answer", "deps/one.jar\n", 1, "missing quote")):
+        master, slave = os.openpty()
+        os.write(master, typed.encode())
+        p = subprocess.run([os.path.join(mods, "proar"), "--apk", "jv"], stdin=slave, capture_output=True, text=True, cwd=t, env=env, timeout=900)
+        os.close(master)
+        os.close(slave)
+        if p.returncode != rc or want not in p.stdout + p.stderr or "Any outside dependencies" not in p.stdout:
+            fail("asked, %s: rc=%d %s %s" % (label, p.returncode, p.stdout[-400:], p.stderr[-300:]))
+    r = subprocess.run([os.path.join(mods, "proar"), "--apk", "jv"], stdin=subprocess.DEVNULL, capture_output=True, text=True, cwd=t, env=env, timeout=900)
+    if r.returncode or "Any outside dependencies" in r.stdout:
+        fail("asked without a terminal: " + r.stdout[-300:] + r.stderr[-300:])
     # Termux wake lock: held for the build and released however it ends
     locks = os.path.join(t, "lockbin")
     held = os.path.join(t, "wake.log")
