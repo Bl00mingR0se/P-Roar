@@ -45,6 +45,13 @@ fun p_halt(why, detail, hint):
    p_err("\n  Hint: ")
    p_err(hint)
    p_err("\n")
+   # the same words go to the build log, when one is open
+   p_log_text("\nproar halt! ")
+   p_log_text(why)
+   p_log_text(detail)
+   p_log_text("\n  Hint: ")
+   p_log_text(hint)
+   p_log_text("\n")
    syscall(94, 1)
    return 0
 
@@ -319,22 +326,188 @@ fun p_rmtree(path, depth):
       p_halt("cannot remove ", path, "remove it yourself")
    return 0
 
-# APPDIR/build/proar, emptied; only a folder P-Roar made is ever deleted
-fun p_work_dir(st):
-   build = p_cat(load64(st + 16), "/build", "")
-   p_mkdir(build, 493)
-   work = p_cat(build, "/proar", "")
-   mark = p_cat(work, "/.proar-build", "")
+# ---- where a build works: Compile/ and out/ in the folder proar is run from.
+# Those two stay. What is under Compile/ is emptied after a good build only; a
+# failed build keeps it all. Nothing is removed from a Compile/ P-Roar did not make
+fun p_cwd():
+   here = p_alloc(8192)
+   if syscall(17, here, 8000) < 0:
+      p_halt("cannot tell which folder this is", "", "run proar from a folder you can read")
+   return here
+
+# 16384 a folder, 32768 a file, 40960 a link (not followed), 0 nothing there
+fun p_kind(st, path):
    sb = load64(st + 104)
-   if syscall(79, 0 - 100, work, sb, 256) == 0:
-      mode = load8(sb + 16) | (load8(sb + 17) << 8)
-      if (mode & 61440) != 16384:
-         p_halt("not a folder: ", work, "remove it yourself")
+   if syscall(79, 0 - 100, path, sb, 256) != 0:
+      return 0
+   return (load8(sb + 16) | (load8(sb + 17) << 8)) & 61440
+
+# 1 when the folder holds nothing
+fun p_hollow(path):
+   fd = syscall(56, 0 - 100, path, 16384, 0)
+   if fd < 0:
+      return 0
+   buf = p_alloc(65536)
+   empty = 1
+   r = 1
+   cyc r > 0:
+      r = syscall(61, fd, buf, 65536)
+      at = 0
+      cyc at < r:
+         d = buf + at
+         if p_eq(d + 19, ".") == 0 and p_eq(d + 19, "..") == 0:
+            empty = 0
+         at = at + load8(d + 16) + load8(d + 17) * 256
+   syscall(57, fd)
+   syscall(215, buf, 65536)
+   return empty
+
+fun p_part(root, i):
+   if i == 0:
+      return p_cat(root, "/core", "")
+   if i == 1:
+      return p_cat(root, "/dependencies", "")
+   if i == 2:
+      return p_cat(root, "/source", "")
+   if i == 3:
+      return p_cat(root, "/artifacts", "")
+   return p_cat(root, "/assembly", "")
+
+# a Compile/ without our mark is taken over only while there is nothing in it
+fun p_unused(st, root):
+   empty = 0
+   i = 0
+   cyc i < 5:
+      part = p_part(root, i)
+      if p_kind(st, part) == 16384:
+         if p_hollow(part) == 1:
+            empty = empty + 1
+      i = i + 1
+   fd = syscall(56, 0 - 100, root, 16384, 0)
+   if fd < 0:
+      return 0
+   buf = p_alloc(65536)
+   entries = 0
+   r = 1
+   cyc r > 0:
+      r = syscall(61, fd, buf, 65536)
+      at = 0
+      cyc at < r:
+         d = buf + at
+         if p_eq(d + 19, ".") == 0 and p_eq(d + 19, "..") == 0:
+            entries = entries + 1
+         at = at + load8(d + 16) + load8(d + 17) * 256
+   syscall(57, fd)
+   if entries == empty:
+      return 1
+   return 0
+
+# make Compile/ and out/, take the folder's lock and open the log. Once per run
+fun p_compile(st):
+   if load64(st + 272) != 0:
+      return load64(st + 272)
+   here = p_cwd()
+   root = p_cat(here, "/Compile", "")
+   mark = p_cat(root, "/.proar-compile", "")
+   kind = p_kind(st, root)
+   if kind != 0:
+      if kind != 16384:
+         p_halt("not a folder: ", root, "move it away, then build again")
       if p_exists(mark) == 0:
-         p_halt("this folder was not made by P-Roar: ", work, "move it away, then build again")
-      p_rmtree(work, 0)
-   p_mkdir(work, 493)
-   syscall(57, p_create(mark, 420))
+         if p_unused(st, root) == 0:
+            p_halt("this folder was not made by P-Roar: ", root, "move it away, or build from another folder")
+   p_mkdir(root, 493)
+   lock = syscall(56, 0 - 100, mark, 66, 420)
+   if lock < 0:
+      p_halt("cannot create ", mark, "check the folder")
+   if syscall(32, lock, 6) < 0:
+      p_halt("another build is running in this folder: ", here, "wait for it to finish")
+   i = 0
+   cyc i < 5:
+      p_mkdir(p_part(root, i), 493)
+      i = i + 1
+   results = p_cat(here, "/out", "")
+   p_mkdir(results, 493)
+   log = p_cat(results, "/build.log", "")
+   fd = p_create(log, 420)
+   if fd != 977:
+      syscall(24, fd, 977, 524288)
+      syscall(57, fd)
+   store64(st + 256, 977)
+   store64(st + 272, root)
+   store64(st + 288, log)
+   p_log(st, "P-Roar build log\ncommand:")
+   len = p_alloc(16)
+   cmd = p_read("/proc/self/cmdline", len)
+   at = 0
+   cyc at < load64(len):
+      p_log(st, " ")
+      p_log(st, cmd + at)
+      at = at + p_len(cmd + at) + 1
+   p_log(st, "\n")
+   return root
+
+# leave one folder under Compile/ empty. A link is removed, never followed
+fun p_empty(st, path):
+   kind = p_kind(st, path)
+   if kind == 16384:
+      if p_hollow(path) == 1:
+         return 0
+      p_rmtree(path, 0)
+   else:
+      if kind != 0:
+         if syscall(35, 0 - 100, path, 0) < 0:
+            p_halt("cannot remove ", path, "remove it yourself")
+   p_mkdir(path, 493)
+   return 0
+
+# the log says why, and only then are the files removed
+fun p_wipe(st, path, why):
+   kind = p_kind(st, path)
+   if kind == 0:
+      return 0
+   if kind == 16384:
+      if p_hollow(path) == 1:
+         return 0
+   p_say(st, why, path)
+   p_empty(st, path)
+   return 0
+
+# 1 when folder is top, or lies inside it. The folders themselves are compared,
+# so links and ".." cannot hide it. A folder not made yet counts as its parent
+fun p_inside(st, folder, top):
+   sb = load64(st + 104)
+   if syscall(79, 0 - 100, top, sb, 0) != 0:
+      return 0
+   dev = load64(sb)
+   ino = load64(sb + 8)
+   cyc syscall(79, 0 - 100, folder, sb, 0) != 0:
+      if p_eq(folder, ".") == 1 or p_eq(folder, "/") == 1:
+         return 0
+      folder = p_dirname(folder)
+   cyc 1 == 1:
+      here_dev = load64(sb)
+      here_ino = load64(sb + 8)
+      if here_dev == dev and here_ino == ino:
+         return 1
+      folder = p_cat(folder, "/..", "")
+      if syscall(79, 0 - 100, folder, sb, 0) != 0:
+         return 0
+      if load64(sb) == here_dev and load64(sb + 8) == here_ino:
+         return 0
+   return 0
+
+# anything that has to survive the build may not sit under Compile/
+fun p_outside(st, path, what):
+   if path != 0:
+      if p_inside(st, p_dirname(path), load64(st + 272)) == 1:
+         p_halt(what, path, "Compile/ is emptied after a build: put it somewhere else")
+   return 0
+
+# Compile/artifacts, where this build's own files go
+fun p_work_dir(st):
+   work = p_part(p_compile(st), 3)
+   p_wipe(st, work, "the last build did not finish and its files cannot be reused yet, clearing ")
    store64(st + 96, work)
    return work
 
@@ -367,16 +540,39 @@ fun p_exec(st, av):
    return 0
 
 # run and wait; stdout goes to capture when it is not 0
+# a descriptor the kernel wrote as four bytes
+fun p_fd_at(at):
+   return load8(at) | (load8(at + 1) << 8)
+
 fun p_run(st, av, capture):
    status = p_alloc(4096)
+   fds = 0
+   if load64(st + 256) != 0:
+      fds = p_alloc(16)
+      if syscall(59, fds, 524288) < 0:
+         fds = 0
    pid = syscall(220, 17, 0, 0, 0, 0)
    if pid == 0:
       if capture != 0:
          fd = syscall(56, 0 - 100, capture, 577, 384)
          syscall(24, fd, 1, 0)
+      if fds != 0:
+         syscall(24, p_fd_at(fds + 4), 2, 0)
       p_exec(st, av)
    if pid < 0:
       p_halt("cannot start ", load64(av + 8), "free some memory")
+   if fds != 0:
+      syscall(57, p_fd_at(fds + 4))
+      buf = p_alloc(65536)
+      r = 1
+      cyc r > 0:
+         r = syscall(63, p_fd_at(fds), buf, 65535)
+         if r > 0:
+            store8(buf + r, 0)
+            syscall(64, 2, buf, r)
+            p_log_text(buf)
+      syscall(57, p_fd_at(fds))
+      syscall(215, buf, 65536)
    syscall(260, pid, status, 0, 0)
    v = load64(status)
    syscall(215, status, 4096)
@@ -384,10 +580,68 @@ fun p_run(st, av, capture):
       return 128 + (v & 127)
    return (v >> 8) & 255
 
+# ---- the build log: every step, its command and what went wrong. It is
+# out/build.log while a build runs and moves beside the output when it works.
+# A closed descriptor 977 swallows the writes, so p_halt may call this any time
+fun p_log_part(s, n):
+   if n > 0:
+      syscall(64, 977, s, n)
+   return 0
+
+# a name and password inside an address never reach the log
+fun p_log_text(s):
+   start = 0
+   i = 0
+   cyc load8(s + i) != 0:
+      if load8(s + i) == 58 and load8(s + i + 1) == 47 and load8(s + i + 2) == 47:
+         k = i + 3
+         last = 0
+         c = load8(s + k)
+         cyc c != 0 and c != 47 and c != 32 and c != 10 and c != 39:
+            if c == 64:
+               last = k
+            k = k + 1
+            c = load8(s + k)
+         if last != 0:
+            p_log_part(s + start, i + 3 - start)
+            p_log_part("***", 3)
+            start = last
+         i = k
+      else:
+         i = i + 1
+   p_log_part(s + start, i - start)
+   return 0
+
+fun p_log(st, text):
+   if load64(st + 256) != 0:
+      p_log_text(text)
+   return 0
+
+fun p_say(st, text, detail):
+   p_out("proar: ")
+   p_out(text)
+   p_out(detail)
+   p_out("\n")
+   p_log(st, "\n")
+   p_log(st, text)
+   p_log(st, detail)
+   p_log(st, "\n")
+   return 0
+
 fun p_step(st, label, av):
    p_out("proar: ")
    p_out(label)
    p_out("\n")
+   p_log(st, "\nstep: ")
+   p_log(st, label)
+   p_log(st, "\n")
+   # one argument to a line, so spaces and quotes need no escaping
+   i = 0
+   cyc i < load64(av):
+      p_log(st, "   ")
+      p_log(st, load64(av + 8 + i * 8))
+      p_log(st, "\n")
+      i = i + 1
    if p_run(st, av, 0) != 0:
       p_halt("step failed: ", label, "the message above says why")
    return 0
@@ -1455,6 +1709,36 @@ fun p_release(st, unsigned):
    p_out("\n")
    return 0
 
+# after a good build Compile/ is emptied and the log moves beside the output. A
+# failed build never gets here, so everything it made is still there to look at
+fun p_finish(st):
+   out = load64(st + 24)
+   root = load64(st + 272)
+   log = load64(st + 288)
+   p_log(st, "\noutput: ")
+   p_log(st, out)
+   p_log(st, "\n")
+   if load64(st + 264) == 1:
+      p_say(st, "--keep-work: files kept under ", root)
+   else:
+      if p_inside(st, p_dirname(out), root) == 1:
+         p_say(st, "the output is inside Compile/, so nothing is removed from ", root)
+      else:
+         p_say(st, "built, emptying ", root)
+         i = 0
+         cyc i < 5:
+            p_empty(st, p_part(root, i))
+            i = i + 1
+   syscall(57, 977)
+   store64(st + 256, 0)
+   kept = p_cat(out, ".log", "")
+   p_copy(log, kept)
+   syscall(35, 0 - 100, log, 0)
+   p_out("proar: log: ")
+   p_out(kept)
+   p_out("\n")
+   return 0
+
 fun p_apk(st):
    if p_keep_awake(st) == 1:
       return 0
@@ -1466,7 +1750,19 @@ fun p_apk(st):
       p_halt("--ks and --key are for --release", "", "debug builds use the throwaway key")
    if release == 1 and (load64(st + 48) == 0) != (load64(st + 56) == 0):
       p_halt("--key needs --cert, and --cert needs --key", "", "or give --ks instead")
+   root = p_compile(st)
+   # checked before anything under Compile/ is touched
+   if load64(st + 280) == 0:
+      if p_inside(st, app, root) == 1:
+         p_halt("the app is under Compile/: ", app, "Compile/ is emptied after a build: put the source somewhere else")
+   p_outside(st, load64(st + 24), "the output may not go under Compile/: ")
+   p_outside(st, load64(st + 40), "the keystore is under Compile/: ")
+   p_outside(st, load64(st + 48), "the key is under Compile/: ")
+   p_outside(st, load64(st + 56), "the certificate is under Compile/: ")
    work = p_work_dir(st)
+   p_log(st, "app: ")
+   p_log(st, app)
+   p_log(st, "\n")
    p_libs(st)
    if load64(st + 136) != 0:
       kt = p_sources(st, p_cat(app, "/kotlin", ""), ".kt", 0) + p_sources(st, p_cat(app, "/java", ""), ".kt", 0)
@@ -1479,7 +1775,7 @@ fun p_apk(st):
       tail = "-debug.apk"
       if release == 1:
          tail = "-release-unsigned.apk"
-      store64(st + 24, p_cat(p_cat(app, "/build/", p_app_name(app)), tail, ""))
+      store64(st + 24, p_cat(p_cat(p_cwd(), "/out/", p_app_name(app)), tail, ""))
    if release == 0:
       p_debug_key(st)
    p_resources(st)
@@ -1504,7 +1800,7 @@ fun p_apk(st):
    p_step(st, "checking the APK", av)
    if release == 1:
       p_release(st, unsigned)
-      return 0
+      return p_finish(st)
    av = p_args(p_module(st, "proar_sign"))
    p_add2(av, "sign", unsigned)
    p_add(av, load64(st + 24))
@@ -1513,7 +1809,7 @@ fun p_apk(st):
    p_out("proar: built ")
    p_out(load64(st + 24))
    p_out("\n")
-   return 0
+   return p_finish(st)
 
 # ---- command line: cmdline and environ are NUL separated
 fun p_split(buf, len, out, max):
@@ -1537,13 +1833,16 @@ fun p_usage():
    p_out("    also -release, -android-jar:JAR, -ks:FILE\n")
    p_out("  proar --apk APPDIR [-o OUT.apk] [--release] [--ks FILE] [--key PEM --cert PEM]\n")
    p_out("      .aar and .jar files in APPDIR/libs are built into the app\n")
+   p_out("      a build works in Compile/ and writes to out/, in the folder you run proar in.\n")
+   p_out("      A good build empties Compile/ and leaves the APK and OUT.apk.log. A failed one\n")
+   p_out("      keeps everything and explains itself in out/build.log. --keep-work never empties\n")
    p_out("  proar --host   this machine's memory and system\n")
    p_out("        [--android-jar JAR] [--kotlin-stdlib JAR] [--min-sdk N] [--target-sdk N]\n")
    p_out("  proar --aosp [FOLDER] [targets...]   build the Android.bp tree in FOLDER\n")
    p_out("  proar --module:\"NAME\" ARGS...   run one module; proar --list shows them\n")
    p_out("  proar --module:\"NAME, NAME\" SOURCE [-o OUT]   build SOURCE with those modules\n")
    p_out("  proar --module:\"all\" SOURCE [-o OUT]      build SOURCE with whatever it needs\n")
-   p_out("  Without -o, an APK is named after the app: APPDIR/build/PACKAGE-VERSION-debug.apk\n")
+   p_out("  Without -o, an APK is named after the app: out/PACKAGE-VERSION-debug.apk\n")
    return 2
 
 # --aosp [FOLDER] [targets...]: read the Android.bp tree, write
@@ -1598,12 +1897,16 @@ fun p_apk_options(st, argc, args):
          store64(st + 32, 1)
          i = i + 1
       else:
-         if slot == 0:
-            p_halt("unknown option ", a, "proar with no arguments shows the usage")
-         if i + 1 >= argc:
-            p_halt("a value is missing after ", a, "proar with no arguments shows the usage")
-         store64(st + slot, load64(args + (i + 1) * 8))
-         i = i + 2
+         if p_eq(a, "--keep-work") == 1:
+            store64(st + 264, 1)
+            i = i + 1
+         else:
+            if slot == 0:
+               p_halt("unknown option ", a, "proar with no arguments shows the usage")
+            if i + 1 >= argc:
+               p_halt("a value is missing after ", a, "proar with no arguments shows the usage")
+            store64(st + slot, load64(args + (i + 1) * 8))
+            i = i + 2
    return 0
 
 # ---- the short form, the main way to call P-Roar:
@@ -1694,6 +1997,9 @@ fun p_read_short(st, argc, args, opts):
          hit = 1
       if p_eq(k, "release") == 1:
          store64(st + 32, 1)
+         hit = 1
+      if p_eq(k, "keep-work") == 1:
+         store64(st + 264, 1)
          hit = 1
       if hit == 0:
          which = 0 - 1
@@ -1828,6 +2134,7 @@ fun p_fetch(st, url, dir, hash):
    if p_exists(dest) == 1:
       if p_exists(mark) == 0:
          p_halt("this folder was not made by P-Roar: ", dest, "move it away, then build again")
+      p_say(st, "replacing the source the last build fetched: ", dest)
       p_rmtree(dest, 0)
    syscall(57, p_create(mark, 420))
    av = p_git(st, 0)
@@ -1858,6 +2165,7 @@ fun p_fetch(st, url, dir, hash):
    store8(got + i, 0)
    syscall(35, 0 - 100, head, 0)
    if p_eq(got, hash) == 0:
+      p_say(st, "the fetched source does not match -hash:, removing ", dest)
       p_rmtree(dest, 0)
       p_halt("the fetched source does not match -hash:, it was removed. Got ", got, "check the address and the hash")
    p_out("proar: source verified, commit ")
@@ -2172,6 +2480,7 @@ fun p_archive(st, source, path, out, hash):
       got = p_sha256_of(st, file, work)
       if p_eq(got, want) == 0:
          if remote == 1:
+            p_say(st, "the download does not match its SHA-256, removing ", file)
             syscall(35, 0 - 100, file, 0)
          p_halt("the archive does not match its SHA-256. Got ", got, "download it again and check the hash")
       p_out("proar: source verified, SHA-256 ")
@@ -2225,17 +2534,17 @@ fun p_short(st, argc, args):
    if out != 0:
       p_mkdirs(out)
    if remote == 1 or archive == 1:
-      if out == 0:
-         here = p_alloc(8192)
-         if syscall(17, here, 8000) < 0:
-            p_halt("cannot tell which folder this is", "", "give -out:FOLDER")
-         out = here
+      root = p_compile(st)
+      from = p_part(root, 2)
       if archive == 1:
-         src = p_archive(st, source, path, out, hash)
+         if remote == 0:
+            p_outside(st, source, "the archive is under Compile/: ")
+         src = p_archive(st, source, path, from, hash)
       else:
-         work = p_cat(out, "/.proar-src", "")
+         work = p_cat(from, "/.proar-src", "")
          p_mkdir(work, 493)
-         src = p_fetch(st, source, out, p_hash_value(st, hash, p_repo_name(source), work))
+         src = p_fetch(st, source, from, p_hash_value(st, hash, p_repo_name(source), work))
+      store64(st + 280, 1)
    app = p_app_dir(src)
    bp = p_exists(p_cat(src, "/Android.bp", ""))
    if bp == 0 and p_exists(p_cat(src, "/arch/arm64/configs", "")) == 1:
@@ -2255,6 +2564,9 @@ fun p_short(st, argc, args):
          p_halt("no Android.bp in ", source, "-aosp needs an Android.bp tree")
       if p_listed(list, "soong") == 0 or p_listed(list, "ninja") == 0:
          p_halt("an Android.bp tree needs the modules soong and ninja", "", "use -module:\"soong, ninja\"")
+      if out == 0 and load64(st + 280) == 1:
+         out = p_cat(p_cwd(), "/out", "")
+         p_mkdirs(out)
       p_aosp_short(st, src, out)
       return 0
    if app == 0:
@@ -2266,7 +2578,7 @@ fun p_short(st, argc, args):
    store64(st + 152, source)
    if out != 0 or name != 0:
       if out == 0:
-         out = p_cat(app, "/build", "")
+         out = p_cat(p_cwd(), "/out", "")
          p_mkdirs(out)
       tail = "-debug.apk"
       if load64(st + 32) == 1:
@@ -2283,6 +2595,7 @@ fun p_short(st, argc, args):
    return 0
 
 fun proar_cli():
+   syscall(57, 977)
    st = p_alloc(4096)
    len = p_alloc(4096)
    cmd = p_read("/proc/self/cmdline", len)

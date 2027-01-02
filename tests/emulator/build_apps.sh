@@ -10,6 +10,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 out="$1"
 rm -rf "$out/native" "$out/demo"
 mkdir -p "$out"
+out="$(cd "$out" && pwd)"
+cd "$out" # proar works in Compile/ and writes to out/, where it is run
 ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:?set ANDROID_NDK_HOME}}"
 cc="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
 cflags=(-shared -fPIC -O2 -Wall -Wextra -Werror -Wl,-z,max-page-size=16384)
@@ -27,11 +29,12 @@ for app in native demo; do
       echo "a build without the sign module must stop"; exit 1
     fi
     grep -q 'needs these modules: sign' "$out/$app.missing.txt" || { cat "$out/$app.missing.txt"; exit 1; }
-    proar --module:"manifest, zip, sign" "$out/$app"
-    apk="$out/$app/build/org.proar.hello-1.0-debug.apk"
+    # --keep-work: the unsigned APK is compared with apksigner's below
+    proar --module:"manifest, zip, sign" "$out/$app" --keep-work
+    apk="$out/out/org.proar.hello-1.0-debug.apk"
   else
-    proar --apk "$out/$app"
-    apk="$out/$app/build/org.proar.demo-1.0-debug.apk"
+    proar --apk "$out/$app" --keep-work
+    apk="$out/out/org.proar.demo-1.0-debug.apk"
   fi
   zipalign -c -P 16 -v 4 "$apk" > "$out/$app.zipalign.txt" || { cat "$out/$app.zipalign.txt"; exit 1; }
   apksigner verify --min-sdk-version 24 --print-certs "$apk"
@@ -41,7 +44,7 @@ for app in native demo; do
   openssl x509 -in "$HOME/.proar/debug-cert.pem" -outform DER -out "$out/cert.der"
   apksigner sign --alignment-preserved true --min-sdk-version 24 \
     --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled false --v4-signing-enabled false \
-    --key "$out/key.pk8" --cert "$out/cert.der" --out "$out/$app.ref.apk" "$out/$app/build/proar/unsigned.apk"
+    --key "$out/key.pk8" --cert "$out/cert.der" --out "$out/$app.ref.apk" "$out/Compile/artifacts/unsigned.apk"
   cmp "$out/$app.ref.apk" "$apk"
   echo "$app: identical to apksigner's own signature"
   cp "$apk" "$out/$app.apk"
@@ -56,7 +59,7 @@ cp "$out/demo/lib/arm64-v8a/libproardemo.so" "$out/demo-jvm/lib/arm64-v8a/"
 PROAR_PACKET_KB=1 proar --module:"res, jvm, java, dex, zip, sign" "$out/demo-jvm" | tee "$out/demo-jvm.log"
 grep -q "compiling Kotlin in packets" "$out/demo-jvm.log"
 unzip -p "$out/demo.apk" classes.dex > "$out/demo.dex"
-unzip -p "$out/demo-jvm/build/org.proar.demo-1.0-debug.apk" classes.dex > "$out/demo-jvm.dex"
+unzip -p "$out/out/org.proar.demo-1.0-debug.apk" classes.dex > "$out/demo-jvm.dex"
 cmp "$out/demo.dex" "$out/demo-jvm.dex"
 echo "demo-jvm: same classes.dex as the all-at-once build"
 grep -q "package: name='org.proar.hello'" "$out/native.badging.txt"

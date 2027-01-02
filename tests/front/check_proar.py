@@ -8,6 +8,7 @@ android_public.tbl. Needs aapt2, javac 21+, apksigner, keytool and ANDROID_JAR
 the real ones run in CI. A platform older than API 30 gets a stand-in core
 library jar. env PROAR_EMU runs ARM64 binaries (wrappers are made).
 """
+import fcntl
 import tarfile
 import hashlib
 import glob, os, re, shutil, struct, subprocess, sys, tempfile, zipfile
@@ -181,7 +182,7 @@ with tempfile.TemporaryDirectory() as t:
     write(native, "lib/arm64-v8a/libhello.so", b"\x7fELF" + os.urandom(5000))
     write(native, "assets/a.txt", "asset\n")
     r = run("--apk", "native")
-    out = os.path.join(native, "build/org.proar.hello-debug.apk")
+    out = os.path.join(t, "out/org.proar.hello-debug.apk")
     base = ["AndroidManifest.xml", "lib/arm64-v8a/libhello.so", "assets/a.txt"]
     if r.returncode:
         fail("native build " + r.stderr + r.stdout)
@@ -192,33 +193,94 @@ with tempfile.TemporaryDirectory() as t:
         fail("no debug key made")
     elif os.stat(os.path.join(home, ".proar/debug-key.pem")).st_mode & 0o77:
         fail("debug key is readable by others")
-    # a link left in the work folder is removed, not followed
+    # a build works in Compile/ and writes to out/, where proar is run. A good one
+    # empties Compile/ and leaves the output and its log; the app is not touched
+    comp = os.path.join(t, "Compile")
+    work = os.path.join(comp, "artifacts")
+    log = out + ".log"
+    def held():
+        return sorted(os.path.relpath(os.path.join(d, n), comp) for d, dirs, names in os.walk(comp) for n in dirs + names)
+    parts = [".proar-compile", "artifacts", "assembly", "core", "dependencies", "source"]
+    if held() != parts:
+        fail("left under Compile after a good build: %s" % held())
+    if sorted(os.listdir(os.path.join(t, "out"))) != sorted([os.path.basename(out), os.path.basename(log)]):
+        fail("left in out after a good build: %s" % os.listdir(os.path.join(t, "out")))
+    if os.path.exists(os.path.join(native, "build")):
+        fail("the app folder was written to")
+    text = open(log).read() if os.path.exists(log) else ""
+    for want in ["command:", "step: packing", "step: signing", "proar_zip", "output: ", "built, emptying"]:
+        if want not in text:
+            fail("the log does not say " + want)
+    # whatever was put under Compile/ goes with it; a link is removed, never followed
     sentinel = os.path.join(t, "keep")
     write(sentinel, "precious", "x")
-    os.symlink(sentinel, os.path.join(native, "build/proar/link"))
-    os.makedirs(os.path.join(native, "build/proar/base/deep/er"))
+    r = run("--apk", "native", "--keep-work")
+    if r.returncode or not os.path.exists(os.path.join(work, "unsigned.apk")):
+        fail("--keep-work did not keep the work folder " + r.stderr)
+    os.symlink(sentinel, os.path.join(work, "link"))
+    os.symlink(sentinel, os.path.join(comp, "core", "java"))
+    os.makedirs(os.path.join(comp, "dependencies/gradle/deep/er"))
     r = run("--apk", "native")
     if r.returncode or open(out, "rb").read() != first:
         fail("rebuild differs " + r.stderr)
-    if not os.path.exists(os.path.join(sentinel, "precious")) or os.path.exists(os.path.join(native, "build/proar/link")):
-        fail("work folder cleanup followed a link")
+    if not os.path.exists(os.path.join(sentinel, "precious")) or held() != parts:
+        fail("emptying Compile followed a link, or left something: %s" % held())
+    if "cannot be reused yet" not in open(log).read():
+        fail("the log does not say why leftovers were cleared")
+    # what has to survive may not be under Compile/
+    for inside in ["Compile/x.apk", "Compile/artifacts/x.apk", "Compile/artifacts/base/../x.apk", "Compile/new/x.apk"]:
+        r = run("--apk", "native", "-o", inside)
+        if r.returncode != 1 or "may not go under Compile/" not in r.stderr:
+            fail("output under Compile %s: %d %s" % (inside, r.returncode, r.stderr[-200:]))
+    shutil.copytree(native, os.path.join(comp, "source/mine"))
+    r = run("--apk", "Compile/source/mine")
+    if r.returncode != 1 or "the app is under Compile/" not in r.stderr or not os.path.exists(os.path.join(comp, "source/mine/assets/a.txt")):
+        fail("app under Compile: %d %s" % (r.returncode, r.stderr[-200:]))
+    shutil.rmtree(os.path.join(comp, "source/mine"))
+    # a failed build keeps everything, explains itself in out/build.log, and
+    # leaves the last good output alone
+    before = open(out, "rb").read()
+    write(native, "res/values/bad.xml", "<resources><string name='x'>unclosed</resources>\n")
+    r = run("--apk", "native")
+    failed = os.path.join(t, "out/build.log")
+    text = open(failed).read() if os.path.exists(failed) else ""
+    if r.returncode == 0 or not os.listdir(work) or open(out, "rb").read() != before:
+        fail("a failed build: rc %d, work holds %s" % (r.returncode, os.listdir(work)))
+    if "proar halt!" not in text or "step failed" not in text or "bad.xml" not in text:
+        fail("the failure log does not explain itself: " + text[-600:])
+    shutil.rmtree(os.path.join(native, "res"))
+    r = run("--apk", "native")
+    if r.returncode or os.path.exists(failed) or held() != parts:
+        fail("the build after a failed one: " + r.stderr[-300:])
+    # one build at a time in a folder
+    with open(os.path.join(comp, ".proar-compile")) as mark:
+        fcntl.flock(mark, fcntl.LOCK_EX)
+        r = run("--apk", "native")
+        if r.returncode != 1 or "another build is running" not in r.stderr:
+            fail("second build: %d %s" % (r.returncode, r.stderr[-200:]))
+    # a Compile/ that P-Roar did not make is left alone
+    other = os.path.join(t, "foreign")
+    write(other, "Compile/source/mine.txt", "mine")
+    r = run("--apk", native, cwd=other)
+    if r.returncode != 1 or "was not made by P-Roar" not in r.stderr or not os.path.exists(os.path.join(other, "Compile/source/mine.txt")):
+        fail("somebody else's Compile: %d %s" % (r.returncode, r.stderr[-200:]))
 
     # release stops unsigned and prints the command; run that command
     rel = os.path.join(t, "native2")
-    shutil.copytree(native, rel, ignore=shutil.ignore_patterns("build"))
+    shutil.copytree(native, rel)
     nohome = os.path.join(t, "nohome")
     os.makedirs(nohome)
     ks = os.path.join(t, "my release.keystore")
     subprocess.run(["keytool", "-genkeypair", "-keystore", ks, "-storepass", "secret1", "-keypass", "secret1", "-alias", "a",
                     "-keyalg", "RSA", "-keysize", "2048", "-validity", "30", "-dname", "CN=r"], check=True, capture_output=True, env=env)
     r = run("--apk", "native2", "--release", "--ks", ks, extra={"HOME": nohome})
-    unsigned = os.path.join(rel, "build/org.proar.hello-release-unsigned.apk")
+    unsigned = os.path.join(t, "out/org.proar.hello-release-unsigned.apk")
     lines = [l.strip() for l in r.stdout.split("\n") if l.strip().startswith("apksigner sign")]
     if r.returncode or not os.path.exists(unsigned) or not lines or os.listdir(nohome):
         fail("release build %s %s %s" % (r.returncode, r.stdout, r.stderr))
     else:
         s = subprocess.run(lines[0], shell=True, input="secret1\n", capture_output=True, text=True, cwd=t, env=env)
-        signed = os.path.join(rel, "build/org.proar.hello-release.apk")
+        signed = os.path.join(t, "out/org.proar.hello-release.apk")
         if s.returncode or not os.path.exists(signed):
             fail("printed apksigner command: %s %s" % (lines[0], s.stderr[-300:]))
         else:
@@ -259,16 +321,16 @@ public class Main extends Activity {
 """)
     write(jv, "java/org/proar/jtest/name with space.java", "package org.proar.jtest;\nclass Extra {}\n")
     write(jv, "kotlin/K.kt", "class K\n")
-    r = run("--apk", "jv")
+    r = run("--apk", "jv", "--keep-work")
     if r.returncode:
         fail("java build " + r.stdout + r.stderr)
     else:
-        with zipfile.ZipFile(os.path.join(jv, "build/org.proar.jtest-debug.apk")) as z:
+        with zipfile.ZipFile(os.path.join(t, "out/org.proar.jtest-debug.apk")) as z:
             got = z.namelist()
-        apk_ok(os.path.join(jv, "build/org.proar.jtest-debug.apk"), got)
+        apk_ok(os.path.join(t, "out/org.proar.jtest-debug.apk"), got)
         if not {"AndroidManifest.xml", "resources.arsc", "classes.dex"} <= set(got):
             fail("java APK holds %s" % got)
-        with zipfile.ZipFile(os.path.join(jv, "build/proar/classes.jar")) as z:
+        with zipfile.ZipFile(os.path.join(t, "Compile/artifacts/classes.jar")) as z:
             cls = set(z.namelist())
         if not {"org/proar/jtest/Main.class", "org/proar/jtest/R$string.class", "org/proar/jtest/Extra.class"} <= cls:
             fail("classes %s" % cls)
@@ -302,8 +364,6 @@ public class Main extends Activity {
     old = os.path.join(t, "old")
     os.makedirs(old)
     os.symlink(os.path.join(t, "javac17"), os.path.join(old, "javac"))
-    write(t, "unmarked/build/proar/mine.txt", "mine")
-    write(t, "unmarked/AndroidManifest.xml", M % ("u", "false", "", ""))
     os.makedirs(os.path.join(t, "empty"))
     write(t, "awt/AndroidManifest.xml", M % ("a", "true", "", ""))
     write(t, "awt/java/A.java", "public class A { Object c = java.awt.Color.RED; }\n")
@@ -318,7 +378,6 @@ public class Main extends Activity {
         (["--apk", "native", "--min-sdk", "26"], None, "need res/"),
         (["--apk", "jv"], {"ANDROID_JAR": None}, "needs android.jar"),
         (["--apk", "jv"], {"PATH": old + ":" + env["PATH"]}, "Java 21 or newer"),
-        (["--apk", "unmarked"], None, "was not made by P-Roar"),
         (["--apk", "awt"], None, "package java.awt does not exist"),
         (["--nope"], None, "unknown module"),
     ]
@@ -329,8 +388,6 @@ public class Main extends Activity {
     r = run("--apk", "awt", extra={"ANDROID_JAR": os.path.join(bare, "android.jar")})
     if r.returncode != 1 or "API 30 or newer" not in r.stderr:
         fail("old platform halt " + r.stderr[-300:])
-    if open(os.path.join(t, "unmarked/build/proar/mine.txt")).read() != "mine":
-        fail("a folder P-Roar did not make was touched")
     # --module:"a, b, c" builds the folder with those modules; same bytes as --apk
     for args in (["--module:manifest, zip, sign", "native"], ["--module:manifest,zip,sign", "native"],
                  ["--module:", "manifest, zip, sign", "native"], ["--module:all", "native"], ["--module:apk", "native"]):
@@ -362,8 +419,8 @@ public class Main extends Activity {
         d = os.path.join(t, "name%d" % i)
         write(d, "AndroidManifest.xml", manifest + '\n  <application android:hasCode="false"/>\n</manifest>\n')
         r = run("--module:all", "name%d" % i)
-        made = glob.glob(os.path.join(d, "build/*.apk"))
-        if r.returncode or [os.path.basename(m) for m in made] != [want + "-debug.apk"]:
+        made = glob.glob(os.path.join(t, "out", want + "-debug.apk"))
+        if r.returncode or not made:
             fail("app name %s: %s %s" % (want, made, r.stderr[-300:]))
     # one module: the arguments after it go to the module
     r = run("--module:zip", "pack", "z2.apk", "AndroidManifest.xml=native/AndroidManifest.xml")
@@ -403,7 +460,7 @@ public class Main extends Activity {
     if r.returncode or not os.path.exists(out) or open(out, "rb").read() != first:
         fail("-source: alone " + r.stderr[-300:])
     r = run("-source:native", "-release", "-name:Rel", extra={"HOME": nohome})
-    if r.returncode or not os.path.exists(os.path.join(native, "build/Rel-unsigned.apk")) or "Rel.apk" not in r.stdout:
+    if r.returncode or not os.path.exists(os.path.join(t, "out/Rel-unsigned.apk")) or "Rel.apk" not in r.stdout:
         fail("short release " + r.stdout + r.stderr[-300:])
     short_halts = [(["-source:native", "-name:" + n], "takes only letters, digits and . _ -") for n in
                    ("a;b", "a b", "x+y", "a*b", "a|b", "a&b", "$(id)", "`id`", "a>b", "a=b", "../x", "a/b", "-x", ".x", "a%b", "~x", "a!b")]
@@ -428,7 +485,7 @@ public class Main extends Activity {
         if r.returncode != 1 or msg not in r.stderr:
             fail("halt %s rc %d %r" % (args, r.returncode, r.stderr[-300:]))
     r = run(url, commit, "-out:res/apks", extra=dict(fake, FAKE_HEAD="0" * 40))
-    if r.returncode != 1 or "does not match -hash:" not in r.stderr or os.path.exists(os.path.join(t, "res/apks/.proar-src/demo")):
+    if r.returncode != 1 or "does not match -hash:" not in r.stderr or os.path.exists(os.path.join(t, "Compile/source/.proar-src/demo")):
         fail("wrong commit " + r.stderr[-300:])
     # archives: a folder inside, as repository archives have, checked by SHA-256
     web = os.path.join(t, "web")
@@ -475,23 +532,31 @@ public class Main extends Activity {
                 fail(label + ": left " + g)
 
     wrong = "-hash:" + "1" * 64
-    must_halt("wrong hash for an address", run(address, wrong, "-out:w1", extra=web_env), "does not match its SHA-256", ["w1/.proar-src/demo-3.1.zip", "w1/.proar-src/demo-3.1.zip.d"])
-    must_halt("wrong hash for a file", run("-source:web/demo-3.1.zip", wrong, "-out:w2"), "does not match its SHA-256", ["w2/.proar-src/demo-3.1.zip.d"])
+    must_halt("wrong hash for an address", run(address, wrong, "-out:w1", extra=web_env), "does not match its SHA-256", ["Compile/source/.proar-src/demo-3.1.zip", "Compile/source/.proar-src/demo-3.1.zip.d"])
+    must_halt("wrong hash for a file", run("-source:web/demo-3.1.zip", wrong, "-out:w2"), "does not match its SHA-256", ["Compile/source/.proar-src/demo-3.1.zip.d"])
     if not os.path.exists(packed):
         fail("a local archive was removed")
-    must_halt("a commit hash for an archive", run(address, commit, "-out:w3", extra=web_env), "checked with its SHA-256", ["w3/.proar-src/demo-3.1.zip"])
+    must_halt("a commit hash for an archive", run(address, commit, "-out:w3", extra=web_env), "checked with its SHA-256", ["Compile/source/.proar-src/demo-3.1.zip"])
     write(web, "other.sums", "%s  somebody-else.zip\n%s  another.zip\n" % (sha, sha))
-    must_halt("SHA file without the name", run(address, "-hash:web/other.sums", "-out:w4", extra=web_env), "no hash for demo-3.1.zip", ["w4/.proar-src/demo-3.1.zip"])
+    must_halt("SHA file without the name", run(address, "-hash:web/other.sums", "-out:w4", extra=web_env), "no hash for demo-3.1.zip", ["Compile/source/.proar-src/demo-3.1.zip"])
     write(web, "two.sums", "%s  demo-3.1.zip\n%s  demo-3.1.zip\n" % (sha, "2" * 64))
-    must_halt("SHA file with two hashes", run(address, "-hash:web/two.sums", "-out:w5", extra=web_env), "two hashes", ["w5/.proar-src/demo-3.1.zip"])
+    must_halt("SHA file with two hashes", run(address, "-hash:web/two.sums", "-out:w5", extra=web_env), "two hashes", ["Compile/source/.proar-src/demo-3.1.zip"])
     write(web, "empty.sums", "\n   \n# nothing\n")
     must_halt("empty SHA file", run(address, "-hash:web/empty.sums", "-out:w6", extra=web_env), "no hash for", [])
     must_halt("download fails", run("-source:https://example.invalid/rel/nothing.zip", "-hash:" + sha, "-out:w7", extra=web_env), "step failed", [])
-    os.makedirs(os.path.join(t, "w8/.proar-src"))
-    write(t, "w8/.proar-src/demo-3.1.zip", "mine")
+    theirs = os.path.join(t, "Compile/source/.proar-src")
+    shutil.rmtree(theirs, ignore_errors=True)
+    os.makedirs(theirs)
+    write(theirs, "demo-3.1.zip", "mine")
     must_halt("somebody else's file", run(address, "-hash:" + sha, "-out:w8", extra=web_env), "not made by P-Roar", [])
-    if open(os.path.join(t, "w8/.proar-src/demo-3.1.zip")).read() != "mine":
+    if open(os.path.join(theirs, "demo-3.1.zip")).read() != "mine":
         fail("a file P-Roar did not make was changed")
+    shutil.rmtree(theirs)
+    # a name and password in an address stay out of the log
+    r = run("-source:https://bob:hunter2@example.invalid/rel/nothing.zip", "-hash:" + "3" * 64, extra=web_env)
+    said = open(os.path.join(t, "out/build.log")).read()
+    if r.returncode != 1 or "hunter2" in said or "https://***@example.invalid" not in said:
+        fail("password in the log: %d %s" % (r.returncode, said[-600:]))
     # a git repository may take its commit from a SHA file too
     write(t, "commits.txt", "# pinned\n%s  demo\n" % ("ab12" * 10))
     built("git with a SHA file", run(url, "-hash:commits.txt", "-out:from-git", extra=fake), "from-git", "source verified, commit " + "ab12" * 10)

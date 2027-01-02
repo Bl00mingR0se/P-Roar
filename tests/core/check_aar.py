@@ -181,8 +181,9 @@ def build(d, modules=None):
     env = dict(os.environ, HOME=os.path.join(work, "home"), PATH=path, PROAR_MODULES=bindir)
     os.makedirs(env["HOME"], exist_ok=True)
     first = ["--module:" + modules, d] if modules else ["--apk", d]
-    return subprocess.run([os.path.join(bindir, "proar")] + first + ["-o", os.path.join(d, "out.apk")],
-                          env=env, capture_output=True, text=True, timeout=1800)
+    # run from the app folder, so each app has its own Compile/
+    return subprocess.run([os.path.join(os.path.abspath(bindir), "proar")] + first + ["-o", os.path.join(d, "out.apk"), "--keep-work"],
+                          env=env, cwd=d, capture_output=True, text=True, timeout=1800)
 
 
 d = app("app", {"mylib.aar": aar, "tool.jar": zipped(tool_entries), "other.jar": other})
@@ -230,7 +231,7 @@ for name, modules in [("many", None), ("manyjvm", "manifest, res, jvm, java, dex
     r = build(d, modules)
     check(r.returncode == 0, name + " build failed:\n" + r.stdout[-700:] + "\n--\n" + r.stderr[-1200:])
     if r.returncode == 0:
-        args = os.path.join(d, "build/proar/classpath.args")
+        args = os.path.join(d, "Compile/artifacts/classpath.args")
         check(os.path.exists(args) and os.path.getsize(args) > 131072, name + ": the class path did not pass 128 KB")
         if not real_kotlinc:
             with open(ktargs) as f:
