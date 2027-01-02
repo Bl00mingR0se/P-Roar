@@ -305,7 +305,8 @@ fun p_rmtree(path, depth):
             else:
                if syscall(35, 0 - 100, child, 0) < 0:
                   p_rmtree(child, depth + 1)
-            syscall(215, child, 16384)
+            # give back exactly what p_cat took: more would free its neighbours
+            syscall(215, child, p_len(child) + 1)
             removed = removed + 1
          at = at + load8(d + 16) + load8(d + 17) * 256
       if removed == 0:
