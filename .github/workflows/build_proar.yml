@@ -147,7 +147,7 @@ jobs:
             url="https://github.com/$GITHUB_REPOSITORY/archive/$GITHUB_SHA.$kind"
             curl -fsSL -o "real.$kind" "$url"
             sha=$(sha256sum "real.$kind" | cut -d' ' -f1)
-            mkdir -p "ref-$kind" "out-$kind"
+            mkdir -p "ref-$kind"
             if [ "$kind" = zip ]; then unzip -q "real.$kind" -d "ref-$kind"; else tar xzf "real.$kind" -C "ref-$kind"; fi
             # the repository is not an app, so proar stops after verifying and unpacking
             rc=0; "$root/bin-test/proar" -source:"$url" -hash:"$sha" -out:"out-$kind" > log 2>&1 || rc=$?
@@ -155,7 +155,9 @@ jobs:
             test "$rc" = 1
             grep -q "source verified, SHA-256 $sha" log
             grep -q "P-Roar cannot build this yet" log
-            diff -r "ref-$kind" out-$kind/.proar-src/*.d
+            # the source is unpacked under Compile/, which a build that stops keeps
+            diff -r "ref-$kind" "Compile/source/.proar-src/$GITHUB_SHA.$kind.d"
+            grep -q "P-Roar cannot build this yet" out/build.log
           done
 
       # ---- Ninja executor: differential test against the real ninja ----
