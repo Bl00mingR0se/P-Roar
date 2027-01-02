@@ -170,7 +170,7 @@ fun z_fail(st, why, detail, hint):
    return 0
 
 fun z_alloc(n):
-   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   p = syscall(222, 0, n, 3, 16418, 0 - 1, 0)
    if p < 0:
       z_fail(0, "out of memory", "", "close other programs")
    return p
@@ -349,7 +349,7 @@ fun z_add(st, name, path):
       z_fail(st, "cannot update ", load64(st + 80), "write to a regular file")
    cd = load64(st + 16)
    c = load64(st + 24)
-   if zip_write_cdh(cd, 16777216, c, n) == 0:
+   if zip_write_cdh(cd, 268435456, c, n) == 0:
       z_fail(st, "too many names", "", "shorten the paths")
    write_u16_le(cd, c + 8, flags)
    write_u16_le(cd, c + 14, 33)
@@ -442,7 +442,7 @@ fun z_read_dir(st, dir, mem):
                if load8(name + 1) == 46 and load8(name + 2) == 0:
                   dots = 1
          if dots == 0:
-            if n >= 65535 or used > 4000000:
+            if n >= 65535 or used > 67000000:
                z_fail(st, "too many files in ", dir, "split the folder")
             store8(mem + used, load8(d + 18))
             store64(mem + 40960 + n * 8, mem + used)
@@ -455,7 +455,7 @@ fun z_read_dir(st, dir, mem):
 fun z_walk(st, dir, rel, depth):
    if depth > 32:
       z_fail(st, "folders nest too deeply: ", dir, "check for a link loop")
-   mem = z_alloc(4194304)
+   mem = z_alloc(67108864)
    full = mem + 32768
    child = mem + 36864
    at = z_append(st, full, 0, dir)
@@ -488,7 +488,7 @@ fun z_walk(st, dir, rel, depth):
          else:
             z_add(st, child, full)
       i = i + 1
-   syscall(215, mem, 4194304)
+   syscall(215, mem, 67108864)
    return 0
 
 fun z_pair(st, arg):
@@ -508,17 +508,17 @@ fun z_list(st, path):
    fd = syscall(56, 0 - 100, path, 0, 0)
    if fd < 0:
       z_fail(st, "cannot open list ", path, "check the path")
-   buf = z_alloc(8388608)
+   buf = z_alloc(1073741824)
    n = 0
    done = 0
    cyc done == 0:
-      r = syscall(63, fd, buf + n, 8388607 - n)
+      r = syscall(63, fd, buf + n, 1073741823 - n)
       if r <= 0:
          done = 1
       else:
          n = n + r
-         if n >= 8388607:
-            z_fail(st, "list is over 8 MB: ", path, "use -C for folders")
+         if n >= 1073741823:
+            z_fail(st, "list is over 1 GB: ", path, "use -C for folders")
    syscall(57, fd)
    i = 0
    cyc i < n:
@@ -666,9 +666,9 @@ fun z_check(st, path):
    count = read_u16_le(buf, 10)
    cd_len = z_u32(buf + 12)
    cd_off = z_u32(buf + 16)
-   if cd_off + cd_len != size - 22 or cd_len > 16777216:
+   if cd_off + cd_len != size - 22 or cd_len > 268435456:
       z_fail(st, "bad central directory in ", path, "rebuild the APK")
-   cd = z_alloc(16777216 + 65536)
+   cd = z_alloc(268435456 + 65536)
    z_pread(st, fd, cd, cd_len, cd_off)
    at = 0
    seen = 0
@@ -722,7 +722,7 @@ fun zip_cli():
       z_err("       proar_zip check FILE.apk | list DIR\n")
       return 2
    st = z_alloc(4096)
-   store64(st + 16, z_alloc(16777216))
+   store64(st + 16, z_alloc(268435456))
    store64(st + 40, z_alloc(1048576))
    store64(st + 48, z_alloc(4096))
    z_crc_table(load64(st + 48))

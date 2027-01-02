@@ -48,8 +48,10 @@ fun p_halt(why, detail, hint):
    syscall(94, 1)
    return 0
 
+# memory is only reserved here; it costs RAM when it is first written to, so a
+# roomy table is free and the machine's own memory is the limit
 fun p_alloc(n):
-   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   p = syscall(222, 0, n, 3, 16418, 0 - 1, 0)
    if p < 0:
       p_halt("out of memory", "", "close other programs")
    return p
@@ -72,8 +74,6 @@ fun p_ends(s, suffix):
 fun p_put(dst, at, src):
    i = 0
    cyc load8(src + i) != 0:
-      if at + i >= 16000:
-         p_halt("path too long: ", src, "use shorter folder names")
       store8(dst + at + i, load8(src + i))
       i = i + 1
    store8(dst + at + i, 0)
@@ -102,7 +102,7 @@ fun p_num(n):
 
 # a new string made of a, b and c
 fun p_cat(a, b, c):
-   s = p_alloc(16384)
+   s = p_alloc(p_len(a) + p_len(b) + p_len(c) + 1)
    at = p_put(s, 0, a)
    at = p_put(s, at, b)
    p_put(s, at, c)
@@ -204,9 +204,11 @@ fun p_module(st, name):
       return found
    return p_tool(st, name, "install P-Roar with tools/install_proar.sh")
 
-# the whole file, NUL padded; its length goes to lenp when that is not 0
-fun p_read(path, cap, lenp):
-   buf = p_alloc(cap + 1)
+# the whole file, NUL padded, however long; its length goes to lenp when that
+# is not 0
+fun p_read(path, lenp):
+   cap = 65536
+   buf = p_alloc(cap + 8)
    fd = syscall(56, 0 - 100, path, 0, 0)
    if fd < 0:
       p_halt("cannot open ", path, "check the path")
@@ -214,12 +216,20 @@ fun p_read(path, cap, lenp):
    done = 0
    cyc done == 0:
       r = syscall(63, fd, buf + total, cap - total)
-      if r <= 0:
+      if r < 0:
+         p_halt("cannot read ", path, "check the file")
+      if r == 0:
          done = 1
-      else:
-         total = total + r
-         if total >= cap:
-            p_halt("file too large: ", path, "split the module")
+      total = total + r
+      if total == cap:
+         more = p_alloc(cap * 2 + 8)
+         i = 0
+         cyc i < cap:
+            store64(more + i, load64(buf + i))
+            i = i + 8
+         syscall(215, buf, cap + 8)
+         buf = more
+         cap = cap * 2
    syscall(57, fd)
    if lenp != 0:
       store64(lenp, total)
@@ -329,15 +339,15 @@ fun p_work_dir(st):
 
 # ---- running programs: av holds a count, then a 0-terminated argument list
 fun p_args(prog):
-   av = p_alloc(65536)
+   av = p_alloc(1048576)
    store64(av, 1)
    store64(av + 8, prog)
    return av
 
 fun p_add(av, s):
    n = load64(av)
-   if n >= 8000:
-      p_halt("too many arguments for ", load64(av + 8), "split the module")
+   if n >= 131070:
+      p_halt("the command line is longer than Linux allows: ", load64(av + 8), "split the module")
    store64(av + 8 + n * 8, s)
    store64(av, n + 1)
    return 0
@@ -349,7 +359,9 @@ fun p_add2(av, a, b):
 
 fun p_exec(st, av):
    store64(av + 8 + load64(av) * 8, 0)
-   syscall(221, load64(av + 8), av + 8, load64(st))
+   r = syscall(221, load64(av + 8), av + 8, load64(st))
+   if r == 0 - 7:
+      p_halt("the command line is longer than Linux allows: ", load64(av + 8), "split the module")
    p_halt("cannot run ", load64(av + 8), "check it is an ARM64 program")
    return 0
 
@@ -644,7 +656,7 @@ fun p_attr(s, end, name):
 
 # package-versionName from AndroidManifest.xml; "app" when it names neither
 fun p_app_name(app):
-   s = p_read(p_cat(app, "/AndroidManifest.xml", ""), 1048575, 0)
+   s = p_read(p_cat(app, "/AndroidManifest.xml", ""), 0)
    tag = 0
    cyc load8(s) != 0 and tag == 0:
       if p_starts(s, "<!--") == 1:
@@ -685,7 +697,7 @@ fun p_java21(st, javac):
    p_add(av, "-version")
    if p_run(st, av, out) != 0:
       p_halt("javac does not run: ", javac, "pkg install openjdk-21")
-   s = p_read(out, 4095, 0)
+   s = p_read(out, 0)
    i = 0
    cyc load8(s + i) != 0 and load8(s + i) != 32:
       i = i + 1
@@ -738,7 +750,7 @@ fun p_sources_q(st, dir, suffix, list, q):
    p_add2(av, "list", dir)
    if p_run(st, av, out) != 0:
       p_halt("cannot list ", dir, "the message above says why")
-   s = p_read(out, 4194303, 0)
+   s = p_read(out, 0)
    n = 0
    i = 0
    cyc load8(s + i) != 0:
@@ -764,7 +776,7 @@ fun p_sources(st, dir, suffix, list):
 # 192 AAR folders, 200 merged manifest, 208 AARs with resources, 216 Java
 # resource list, 224 jar paths
 fun p_manifest_tag(path, name):
-   s = p_read(path, 1048575, 0)
+   s = p_read(path, 0)
    tag = 0
    cyc load8(s) != 0 and tag == 0:
       if p_starts(s, "<!--") == 1:
@@ -845,7 +857,7 @@ fun p_java_resource(rel):
 # add one file to the end of another, then a newline
 fun p_append(from, to):
    len = p_alloc(16)
-   data = p_read(from, 1048575, len)
+   data = p_read(from, len)
    fd = syscall(56, 0 - 100, to, 1089, 420)
    if fd < 0:
       p_halt("cannot write ", to, "check the folder")
@@ -857,20 +869,17 @@ fun p_append(from, to):
 # a jar goes on the class path and into the DEX; its other files go into the APK
 fun p_lib_jar(st, jar, work, out):
    n = load64(st + 168)
-   if n >= 1000:
-      p_halt("more than 1000 library jars in ", load64(st + 16), "remove some")
    if p_has_char(jar, 58) == 1:
       p_halt("a library path holds a colon: ", jar, "rename it")
    store64(load64(st + 224) + n * 8, jar)
    store64(st + 168, n + 1)
-   store64(st + 160, p_cat(load64(st + 160), ":", jar))
    dir = p_cat(work, "/r", p_num(n))
    p_unpack(st, jar, dir)
    names = p_cat(work, "/names.txt", "")
    fd = p_create(names, 384)
    p_sources_q(st, dir, "", fd, "")
    syscall(57, fd)
-   s = p_read(names, 4194303, 0)
+   s = p_read(names, 0)
    cut = p_len(dir) + 1
    cyc load8(s) != 0:
       next = p_cut_line(s)
@@ -889,8 +898,6 @@ fun p_lib_jar(st, jar, work, out):
 
 fun p_lib_aar(st, aar, work, out):
    k = load64(st + 176)
-   if k >= 1000:
-      p_halt("more than 1000 AAR files in ", load64(st + 16), "remove some")
    dir = p_cat(work, "/a", p_num(k))
    p_unpack(st, aar, dir)
    manifest = p_cat(dir, "/AndroidManifest.xml", "")
@@ -921,12 +928,28 @@ fun p_lib_aar(st, aar, work, out):
       fd = p_create(names, 384)
       p_sources_q(st, inner, ".jar", fd, "")
       syscall(57, fd)
-      s = p_read(names, 1048575, 0)
+      s = p_read(names, 0)
       cyc load8(s) != 0:
          next = p_cut_line(s)
          p_lib_jar(st, s, work, out)
          s = next
    return 0
+
+# ":jar:jar..." for every library jar, made in one piece
+fun p_join_classpath(st):
+   total = 1
+   i = 0
+   cyc i < load64(st + 168):
+      total = total + p_len(load64(load64(st + 224) + i * 8)) + 1
+      i = i + 1
+   cp = p_alloc(total)
+   at = 0
+   i = 0
+   cyc i < load64(st + 168):
+      at = p_put(cp, at, ":")
+      at = p_put(cp, at, load64(load64(st + 224) + i * 8))
+      i = i + 1
+   return cp
 
 fun p_libs(st):
    store64(st + 160, "")
@@ -944,11 +967,11 @@ fun p_libs(st):
    if n == 0:
       return 0
    p_out("proar: reading the libraries in libs/\n")
-   store64(st + 192, p_alloc(8192))
-   store64(st + 224, p_alloc(8192))
+   store64(st + 192, p_alloc(8388608))
+   store64(st + 224, p_alloc(8388608))
    list = p_cat(work, "/java-resources.txt", "")
    out = p_create(list, 384)
-   s = p_read(names, 1048575, 0)
+   s = p_read(names, 0)
    cyc load8(s) != 0:
       next = p_cut_line(s)
       if p_ends(s, ".aar") == 1:
@@ -958,6 +981,7 @@ fun p_libs(st):
       s = next
    syscall(57, out)
    store64(st + 216, list)
+   store64(st + 160, p_join_classpath(st))
    if load64(st + 176) == 0:
       return 0
    merged = p_cat(load64(st + 96), "/AndroidManifest.xml", "")
@@ -1019,7 +1043,7 @@ fun p_resources(st):
       p_add2(av, res, "-o")
       p_add(av, zip)
       p_step(st, "compiling resources", av)
-   overlays = p_alloc(8192)
+   overlays = p_alloc(8388608)
    nover = 0
    i = 0
    cyc i < load64(st + 176):
@@ -1058,6 +1082,35 @@ fun p_resources(st):
    p_step(st, "linking resources", av)
    return 0
 
+# Linux refuses one argument over 128 KB, so a long class path goes to the
+# compiler in an argument file; returns what to give it instead, or 0
+fun p_long_classpath(st, cp):
+   if p_len(cp) <= 100000:
+      return 0
+   file = p_cat(load64(st + 96), "/classpath.args", "")
+   quoted = p_alloc(p_len(cp) * 2 + 32)
+   at = p_put(quoted, 0, "\"")
+   i = 0
+   cyc load8(cp + i) != 0:
+      if load8(cp + i) == 92 or load8(cp + i) == 34:
+         store8(quoted + at, 92)
+         at = at + 1
+      store8(quoted + at, load8(cp + i))
+      at = at + 1
+      i = i + 1
+   at = p_put(quoted, at, "\"\n")
+   fd = p_create(file, 420)
+   p_write_all(fd, quoted, at, file)
+   syscall(57, fd)
+   return p_cat("@", file, "")
+
+fun p_add_classpath(st, av, cp):
+   file = p_long_classpath(st, cp)
+   if file == 0:
+      file = cp
+   p_add2(av, "-classpath", file)
+   return 0
+
 # the jvm module: the same kotlinc, fed one packet of files at a time
 fun p_kotlin_packets(st, jar, kotlinc, out):
    app = load64(st + 16)
@@ -1089,12 +1142,17 @@ fun p_kotlin(st, jar):
    store64(st + 120, kotlinc)
    out = p_cat(load64(st + 96), "/kotlin.jar", "")
    if p_named(load64(st + 136), "jvm") == 1:
-      p_kotlin_packets(st, p_cat(jar, load64(st + 160), ""), kotlinc, out)
+      cp = p_cat(jar, load64(st + 160), "")
+      file = p_long_classpath(st, cp)
+      if file != 0:
+         cp = file
+      p_kotlin_packets(st, cp, kotlinc, out)
       return 1
    av = p_args(kotlinc)
    p_add2(av, "-no-jdk", "-jvm-target")
-   p_add2(av, "21", "-classpath")
-   p_add2(av, p_cat(jar, load64(st + 160), ""), "-d")
+   p_add(av, "21")
+   p_add_classpath(st, av, p_cat(jar, load64(st + 160), ""))
+   p_add(av, "-d")
    p_add(av, out)
    dirs = p_alloc(64)
    store64(dirs, p_cat(app, "/kotlin", ""))
@@ -1121,7 +1179,7 @@ fun p_module_info(st, core, dir):
    p_add2(av, "tf", core)
    if p_run(st, av, listing) != 0:
       p_halt("cannot list ", core, "download the SDK platform again")
-   s = p_read(listing, 8388607, 0)
+   s = p_read(listing, 0)
    seen = p_alloc(65536)
    count = 0
    info = p_cat(dir, "/module-info.java", "")
@@ -1213,7 +1271,7 @@ fun p_same_stamp(dir, stamp):
    file = p_cat(dir, "/stamp", "")
    if p_exists(file) == 0:
       return 0
-   return p_eq(p_read(file, 65535, 0), stamp)
+   return p_eq(p_read(file, 0), stamp)
 
 # the image for this platform jar and JDK, reused from ~/.proar when unchanged
 fun p_android_system(st, jar, major):
@@ -1279,7 +1337,7 @@ fun p_java(st, jar, kotlin):
    p_add2(av, "-target", "21")
    p_add2(av, "-encoding", "UTF-8")
    p_add(av, "-proc:none")
-   p_add2(av, "-classpath", cp)
+   p_add_classpath(st, av, cp)
    p_add2(av, "-d", classes)
    p_add(av, p_cat("@", listfile, ""))
    p_step(st, "compiling Java", av)
@@ -1792,7 +1850,7 @@ fun p_fetch(st, url, dir, hash):
    p_add2(av, "rev-parse", "HEAD")
    if p_run(st, av, head) != 0:
       p_halt("cannot read the fetched commit in ", dest, "the message above says why")
-   got = p_read(head, 255, 0)
+   got = p_read(head, 0)
    i = 0
    cyc load8(got + i) != 0 and load8(got + i) != 10:
       i = i + 1
@@ -2003,7 +2061,7 @@ fun p_hash_value(st, arg, name, work):
    else:
       if p_exists(arg) == 0 or p_isdir(arg) == 1:
          p_halt("-hash: is not a full hash or a SHA file: ", arg, "40 or 64 hex digits, or a file such as SHA256SUMS.txt")
-   h = p_sha_lookup(p_read(file, 1048575, 0), name)
+   h = p_sha_lookup(p_read(file, 0), name)
    if h == 0:
       p_halt("the SHA file has no hash for ", name, "its lines look like: HASH  NAME")
    return h
@@ -2013,7 +2071,7 @@ fun p_hash_value(st, arg, name, work):
 fun p_beside(file, name):
    side = p_cat(file, ".sha256", "")
    if p_exists(side) == 1:
-      h = p_sha_lookup(p_read(side, 1048575, 0), name)
+      h = p_sha_lookup(p_read(side, 0), name)
       if h == 0:
          p_halt("the SHA file beside it has no hash for ", name, side)
       return h
@@ -2025,7 +2083,7 @@ fun p_beside(file, name):
       if i == 1:
          side = p_cat(dir, "SHA256SUMS", "")
       if p_exists(side) == 1:
-         h = p_sha_lookup(p_read(side, 1048575, 0), name)
+         h = p_sha_lookup(p_read(side, 0), name)
          if h != 0:
             return h
       i = i + 1
@@ -2037,7 +2095,7 @@ fun p_sha256_of(st, file, work):
    p_add2(av, "sha256", file)
    if p_run(st, av, got) != 0:
       p_halt("cannot hash ", file, "the message above says why")
-   text = p_read(got, 16000, 0)
+   text = p_read(got, 0)
    store8(text + 64, 0)
    syscall(35, 0 - 100, got, 0)
    return text
@@ -2226,12 +2284,12 @@ fun p_short(st, argc, args):
 fun proar_cli():
    st = p_alloc(4096)
    len = p_alloc(4096)
-   cmd = p_read("/proc/self/cmdline", 1048575, len)
-   args = p_alloc(65536)
-   argc = p_split(cmd, load64(len), args, 8000)
-   env = p_read("/proc/self/environ", 1048575, len)
-   envp = p_alloc(65536)
-   p_split(env, load64(len), envp, 8000)
+   cmd = p_read("/proc/self/cmdline", len)
+   args = p_alloc(8388608)
+   argc = p_split(cmd, load64(len), args, 1048575)
+   env = p_read("/proc/self/environ", len)
+   envp = p_alloc(8388608)
+   p_split(env, load64(len), envp, 1048575)
    store64(st, envp)
    store64(st + 104, p_alloc(4096))
    store64(st + 80, "24")
@@ -2255,7 +2313,7 @@ fun proar_cli():
 
 # ---- the machine: its memory first, then its system
 fun p_ram_mb():
-   s = p_read("/proc/meminfo", 65535, 0)
+   s = p_read("/proc/meminfo", 0)
    cyc load8(s) != 0 and p_starts(s, "MemTotal:") == 0:
       s = s + 1
    if load8(s) == 0:

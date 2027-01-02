@@ -9,12 +9,12 @@ proar_aapt. Needs aapt2, javac 21 and ANDROID_JAR (API 30 or newer). Without d8
 on PATH a stand-in records what proar hands to d8, so only the DEX itself goes
 untested. PROAR_EMU=qemu-aarch64 runs the ARM64 tools on another CPU.
 """
-import io, os, shutil, subprocess, sys, tempfile, zipfile
+import io, json, os, shutil, subprocess, sys, tempfile, zipfile
 
 SRC = os.path.abspath(sys.argv[1])
 EMU = os.environ.get("PROAR_EMU", "").split()
 JAR = os.environ["ANDROID_JAR"]
-TOOLS = ["proar", "proar_merge", "proar_unpack", "proar_zip", "proar_sign", "proar_aapt"]
+TOOLS = ["proar", "proar_merge", "proar_unpack", "proar_zip", "proar_sign", "proar_aapt", "proar_jvm", "proar_kotlin", "proar_kpack"]
 NS = 'xmlns:android="http://schemas.android.com/apk/res/android"'
 bad = []
 
@@ -64,6 +64,16 @@ for tool in TOOLS:
     else:
         shutil.copy(real, os.path.join(bindir, tool))
     os.chmod(os.path.join(bindir, tool), 0o755)
+if EMU:
+    # proar_jvm starts its siblings from its own folder: give it one where each
+    # sibling is a wrapper, so no binfmt setup is needed
+    beside = os.path.join(work, "jvm")
+    os.makedirs(beside)
+    shutil.copy(os.path.join(SRC, "proar_jvm"), os.path.join(beside, "proar_jvm"))
+    for tool in ["proar_kotlin", "proar_kpack", "proar_zip"]:
+        shutil.copy(os.path.join(bindir, tool), os.path.join(beside, tool))
+    put(os.path.join(bindir, "proar_jvm"),
+        '#!/bin/sh\nexec %s "%s" "$@"\n' % (" ".join(EMU), os.path.join(beside, "proar_jvm")))
 real_d8 = shutil.which("d8")
 d8args = os.path.join(work, "d8.args")
 path = os.environ["PATH"]
@@ -72,6 +82,47 @@ if not real_d8:
     put(stub, '#!/bin/sh\nprintf "%%s\\n" "$@" > "%s"\nwhile [ "$1" != "--output" ]; do shift; done\n'
               'printf dex > "$2/classes.dex"\n' % d8args)
     os.chmod(stub, 0o755)
+    path = os.path.dirname(stub) + os.pathsep + path
+
+
+def kotlinc_targets_21():
+    src = os.path.join(work, "probe", "P.kt")
+    put(src, "class P\n")
+    r = subprocess.run(["kotlinc", "-no-jdk", "-jvm-target", "21", "-d", src + ".jar", src],
+                       capture_output=True, timeout=600)
+    return r.returncode == 0
+
+
+# An old kotlinc cannot build here. The stand-in opens argument files as kotlinc
+# does and records what it was given; CI runs the real one.
+ktargs = os.path.join(work, "kotlinc.args")
+real_kotlinc = kotlinc_targets_21()
+if not real_kotlinc:
+    stub = os.path.join(work, "stub", "kotlinc")
+    put(stub, """#!%s -I
+import json, os, re, sys, zipfile
+args = []
+for a in sys.argv[1:]:
+    if a.startswith("@"):
+        for line in open(a[1:]):
+            line = line.rstrip("\\n")
+            if line.startswith(chr(34)):
+                line = re.sub(r"\\\\(.)", r"\\1", line[1:-1])
+            args.append(line)
+    else:
+        args.append(a)
+with open(%r, "a") as f:
+    f.write(json.dumps(args) + "\\n")
+out = args[args.index("-d") + 1]
+if out.endswith(".jar"):
+    zipfile.ZipFile(out, "w").close()
+else:
+    os.makedirs(os.path.join(out, "stub"), exist_ok=True)
+    open(os.path.join(out, "stub", "P.class"), "wb").close()
+""" % (sys.executable, ktargs))
+    os.chmod(stub, 0o755)
+    # where proar looks for the standard library, beside kotlinc
+    put(os.path.join(work, "lib", "kotlin-stdlib.jar"), zipped({}))
     path = os.path.dirname(stub) + os.pathsep + path
 
 # ---- the libraries
@@ -126,11 +177,12 @@ def app(name, libs):
     return d
 
 
-def build(d):
+def build(d, modules=None):
     env = dict(os.environ, HOME=os.path.join(work, "home"), PATH=path, PROAR_MODULES=bindir)
     os.makedirs(env["HOME"], exist_ok=True)
-    return subprocess.run([os.path.join(bindir, "proar"), "--apk", d, "-o", os.path.join(d, "out.apk")],
-                          env=env, capture_output=True, text=True, timeout=600)
+    first = ["--module:" + modules, d] if modules else ["--apk", d]
+    return subprocess.run([os.path.join(bindir, "proar")] + first + ["-o", os.path.join(d, "out.apk")],
+                          env=env, capture_output=True, text=True, timeout=1800)
 
 
 d = app("app", {"mylib.aar": aar, "tool.jar": zipped(tool_entries), "other.jar": other})
@@ -166,6 +218,29 @@ if r.returncode == 0:
             got = f.read()
         check(got.count(".jar\n") >= 5, "d8 must get the app and the four library jars:\n" + got)
         check("/libs/tool.jar" in got and "/libs/other.jar" in got and "classes.jar" in got and "inner.jar" in got, got)
+
+# more libraries than one command line argument can name: the class path passes
+# Linux's 128 KB, so javac and kotlinc must get it in an argument file
+many = {"%s%04d.jar" % ("x" * 230, i): zipped({"many/%d.txt" % i: "n"}) for i in range(560)}
+many["zz-tool.jar"] = zipped(tool_entries)
+for name, modules in [("many", None), ("manyjvm", "manifest, res, jvm, java, dex, zip, sign")]:
+    d = app(name, dict(many, **{"mylib.aar": aar}))
+    put(os.path.join(d, "kotlin/org/ex/app/Also.kt"),
+        "package org.ex.app\nclass Also { fun one() = org.ex.jarlib.Tool.one() + org.ex.lib.Lib.id() }\n")
+    r = build(d, modules)
+    check(r.returncode == 0, name + " build failed:\n" + r.stdout[-700:] + "\n--\n" + r.stderr[-1200:])
+    if r.returncode == 0:
+        args = os.path.join(d, "build/proar/classpath.args")
+        check(os.path.exists(args) and os.path.getsize(args) > 131072, name + ": the class path did not pass 128 KB")
+        if not real_kotlinc:
+            with open(ktargs) as f:
+                given = json.loads(f.read().splitlines()[-1])
+            cp = given[given.index("-classpath") + 1].split(":")
+            check(len(cp) >= 561, name + ": kotlinc was given %d class path entries" % len(cp))
+            lost = [e for e in cp if not os.path.exists(e)]
+            check(not lost, name + ": class path entries that do not exist: %r" % lost[:3])
+        got = set(zipfile.ZipFile(os.path.join(d, "out.apk")).namelist())
+        check("many/0.txt" in got and "many/559.txt" in got, name + ": library files missing from the APK")
 
 # a library with only 32-bit native code is refused
 r = build(app("app32", {"old.aar": zipped({"AndroidManifest.xml": manifest, "jni/armeabi-v7a/libold.so": so})}))

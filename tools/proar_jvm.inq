@@ -45,7 +45,8 @@ fun die(why, detail):
    return 0
 
 fun mem(n):
-   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   # reserved only: a page costs RAM when it is first written
+   p = syscall(222, 0, n, 3, 16418, 0 - 1, 0)
    if p < 0 and p > 0 - 4096:
       die("out of memory", "")
    return p
@@ -142,7 +143,8 @@ fun create(path):
 # ---- running programs
 # g: 0 envp, 8 tool folder, 16 kotlinc, 24 class path, 32 out jar, 40 work,
 # 48 packet bytes, 56 heap step, 64 metaspace step, 72 stack step,
-# 80 plan text, 88 packet count, 96 plan length, 104 class cache option or 0
+# 80 plan text, 88 packet count, 96 plan length, 104 class cache option or 0,
+# 112 argument files written
 
 # argument lists: a count followed by pointers
 fun args(prog):
@@ -158,6 +160,52 @@ fun add(av, s):
    store64(av + 8 + n * 8, s)
    store64(av, n + 1)
    return 0
+
+# Linux refuses one argument over 128 KB: a longer one goes to kotlinc quoted,
+# in an argument file
+fun add_long(g, av, value):
+   n = c_len(value)
+   if n <= 100000:
+      add(av, value)
+      return 0
+   quoted = mem(n * 2 + 8)
+   store8(quoted, 34)
+   at = 1
+   i = 0
+   cyc i < n:
+      if load8(value + i) == 92 or load8(value + i) == 34:
+         store8(quoted + at, 92)
+         at = at + 1
+      store8(quoted + at, load8(value + i))
+      at = at + 1
+      i = i + 1
+   store8(quoted + at, 34)
+   store8(quoted + at + 1, 10)
+   k = load64(g + 112)
+   store64(g + 112, k + 1)
+   file = cat3(load64(g + 40), "/long-", cat3(num(k), ".args", ""))
+   fd = create(file)
+   if syscall(64, fd, quoted, at + 2) != at + 2:
+      die("cannot write ", file)
+   syscall(57, fd)
+   add(av, cat3("@", file, ""))
+   return 0
+
+# the class path proar was given: itself, or quoted in an argument file
+fun class_path(arg):
+   if load8(arg) != 64:
+      return arg
+   text = read_all(arg + 1, 67108864)
+   out = mem(c_len(text) + 8)
+   i = 1
+   at = 0
+   cyc load8(text + i) != 0 and load8(text + i) != 34:
+      if load8(text + i) == 92:
+         i = i + 1
+      store8(out + at, load8(text + i))
+      at = at + 1
+      i = i + 1
+   return out
 
 # run and wait; output and errors go to log when it is not 0
 fun run(g, av, log):
@@ -316,7 +364,13 @@ fun packet_dir(g, k):
 
 # the class path and friend paths grow with every packet already built
 fun earlier(g, k, lead, sep, built):
-   s = mem(1048576)
+   total = c_len(lead) + 1
+   i = 1
+   cyc i < k:
+      if load8(built + i) == 1:
+         total = total + c_len(packet_dir(g, i)) + 1
+      i = i + 1
+   s = mem(total)
    at = 0
    cyc load8(lead + at) != 0:
       store8(s + at, load8(lead + at))
@@ -329,8 +383,6 @@ fun earlier(g, k, lead, sep, built):
                store8(s + at, sep)
                at = at + 1
          d = packet_dir(g, i)
-         if at + c_len(d) >= 1048000:
-            die("the class path is too long", "")
          j = 0
          cyc load8(d + j) != 0:
             store8(s + at, load8(d + j))
@@ -386,10 +438,10 @@ fun compile_packet(g, k, built):
       add(av, "-module-name")
       add(av, "main")
       add(av, "-classpath")
-      add(av, earlier(g, k, load64(g + 24), 58, built))
+      add_long(g, av, earlier(g, k, load64(g + 24), 58, built))
       friends = earlier(g, k, "-Xfriend-paths=", 44, built)
       if c_len(friends) > 15:
-         add(av, friends)
+         add_long(g, av, friends)
       add(av, "-d")
       add(av, out)
       add(av, cat3("@", list, ""))
@@ -672,7 +724,7 @@ fun prewarm(g):
    add(av, "-jvm-target")
    add(av, "21")
    add(av, "-classpath")
-   add(av, load64(g + 24))
+   add_long(g, av, load64(g + 24))
    add(av, "-d")
    add(av, cat3(work, "/warm", ""))
    add(av, kt)
@@ -692,7 +744,7 @@ fun main():
    envp = mem(131072)
    k = split(env, load64(lenp), envp, 16000)
    store64(envp + k * 8, 0)
-   cmd = read_proc("/proc/self/cmdline", 65536, lenp)
+   cmd = read_proc("/proc/self/cmdline", 4194304, lenp)
    argv = mem(4096)
    n = split(cmd, load64(lenp), argv, 500)
    if n < 6 or n > 7:
@@ -701,7 +753,7 @@ fun main():
    store64(g, envp)
    store64(g + 8, own_folder())
    store64(g + 16, load64(argv + 8))
-   store64(g + 24, load64(argv + 16))
+   store64(g + 24, class_path(load64(argv + 16)))
    store64(g + 32, load64(argv + 24))
    store64(g + 40, load64(argv + 32))
    store64(g + 48, 262144)

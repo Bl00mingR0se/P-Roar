@@ -85,7 +85,7 @@ fun m_copy(dst, src):
    return 0
 
 fun m_alloc(n):
-   p = syscall(222, 0, n, 3, 34, 0 - 1, 0)
+   p = syscall(222, 0, n, 3, 16418, 0 - 1, 0)
    if p <= 0:
       syscall(64, 2, "proar_merge halt! out of memory\n", 32)
       syscall(94, 1)
@@ -140,6 +140,16 @@ fun m_fail_line(path, line, msg, detail):
    m_err("\n")
    syscall(94, 1)
    return 0
+
+fun m_size(path):
+   fd = syscall(56, 0 - 100, path, 0, 0)
+   if fd < 0:
+      m_fail("cannot open manifest", path)
+   size = syscall(62, fd, 0, 2)
+   syscall(57, fd)
+   if size < 0:
+      m_fail("cannot read manifest", path)
+   return size
 
 fun m_read(path, buf, cap):
    fd = syscall(56, 0 - 100, path, 0, 0)
@@ -240,13 +250,13 @@ fun m_parse_int(s):
 
 fun m_new_state():
    st = m_alloc(256)
-   store64(st + 0, m_alloc(4194304))
+   store64(st + 0, m_alloc(1073741824))
    store64(st + 8, 0)
-   store64(st + 16, 4194304)
-   store64(st + 24, m_alloc(8 * 128))
-   store64(st + 32, m_alloc(8 * 128))
+   store64(st + 16, 1073741824)
+   store64(st + 24, m_alloc(8388608))
+   store64(st + 32, m_alloc(8388608))
    store64(st + 40, 0)
-   store64(st + 72, m_alloc(8 * 1024))
+   store64(st + 72, m_alloc(8388608))
    store64(st + 80, 0)
    store64(st + 88, 0)
    store64(st + 96, 0)
@@ -270,15 +280,24 @@ fun m_dup(st, s, slen):
 fun m_dup_c(st, s):
    return m_dup(st, s, m_len(s))
 
+# a copy twice the size (len is a multiple of 8)
+fun m_grow(old, len):
+   more = m_alloc(len * 2)
+   i = 0
+   cyc i < len:
+      store64(more + i, load64(old + i))
+      i = i + 8
+   return more
+
 fun m_new_node(tag, pkg):
    nd = m_alloc(64)
    store64(nd + 0, tag)
    store64(nd + 8, m_alloc(24 * 64))
    store64(nd + 16, 0)
    store64(nd + 24, 64)
-   store64(nd + 32, m_alloc(8 * 4096))
+   store64(nd + 32, m_alloc(8 * 512))
    store64(nd + 40, 0)
-   store64(nd + 48, 4096)
+   store64(nd + 48, 512)
    store64(nd + 56, pkg)
    return nd
 
@@ -313,7 +332,9 @@ fun m_node_set_attr(nd, name, val, origin):
          return 0
       i = i + 1
    if n >= load64(nd + 24):
-      m_fail("too many attributes on element", load64(nd + 0))
+      ap = m_grow(ap, n * 24)
+      store64(nd + 8, ap)
+      store64(nd + 24, n * 2)
    store64(ap + n * 24 + 0, name)
    store64(ap + n * 24 + 8, val)
    store64(ap + n * 24 + 16, origin)
@@ -324,7 +345,9 @@ fun m_node_add_child(nd, ch):
    cp = load64(nd + 32)
    n = load64(nd + 40)
    if n >= load64(nd + 48):
-      m_fail("too many children on element", load64(nd + 0))
+      cp = m_grow(cp, n * 8)
+      store64(nd + 32, cp)
+      store64(nd + 48, n * 2)
    store64(cp + n * 8, ch)
    store64(nd + 40, n + 1)
    return 0
@@ -434,8 +457,9 @@ fun m_expand_name(st, pkg, val):
 
 # ---- XML parser producing DOM root (<manifest>) ----
 fun m_parse_manifest(st, path, origin):
-   buf = m_alloc(1048576)
-   n = m_read(path, buf, 1048575)
+   size = m_size(path)
+   buf = m_alloc(size + 8)
+   n = m_read(path, buf, size + 1)
    stack = m_alloc(8 * 64)
    sp = 0
    root = 0
@@ -895,7 +919,7 @@ fun m_prune_removed(nd):
 fun m_append(buf, pos, s):
    i = 0
    cyc load8(s + i) != 0:
-      if pos + i >= 2097000:
+      if pos + i >= 536000000:
          m_fail("merged manifest is too large", 0)
       store8(buf + pos + i, load8(s + i))
       i = i + 1
@@ -907,7 +931,7 @@ fun m_append_value(buf, pos, s):
       if load8(s + i) == 34:
          pos = m_append(buf, pos, "&quot;")
       else:
-         if pos >= 2097000:
+         if pos >= 536000000:
             m_fail("merged manifest is too large", 0)
          store8(buf + pos, load8(s + i))
          pos = pos + 1
@@ -961,26 +985,26 @@ fun m_emit_node(buf, pos, nd, depth):
 
 # ---- CLI ----
 fun m_cli():
-   cmd = m_alloc(262144)
+   cmd = m_alloc(8388608)
    fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
    if fd < 0:
       m_fail("cannot read cmdline", 0)
    total = 0
    done = 0
    cyc done == 0:
-      n = syscall(63, fd, cmd + total, 262143 - total)
+      n = syscall(63, fd, cmd + total, 8388607 - total)
       if n <= 0:
          done = 1
       else:
          total = total + n
-         if total >= 262143:
+         if total >= 8388607:
             m_fail("the command line is too long", 0)
    syscall(57, fd)
-   args = m_alloc(8 * 4096)
+   args = m_alloc(8388608)
    argc = 0
    i = 0
    cyc i < total:
-      if argc >= 4096:
+      if argc >= 1048575:
          m_fail("too many arguments", 0)
       store64(args + argc * 8, cmd + i)
       argc = argc + 1
@@ -1004,8 +1028,6 @@ fun m_cli():
             if i + 1 >= argc:
                m_fail("missing value for --lib", 0)
             nl = load64(st + 80)
-            if nl >= 1000:
-               m_fail("more than 1000 libraries", 0)
             store64(libs + nl * 8, load64(args + (i + 1) * 8))
             store64(st + 80, nl + 1)
             i = i + 2
@@ -1042,8 +1064,6 @@ fun m_cli():
             if load8(kv + eq) != 61:
                m_fail("placeholder must be KEY=VAL", kv)
             pn = load64(st + 40)
-            if pn >= 127:
-               m_fail("more than 127 placeholders", 0)
             store64(load64(st + 24) + pn * 8, m_dup(st, kv, eq))
             store64(load64(st + 32) + pn * 8, kv + eq + 1)
             store64(st + 40, pn + 1)
@@ -1084,7 +1104,7 @@ fun m_cli():
       m_merge_lib(st, main_root, lroot)
       i = i + 1
    m_prune_removed(main_root)
-   obuf = m_alloc(2097152)
+   obuf = m_alloc(536870912)
    pos = m_append(obuf, 0, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
    pos = m_emit_node(obuf, pos, main_root, 0)
    m_save_atomic(out_path, obuf, pos)
