@@ -649,6 +649,12 @@ jobs:
           ./gradlew -I "$GITHUB_WORKSPACE/tools/proar_gradle_export.gradle" -Dproar.out="$RUNNER_TEMP/gradle" \
             -Dproar.classpath=debugCompileClasspath -PforceVlc4=true --no-configuration-cache --console=plain proarExport
 
+      - name: Versions come from the project read, never from proar_gradle
+        if: ${{ always() }}
+        run: |
+          chmod +x proar-arm64/proar_gradle-arm64
+          python3 -I tests/gradle/check_versions.py proar-arm64/proar_gradle-arm64
+
       - name: proar_gradle reads the same app, and the two are compared
         run: |
           set -euo pipefail
