@@ -6,6 +6,7 @@
 #
 # usage: proar --NAME ARGS...        run one module (proar --list shows them)
 #        proar --apk APPDIR [-o OUT.apk] [--release] [--ks KEYSTORE]
+#        .aar and .jar files in APPDIR/libs are built into the app
 #              [--key KEY.pem --cert CERT.pem] [--android-jar JAR]
 #              [--kotlin-stdlib JAR] [--min-sdk N] [--target-sdk N]
 # APPDIR: AndroidManifest.xml, and optionally res/ java/ kotlin/ lib/ assets/
@@ -560,7 +561,7 @@ fun p_needs(st, has_res, kt, java):
       need = "res"
    if kt > 0:
       need = p_cat(need, ", kotlin", "")
-   if kt + java > 0:
+   if kt + java > 0 or load64(st + 168) > 0:
       if java > 0 or has_res == 1:
          need = p_cat(need, ", java", "")
       need = p_cat(need, ", dex", "")
@@ -758,15 +759,251 @@ fun p_sources_q(st, dir, suffix, list, q):
 fun p_sources(st, dir, suffix, list):
    return p_sources_q(st, dir, suffix, list, "\"")
 
-# resources with aapt2 when res/ exists, else only the manifest with proar_aapt
+# ---- libraries: the .aar and .jar files in APPDIR/libs, taken as they are
+# st: 160 class path tail, 168 jar count, 176 AAR count, 184 library packages,
+# 192 AAR folders, 200 merged manifest, 208 AARs with resources, 216 Java
+# resource list, 224 jar paths
+fun p_manifest_tag(path, name):
+   s = p_read(path, 1048575, 0)
+   tag = 0
+   cyc load8(s) != 0 and tag == 0:
+      if p_starts(s, "<!--") == 1:
+         s = s + 4
+         cyc load8(s) != 0 and p_starts(s, "-->") == 0:
+            s = s + 1
+      else:
+         if p_starts(s, "<manifest") == 1 and load8(s + 9) <= 32:
+            tag = s
+         else:
+            s = s + 1
+   if tag == 0:
+      return 0
+   end = tag
+   quote = 0
+   cyc load8(end) != 0 and (quote != 0 or load8(end) != 62):
+      c = load8(end)
+      if quote == 0:
+         if c == 34 or c == 39:
+            quote = c
+      else:
+         if c == quote:
+            quote = 0
+      end = end + 1
+   return p_attr(tag, end, name)
+
+fun p_has_char(s, c):
+   i = 0
+   cyc load8(s + i) != 0:
+      if load8(s + i) == c:
+         return 1
+      i = i + 1
+   return 0
+
+# the next line of a NUL ended text: ends it in place, returns where to go on
+fun p_cut_line(s):
+   i = 0
+   cyc load8(s + i) != 10 and load8(s + i) != 0:
+      i = i + 1
+   if load8(s + i) == 0:
+      return s + i
+   store8(s + i, 0)
+   return s + i + 1
+
+fun p_unpack(st, file, dir):
+   av = p_args(p_module(st, "proar_unpack"))
+   p_add2(av, "extract", file)
+   p_add(av, dir)
+   if p_run(st, av, 0) != 0:
+      p_halt("cannot unpack the library ", file, "the message above says why")
+   return 0
+
+# one line of a jar's contents: 1 when it belongs in the APK
+fun p_java_resource(rel):
+   if p_ends(rel, ".class") == 1:
+      return 0
+   if p_starts(rel, "LICENSE") == 1 or p_starts(rel, "NOTICE") == 1:
+      return 0
+   if p_starts(rel, "META-INF/") == 0:
+      return 1
+   m = rel + 9
+   if p_eq(m, "MANIFEST.MF") == 1 or p_eq(m, "INDEX.LIST") == 1:
+      return 0
+   if p_ends(m, ".SF") == 1 or p_ends(m, ".RSA") == 1 or p_ends(m, ".DSA") == 1:
+      return 0
+   if p_ends(m, ".kotlin_module") == 1:
+      return 0
+   if p_starts(m, "LICENSE") == 1 or p_starts(m, "NOTICE") == 1:
+      return 0
+   if p_eq(m, "AL2.0") == 1 or p_eq(m, "LGPL2.1") == 1:
+      return 0
+   if p_starts(m, "versions/") == 1 or p_starts(m, "maven/") == 1:
+      return 0
+   if p_starts(m, "proguard/") == 1 or p_starts(m, "com.android.tools/") == 1:
+      return 0
+   return 1
+
+# add one file to the end of another, then a newline
+fun p_append(from, to):
+   len = p_alloc(16)
+   data = p_read(from, 1048575, len)
+   fd = syscall(56, 0 - 100, to, 1089, 420)
+   if fd < 0:
+      p_halt("cannot write ", to, "check the folder")
+   p_write_all(fd, data, load64(len), to)
+   p_write_all(fd, "\n", 1, to)
+   syscall(57, fd)
+   return 0
+
+# a jar goes on the class path and into the DEX; its other files go into the APK
+fun p_lib_jar(st, jar, work, out):
+   n = load64(st + 168)
+   if n >= 1000:
+      p_halt("more than 1000 library jars in ", load64(st + 16), "remove some")
+   if p_has_char(jar, 58) == 1:
+      p_halt("a library path holds a colon: ", jar, "rename it")
+   store64(load64(st + 224) + n * 8, jar)
+   store64(st + 168, n + 1)
+   store64(st + 160, p_cat(load64(st + 160), ":", jar))
+   dir = p_cat(work, "/r", p_num(n))
+   p_unpack(st, jar, dir)
+   names = p_cat(work, "/names.txt", "")
+   fd = p_create(names, 384)
+   p_sources_q(st, dir, "", fd, "")
+   syscall(57, fd)
+   s = p_read(names, 4194303, 0)
+   cut = p_len(dir) + 1
+   cyc load8(s) != 0:
+      next = p_cut_line(s)
+      rel = s + cut
+      if p_java_resource(rel) == 1:
+         if p_starts(rel, "META-INF/services/") == 1:
+            services = p_cat(work, "/services", "")
+            p_mkdir(services, 493)
+            p_append(s, p_cat(services, "/", rel + 18))
+         else:
+            if p_has_char(rel, 61) == 1 or load8(rel) == 35 or p_starts(rel, "-C ") == 1:
+               p_halt("cannot pack this file of a library: ", s, "its name holds = or starts with #")
+            p_line(out, rel, "=", p_cat(s, "\n", ""))
+      s = next
+   return 0
+
+fun p_lib_aar(st, aar, work, out):
+   k = load64(st + 176)
+   if k >= 1000:
+      p_halt("more than 1000 AAR files in ", load64(st + 16), "remove some")
+   dir = p_cat(work, "/a", p_num(k))
+   p_unpack(st, aar, dir)
+   manifest = p_cat(dir, "/AndroidManifest.xml", "")
+   if p_exists(manifest) == 0:
+      p_halt("not an AAR, it has no AndroidManifest.xml: ", aar, "download the library again")
+   name = p_manifest_tag(manifest, "package")
+   if name == 0:
+      p_halt("the library names no package: ", aar, "download the library again")
+   if load8(load64(st + 184)) == 0:
+      store64(st + 184, name)
+   else:
+      store64(st + 184, p_cat(load64(st + 184), ":", name))
+   store64(load64(st + 192) + k * 8, dir)
+   store64(st + 176, k + 1)
+   res = p_cat(dir, "/res", "")
+   if p_sources(st, res, "", 0) > 0:
+      store64(st + 208, load64(st + 208) + 1)
+   jni = p_cat(dir, "/jni", "")
+   if p_sources(st, jni, ".so", 0) > 0:
+      if p_sources(st, p_cat(jni, "/arm64-v8a", ""), ".so", 0) == 0:
+         p_halt("this library has no arm64 native code: ", aar, "use its arm64-v8a build")
+   classes = p_cat(dir, "/classes.jar", "")
+   if p_exists(classes) == 1:
+      p_lib_jar(st, classes, work, out)
+   inner = p_cat(dir, "/libs", "")
+   if p_isdir(inner) == 1:
+      names = p_cat(dir, "/.jars.txt", "")
+      fd = p_create(names, 384)
+      p_sources_q(st, inner, ".jar", fd, "")
+      syscall(57, fd)
+      s = p_read(names, 1048575, 0)
+      cyc load8(s) != 0:
+         next = p_cut_line(s)
+         p_lib_jar(st, s, work, out)
+         s = next
+   return 0
+
+fun p_libs(st):
+   store64(st + 160, "")
+   store64(st + 184, "")
+   app = load64(st + 16)
+   dir = p_cat(app, "/libs", "")
+   if p_isdir(dir) == 0:
+      return 0
+   work = p_cat(load64(st + 96), "/libs", "")
+   p_mkdir(work, 493)
+   names = p_cat(work, "/found.txt", "")
+   fd = p_create(names, 384)
+   n = p_sources_q(st, dir, ".aar", fd, "") + p_sources_q(st, dir, ".jar", fd, "")
+   syscall(57, fd)
+   if n == 0:
+      return 0
+   p_out("proar: reading the libraries in libs/\n")
+   store64(st + 192, p_alloc(8192))
+   store64(st + 224, p_alloc(8192))
+   list = p_cat(work, "/java-resources.txt", "")
+   out = p_create(list, 384)
+   s = p_read(names, 1048575, 0)
+   cyc load8(s) != 0:
+      next = p_cut_line(s)
+      if p_ends(s, ".aar") == 1:
+         p_lib_aar(st, s, work, out)
+      else:
+         p_lib_jar(st, s, work, out)
+      s = next
+   syscall(57, out)
+   store64(st + 216, list)
+   if load64(st + 176) == 0:
+      return 0
+   merged = p_cat(load64(st + 96), "/AndroidManifest.xml", "")
+   av = p_args(p_module(st, "proar_merge"))
+   p_add2(av, "--main", p_cat(app, "/AndroidManifest.xml", ""))
+   i = 0
+   cyc i < load64(st + 176):
+      p_add2(av, "--lib", p_cat(load64(load64(st + 192) + i * 8), "/AndroidManifest.xml", ""))
+      i = i + 1
+   p_add2(av, "--min-sdk", load64(st + 80))
+   p_add2(av, "--out", merged)
+   p_step(st, "merging the manifests", av)
+   store64(st + 200, merged)
+   return 0
+
+# the APK entries that come from libraries
+fun p_pack_libs(st, av):
+   i = 0
+   cyc i < load64(st + 176):
+      dir = load64(load64(st + 192) + i * 8)
+      assets = p_cat(dir, "/assets", "")
+      if p_isdir(assets) == 1:
+         p_add(av, p_cat("assets/=", assets, ""))
+      jni = p_cat(dir, "/jni/arm64-v8a", "")
+      if p_isdir(jni) == 1:
+         p_add(av, p_cat("lib/arm64-v8a/=", jni, ""))
+      i = i + 1
+   if load64(st + 216) != 0:
+      p_add(av, p_cat("@", load64(st + 216), ""))
+      services = p_cat(load64(st + 96), "/libs/services", "")
+      if p_isdir(services) == 1:
+         p_add(av, p_cat("META-INF/services/=", services, ""))
+   return 0
+
+# resources with aapt2 when there are any, else only the manifest with proar_aapt
 fun p_resources(st):
    app = load64(st + 16)
    work = load64(st + 96)
    base = p_cat(work, "/base", "")
    p_mkdir(base, 493)
    manifest = p_cat(app, "/AndroidManifest.xml", "")
+   if load64(st + 200) != 0:
+      manifest = load64(st + 200)
    res = p_cat(app, "/res", "")
-   if p_isdir(res) == 0:
+   own = p_isdir(res)
+   if own == 0 and load64(st + 208) == 0:
       if load64(st + 112) == 1:
          p_halt("--min-sdk and --target-sdk need res/ (aapt2)", "", "write <uses-sdk> in the manifest instead")
       av = p_args(p_module(st, "proar_aapt"))
@@ -776,11 +1013,27 @@ fun p_resources(st):
    aapt2 = p_tool(st, "aapt2", "pkg install aapt2")
    jar = p_android_jar(st)
    zip = p_cat(work, "/res.zip", "")
-   av = p_args(aapt2)
-   p_add2(av, "compile", "--dir")
-   p_add2(av, res, "-o")
-   p_add(av, zip)
-   p_step(st, "compiling resources", av)
+   if own == 1:
+      av = p_args(aapt2)
+      p_add2(av, "compile", "--dir")
+      p_add2(av, res, "-o")
+      p_add(av, zip)
+      p_step(st, "compiling resources", av)
+   overlays = p_alloc(8192)
+   nover = 0
+   i = 0
+   cyc i < load64(st + 176):
+      lres = p_cat(load64(load64(st + 192) + i * 8), "/res", "")
+      if p_sources(st, lres, "", 0) > 0:
+         lzip = p_cat(load64(load64(st + 192) + i * 8), "/.res.zip", "")
+         av = p_args(aapt2)
+         p_add2(av, "compile", "--dir")
+         p_add2(av, lres, "-o")
+         p_add(av, lzip)
+         p_step(st, "compiling library resources", av)
+         store64(overlays + nover * 8, lzip)
+         nover = nover + 1
+      i = i + 1
    gen = p_cat(work, "/gen", "")
    av = p_args(aapt2)
    p_add2(av, "link", "-I")
@@ -790,7 +1043,18 @@ fun p_resources(st):
    p_add2(av, "-o", base)
    p_add2(av, "--min-sdk-version", load64(st + 80))
    p_add2(av, "--target-sdk-version", load64(st + 88))
-   p_add(av, zip)
+   if load64(st + 176) == 0:
+      p_add(av, zip)
+   else:
+      # libraries first, so the app's own resources win
+      p_add(av, "--auto-add-overlay")
+      i = 0
+      cyc i < nover:
+         p_add2(av, "-R", load64(overlays + i * 8))
+         i = i + 1
+      if own == 1:
+         p_add2(av, "-R", zip)
+      p_add2(av, "--extra-packages", load64(st + 184))
    p_step(st, "linking resources", av)
    return 0
 
@@ -825,12 +1089,12 @@ fun p_kotlin(st, jar):
    store64(st + 120, kotlinc)
    out = p_cat(load64(st + 96), "/kotlin.jar", "")
    if p_named(load64(st + 136), "jvm") == 1:
-      p_kotlin_packets(st, jar, kotlinc, out)
+      p_kotlin_packets(st, p_cat(jar, load64(st + 160), ""), kotlinc, out)
       return 1
    av = p_args(kotlinc)
    p_add2(av, "-no-jdk", "-jvm-target")
    p_add2(av, "21", "-classpath")
-   p_add2(av, jar, "-d")
+   p_add2(av, p_cat(jar, load64(st + 160), ""), "-d")
    p_add(av, out)
    dirs = p_alloc(64)
    store64(dirs, p_cat(app, "/kotlin", ""))
@@ -1006,9 +1270,9 @@ fun p_java(st, jar, kotlin):
    image = p_android_system(st, jar, major)
    classes = p_cat(work, "/classes", "")
    p_mkdir(classes, 493)
-   cp = jar
+   cp = p_cat(jar, load64(st + 160), "")
    if kotlin == 1:
-      cp = p_cat(jar, ":", p_cat(work, "/kotlin.jar", ""))
+      cp = p_cat(cp, ":", p_cat(work, "/kotlin.jar", ""))
    av = p_args(load64(st + 128))
    p_add2(av, "--system", image)
    p_add2(av, "-source", "21")
@@ -1030,7 +1294,7 @@ fun p_dex(st):
    app = load64(st + 16)
    n = p_sources(st, p_cat(app, "/kotlin", ""), ".kt", 0) + p_sources(st, p_cat(app, "/java", ""), ".kt", 0)
    n = n + p_sources(st, p_cat(app, "/java", ""), ".java", 0) + p_sources(st, p_cat(app, "/kotlin", ""), ".java", 0)
-   if n == 0:
+   if n == 0 and load64(st + 168) == 0:
       return 0
    jar = p_android_jar(st)
    # an installed d8, else proar_dex, which fetches a pinned one
@@ -1054,6 +1318,10 @@ fun p_dex(st):
    if kotlin == 1:
       p_add(av, p_cat(work, "/kotlin.jar", ""))
       p_add(av, p_stdlib(st, load64(st + 120)))
+   i = 0
+   cyc i < load64(st + 168):
+      p_add(av, load64(load64(st + 224) + i * 8))
+      i = i + 1
    p_step(st, "making DEX", av)
    return 1
 
@@ -1140,10 +1408,14 @@ fun p_apk(st):
    if release == 1 and (load64(st + 48) == 0) != (load64(st + 56) == 0):
       p_halt("--key needs --cert, and --cert needs --key", "", "or give --ks instead")
    work = p_work_dir(st)
+   p_libs(st)
    if load64(st + 136) != 0:
       kt = p_sources(st, p_cat(app, "/kotlin", ""), ".kt", 0) + p_sources(st, p_cat(app, "/java", ""), ".kt", 0)
       java = p_sources(st, p_cat(app, "/java", ""), ".java", 0) + p_sources(st, p_cat(app, "/kotlin", ""), ".java", 0)
-      p_needs(st, p_isdir(p_cat(app, "/res", "")), kt, java)
+      has_res = p_isdir(p_cat(app, "/res", ""))
+      if load64(st + 208) > 0:
+         has_res = 1
+      p_needs(st, has_res, kt, java)
    if load64(st + 24) == 0:
       tail = "-debug.apk"
       if release == 1:
@@ -1166,6 +1438,7 @@ fun p_apk(st):
          p_add(av, p_cat("lib/arm64-v8a/=", app, "/jniLibs/arm64-v8a"))
    if p_isdir(p_cat(app, "/assets", "")) == 1:
       p_add(av, p_cat("assets/=", app, "/assets"))
+   p_pack_libs(st, av)
    p_step(st, "packing", av)
    av = p_args(p_module(st, "proar_zip"))
    p_add2(av, "check", unsigned)
@@ -1204,6 +1477,8 @@ fun p_usage():
    p_out("    an address needs -hash: (commit, SHA-256, or a SHA file), which is verified\n")
    p_out("    also -release, -android-jar:JAR, -ks:FILE\n")
    p_out("  proar --apk APPDIR [-o OUT.apk] [--release] [--ks FILE] [--key PEM --cert PEM]\n")
+   p_out("      .aar and .jar files in APPDIR/libs are built into the app\n")
+   p_out("  proar --host   this machine's memory and system\n")
    p_out("        [--android-jar JAR] [--kotlin-stdlib JAR] [--min-sdk N] [--target-sdk N]\n")
    p_out("  proar --aosp [FOLDER] [targets...]   build the Android.bp tree in FOLDER\n")
    p_out("  proar --module:\"NAME\" ARGS...   run one module; proar --list shows them\n")
@@ -1978,10 +2253,48 @@ fun proar_cli():
       return p_module_call(st, argc, args)
    return p_dispatch(st, first, argc, args)
 
+# ---- the machine: its memory first, then its system
+fun p_ram_mb():
+   s = p_read("/proc/meminfo", 65535, 0)
+   cyc load8(s) != 0 and p_starts(s, "MemTotal:") == 0:
+      s = s + 1
+   if load8(s) == 0:
+      return 0
+   s = s + 9
+   cyc load8(s) == 32:
+      s = s + 1
+   kb = 0
+   cyc load8(s) >= 48 and load8(s) <= 57:
+      kb = kb * 10 + load8(s) - 48
+      s = s + 1
+   return kb / 1024
+
+fun p_android():
+   return p_exists("/system/build.prop")
+
+# RAM alone cannot tell a phone from a computer (some phones hold more than
+# some computers), so the system settles it
+fun p_host(st):
+   mb = p_ram_mb()
+   if mb == 0:
+      p_halt("cannot read the memory size from ", "/proc/meminfo", "check that /proc is there")
+   p_out("memory: ")
+   p_out(p_num(mb))
+   p_out(" MB\n")
+   if p_android() == 1:
+      p_out("system: Android\n")
+      p_out("device: phone or tablet\n")
+   else:
+      p_out("system: Linux\n")
+      p_out("device: computer\n")
+   return 0
+
 # first names the command; its own arguments start at args[2]
 fun p_dispatch(st, first, argc, args):
    if p_eq(first, "--list") == 1:
       return p_list(st)
+   if p_eq(first, "--host") == 1:
+      return p_host(st)
    if p_eq(first, "--aosp") == 1:
       p_aosp(st, argc, args)
       return 0

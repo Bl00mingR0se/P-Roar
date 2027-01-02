@@ -279,6 +279,9 @@ jobs:
             echo "::error::d8 could not read the Kotlin metadata"; exit 1
           fi
 
+      - name: Build an app with .aar and .jar libraries, with the real d8
+        run: python3 tests/core/check_aar.py "$HOME/proar-bin"
+
       # The emulator needs hardware virtualization; the job's user may not use it by default.
       - name: Allow the job to use KVM
         run: |

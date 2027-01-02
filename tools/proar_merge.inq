@@ -6,6 +6,7 @@
 # Usage:
 #   proar_merge --main app.xml [--lib lib1.xml ...] --out merged.xml
 #               [--app-id com.example.app] [--placeholder KEY=VAL ...]
+#               [--min-sdk N]   used when the app manifest names no minSdkVersion
 #
 # Implements core Android Manifest Merger rules:
 #   - ${applicationId} and custom ${KEY} placeholder substitution
@@ -225,6 +226,7 @@ fun m_parse_int(s):
 # 72  lib_paths (u64 array)
 # 80  nlibs
 # 88  override_libs (csv string from main <uses-sdk tools:overrideLibrary="..."/>)
+# 96  minSdkVersion to assume when the main manifest names none (--min-sdk)
 
 # ---- DOM node (64 bytes) ----
 # 0   tag (cstr)
@@ -244,9 +246,10 @@ fun m_new_state():
    store64(st + 24, m_alloc(8 * 128))
    store64(st + 32, m_alloc(8 * 128))
    store64(st + 40, 0)
-   store64(st + 72, m_alloc(8 * 128))
+   store64(st + 72, m_alloc(8 * 1024))
    store64(st + 80, 0)
    store64(st + 88, 0)
+   store64(st + 96, 0)
    return st
 
 fun m_dup(st, s, slen):
@@ -840,7 +843,7 @@ fun m_merge_lib(st, main_root, lib_root):
       l_min_s = m_node_get_attr(l_sdk, "android:minSdkVersion")
       if l_min_s != 0:
          l_min = m_parse_int(l_min_s)
-         m_min = 0
+         m_min = load64(st + 96)
          if m_sdk != 0:
             m_min_s = m_node_get_attr(m_sdk, "android:minSdkVersion")
             if m_min_s != 0:
@@ -958,26 +961,29 @@ fun m_emit_node(buf, pos, nd, depth):
 
 # ---- CLI ----
 fun m_cli():
-   cmd = m_alloc(65536)
+   cmd = m_alloc(262144)
    fd = syscall(56, 0 - 100, "/proc/self/cmdline", 0, 0)
    if fd < 0:
       m_fail("cannot read cmdline", 0)
    total = 0
    done = 0
    cyc done == 0:
-      n = syscall(63, fd, cmd + total, 65535 - total)
+      n = syscall(63, fd, cmd + total, 262143 - total)
       if n <= 0:
          done = 1
       else:
          total = total + n
+         if total >= 262143:
+            m_fail("the command line is too long", 0)
    syscall(57, fd)
-   args = m_alloc(8 * 256)
+   args = m_alloc(8 * 4096)
    argc = 0
    i = 0
    cyc i < total:
-      if argc < 256:
-         store64(args + argc * 8, cmd + i)
-         argc = argc + 1
+      if argc >= 4096:
+         m_fail("too many arguments", 0)
+      store64(args + argc * 8, cmd + i)
+      argc = argc + 1
       cyc i < total and load8(cmd + i) != 0:
          i = i + 1
       i = i + 1
@@ -998,6 +1004,8 @@ fun m_cli():
             if i + 1 >= argc:
                m_fail("missing value for --lib", 0)
             nl = load64(st + 80)
+            if nl >= 1000:
+               m_fail("more than 1000 libraries", 0)
             store64(libs + nl * 8, load64(args + (i + 1) * 8))
             store64(st + 80, nl + 1)
             i = i + 2
@@ -1007,6 +1015,13 @@ fun m_cli():
             if i + 1 >= argc:
                m_fail("missing value for --out", 0)
             store64(st + 56, load64(args + (i + 1) * 8))
+            i = i + 2
+            matched = 1
+      if matched == 0:
+         if m_eq(a, "--min-sdk") == 1:
+            if i + 1 >= argc:
+               m_fail("missing value for --min-sdk", 0)
+            store64(st + 96, m_parse_int(load64(args + (i + 1) * 8)))
             i = i + 2
             matched = 1
       if matched == 0:
@@ -1027,6 +1042,8 @@ fun m_cli():
             if load8(kv + eq) != 61:
                m_fail("placeholder must be KEY=VAL", kv)
             pn = load64(st + 40)
+            if pn >= 127:
+               m_fail("more than 127 placeholders", 0)
             store64(load64(st + 24) + pn * 8, m_dup(st, kv, eq))
             store64(load64(st + 32) + pn * 8, kv + eq + 1)
             store64(st + 40, pn + 1)

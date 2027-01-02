@@ -46,6 +46,8 @@ CASES = [
      '<queries><package android:name="a.one"/></queries>',
      ['<queries><package android:name="a.two"/><package android:name="a.one"/><intent><action android:name="a.SEND"/></intent></queries>'],
      '<queries><package android:name="a.one"/><package android:name="a.two"/><intent><action android:name="a.SEND"/></intent></queries>', []),
+    ("a library's minSdkVersion is held against --min-sdk when the app names none",
+     '<application/>', ['<uses-sdk android:minSdkVersion="21"/><application/>'], '<application/>', ["--min-sdk", "24"]),
     ("names without a dot get the library package",
      '<application android:name="App"/>',
      ['<application><service android:name="Svc"/><activity-alias android:name=".B" android:targetActivity="A"/></application>'],
