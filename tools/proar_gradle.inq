@@ -1818,8 +1818,10 @@ fun emit_variant_plugins(st, v, has_ksp, has_kapt, has_parcelize, has_compose, h
       emit(st, cat3(st, cfg, " maven org.jetbrains.kotlin:kotlin-compose-compiler-plugin-embeddable:", kotlin_version(st)))
    if has_serialization == 1:
       emit(st, cat3(st, cfg, " maven org.jetbrains.kotlin:kotlin-serialization-compiler-plugin-embeddable:", kotlin_version(st)))
-   if has_hilt == 1:
-      if same(v, "DebugAndroidTest") | same(v, "DebugUnitTest"):
+   # Hilt's plugin adds its compiler once per variant that has a root: every
+   # variant of an app (2), only the test variants of a library (1)
+   if has_hilt != 0:
+      if (has_hilt == 2) | same(v, "DebugAndroidTest") | same(v, "DebugUnitTest"):
          emit(st, cat3(st, "dep hiltAnnotationProcessor", v, cat2(st, " maven com.google.dagger:hilt-compiler:", hilt_version(st))))
    return 0
 
@@ -2003,6 +2005,9 @@ fun expand_plugins(st, name):
       flavors = load64(st + 200)
       list_add_once(st, btypes, "debug")
       list_add_once(st, btypes, "release")
+      hilt_kind = has_hilt
+      if (has_hilt == 1) & (is_app == 1):
+         hilt_kind = 2
       variants = list_new(st)
       if load64(flavors) == 0:
          vi = 0
@@ -2017,12 +2022,12 @@ fun expand_plugins(st, name):
                list_add_once(st, variants, cat2(st, list_at(flavors, fi), cap(st, list_at(btypes, bi))))
                bi = bi + 1
             fi = fi + 1
-      emit_variant_plugins(st, "DebugAndroidTest", has_ksp, has_kapt, has_parcelize, has_compose, has_serialization, has_hilt)
-      emit_variant_plugins(st, "DebugUnitTest", has_ksp, has_kapt, has_parcelize, has_compose, has_serialization, has_hilt)
+      emit_variant_plugins(st, "DebugAndroidTest", has_ksp, has_kapt, has_parcelize, has_compose, has_serialization, hilt_kind)
+      emit_variant_plugins(st, "DebugUnitTest", has_ksp, has_kapt, has_parcelize, has_compose, has_serialization, hilt_kind)
       vi = 0
       cyc vi < load64(variants):
          vn = list_at(variants, vi)
-         emit_variant_plugins(st, cap(st, vn), has_ksp, has_kapt, has_parcelize, has_compose, has_serialization, has_hilt)
+         emit_variant_plugins(st, cap(st, vn), has_ksp, has_kapt, has_parcelize, has_compose, has_serialization, hilt_kind)
          if has_parcelize == 1:
             emit(st, cat2(st, cat3(st, "dep ", vn, "CompileClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:"), kotlin_version(st)))
             emit(st, cat2(st, cat3(st, "dep ", vn, "RuntimeClasspath maven org.jetbrains.kotlin:kotlin-parcelize-runtime:"), kotlin_version(st)))
