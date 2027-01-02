@@ -661,6 +661,29 @@ jobs:
           python3 -I tests/gradle/compare.py "$RUNNER_TEMP/ours" "$RUNNER_TEMP/gradle"
           test "$status" = 0
 
+      # why the two differ: Gradle asked again without resolving any class path
+      # (a plugin may add a library only when one is resolved), both sides' lists,
+      # and the build files that were read
+      - name: Keep what is needed to explain a difference
+        if: ${{ always() }}
+        working-directory: evlc
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/explain"; mkdir -p "$out/files"
+          ./gradlew -I "$GITHUB_WORKSPACE/tools/proar_gradle_export.gradle" -Dproar.out="$out/gradle-unresolved" \
+            -PforceVlc4=true --no-configuration-cache --console=plain proarExport
+          cp -r "$RUNNER_TEMP/gradle" "$out/gradle"
+          cp -r "$RUNNER_TEMP/ours" "$out/ours"
+          rm -f "$out"/gradle/*.classpath.pgm
+          find . \( -name '*.gradle' -o -name '*.gradle.kts' -o -name '*.toml' -o -name gradle.properties \) -not -path './.gradle/*' \
+            -not -path '*/build/*' -exec cp --parents {} "$out/files/" \;
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: evlc-gradle-explain
+          path: ${{ runner.temp }}/explain
+
       - name: Check the fetched kotlin-stdlib against the publisher's checksum
         if: always()
         run: |
